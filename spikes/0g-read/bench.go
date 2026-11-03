@@ -68,7 +68,7 @@ func cmdBench(args []string) error {
 			}
 		}
 	}
-	res := &Results{Network: nw.Name, Label: *label, Part: *partFlag, LimitMbps: *limitMbps, StartedAt: time.Now().UTC(), FetchTimeout: chunkTimeout.String()}
+	res := &Results{Network: nw.Name, Label: *label, Part: *partFlag, TracksConns: true, LimitMbps: *limitMbps, StartedAt: time.Now().UTC(), FetchTimeout: chunkTimeout.String()}
 	ctx := context.Background()
 
 	if err := b.discover(ctx, res); err != nil {
@@ -111,6 +111,7 @@ type Results struct {
 	Network      string    `json:"network"`
 	Label        string    `json:"label"`
 	Part         string    `json:"part"`
+	TracksConns  bool      `json:"tracksConns"` // false in results written before NewConns was recorded
 	LimitMbps    float64   `json:"limitMbps"`
 	StartedAt    time.Time `json:"startedAt"`
 	FetchTimeout string    `json:"fetchTimeout"`
@@ -153,6 +154,7 @@ type RandomRead struct {
 	SegTTFB     time.Duration // slowest segment's time to first response byte
 	Nodes       int
 	Retries     int
+	NewConns    int // segment calls that had to dial a new TCP connection
 	WireBytes   int64
 	OverTimeout bool
 	Error       string `json:",omitempty"`
@@ -209,8 +211,11 @@ func (b *bench) discover(ctx context.Context, res *Results) error {
 			loc.Nodes = append(loc.Nodes, fmt.Sprintf("%s %d/%d", n.URL, n.Config.ShardID, n.Config.NumShard))
 		}
 		loc.Covered = covers(nodes)
-		if !loc.Covered { // fall back to every trusted node that reports the file finalized
+		if !loc.Covered { // fall back to every other trusted node that reports the file finalized
 			for _, n := range sn.Trusted {
+				if slices.ContainsFunc(nodes, func(have Node) bool { return have.URL == n.URL }) {
+					continue
+				}
 				var fi fileInfo
 				if _, ok, err := b.rpc.Call(ctx, n.URL, "zgs_getFileInfoByTxSeq", []any{f.TxSeq}, &fi); err == nil && ok && fi.Finalized {
 					nodes = append(nodes, n.node())
@@ -265,10 +270,11 @@ func (b *bench) warm(ctx context.Context, res *Results) {
 			} else if p.WarmCall == 0 || st.Total < p.WarmCall {
 				p.WarmCall = st.Total
 			}
-			p.Reachable = true
 		}
+		p.Reachable = p.WarmCall > 0 // answered on a reused connection at least once
 		if p.Reachable {
 			b.rtt[url] = p.WarmCall
+			b.openConns(ctx, url, warmConnsPerNode)
 		}
 		res.Nodes = append(res.Nodes, p)
 	}
@@ -278,6 +284,25 @@ func (b *bench) warm(ctx context.Context, res *Results) {
 		sort.SliceStable(ns, func(i, j int) bool { return b.rtt[ns[i].URL] < b.rtt[ns[j].URL] })
 		b.nodes[root] = ns
 	}
+}
+
+// warmConnsPerNode covers the parallel segment calls one 4 MiB Chunk makes to
+// a node of a 2-shard layout (17 segments, about 9 per node).
+const warmConnsPerNode = 9
+
+// openConns makes n concurrent calls so n keep-alive connections sit idle in the pool.
+func (b *bench) openConns(ctx context.Context, url string, n int) {
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			b.rpc.Call(cctx, url, "zgs_getStatus", nil, nil)
+		}()
+	}
+	wg.Wait()
 }
 
 // --- reading ------------------------------------------------------------------
@@ -306,23 +331,27 @@ func (b *bench) fetchSegment(ctx context.Context, f UploadedFile, req SegmentReq
 			data, derr := base64.StdEncoding.DecodeString(b64)
 			if derr == nil && uint64(len(data)) >= req.Skip+req.Take {
 				r.data, r.node, r.retries = data[req.Skip:req.Skip+req.Take], n.URL, i
-				r.stats.TTFB, r.stats.Total = st.TTFB, st.Total
+				r.stats.TTFB, r.stats.Total, r.stats.NewConn = st.TTFB, st.Total, st.NewConn
 				b.mu.Lock()
 				b.used[n.URL]++
 				b.mu.Unlock()
 				return r
 			}
-			err = fmt.Errorf("short segment: %d bytes", len(data))
+			if derr != nil {
+				err = fmt.Errorf("decode segment: %w", derr)
+			} else {
+				err = fmt.Errorf("short segment: %d bytes", len(data))
+			}
 		}
 		if err == nil {
 			err = errors.New("node returned null")
 		}
 		r.err = fmt.Errorf("%s: %w", n.URL, err)
+		r.retries = i + 1
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	r.retries = len(cands)
 	return r
 }
 
@@ -358,6 +387,9 @@ func (b *bench) readRange(ctx context.Context, f UploadedFile, offset, length ui
 		rr.WireBytes += r.stats.WireBytes
 		rr.Retries += r.retries
 		rr.SegTTFB = max(rr.SegTTFB, r.stats.TTFB)
+		if r.stats.NewConn {
+			rr.NewConns++
+		}
 		if r.err != nil {
 			if rr.Error == "" {
 				rr.Error = r.err.Error()
@@ -405,9 +437,12 @@ func (b *bench) randomReads(ctx context.Context, res *Results, sizesMiB []int, p
 				f := b.up.Files[fi]
 				lo := f.Size / uint64(b.parts) * uint64(b.part)
 				hi := f.Size / uint64(b.parts) * uint64(b.part+1)
+				if hi-lo < size {
+					break
+				}
 				off := lo + rand.Uint64N(hi-lo-size+1)
-				reqs, _ := PlanRange(f.Tx(), off, size)
-				free := true
+				reqs, err := PlanRange(f.Tx(), off, size)
+				free := err == nil
 				for _, r := range reqs {
 					if used[[2]uint64{uint64(fi), r.GlobalSegment}] {
 						free = false
@@ -553,7 +588,10 @@ func (b *bench) markWarm(path string) error {
 				if f.Root != r.File {
 					continue
 				}
-				reqs, _ := PlanRange(f.Tx(), r.Offset, r.Length)
+				reqs, err := PlanRange(f.Tx(), r.Offset, r.Length)
+				if err != nil {
+					return fmt.Errorf("%s: %w", path, err)
+				}
 				for _, q := range reqs {
 					b.warmSegs[[2]uint64{uint64(fi), q.GlobalSegment}] = true
 				}

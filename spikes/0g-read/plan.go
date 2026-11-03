@@ -3,9 +3,8 @@ package main
 import "fmt"
 
 const (
-	EntrySize       = 256  // bytes per 0G flow entry (sector)
-	EntriesPerSeg   = 1024 // entries per 256 KiB segment
-	SegmentByteSize = EntrySize * EntriesPerSeg
+	EntrySize     = 256  // bytes per 0G flow entry (sector)
+	EntriesPerSeg = 1024 // entries per 256 KiB segment
 )
 
 // FileTx is the part of a 0G file's on-chain transaction that read planning needs.

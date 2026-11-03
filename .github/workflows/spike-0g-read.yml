@@ -43,6 +43,7 @@ jobs:
               -out "out/$(jq -r .name <<<"$run").json" 2> "out/$(jq -r .name <<<"$run").log"
           done
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: spike-0g-read-results
           path: spikes/0g-read/out/

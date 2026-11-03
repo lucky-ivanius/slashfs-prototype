@@ -9,10 +9,12 @@ import (
 	"time"
 )
 
-// SPEC §9 read targets.
+// SPEC §9 read targets. SPEC asks for "≥ 30 MB/s" over a 100 Mbps link, which
+// cannot exist (100 Mbps = 12.5 MB/s); agreed with the user to judge 30 Mbit/s.
 const (
-	targetP50 = 500 * time.Millisecond
-	targetP95 = 1500 * time.Millisecond
+	targetP50     = 500 * time.Millisecond
+	targetP95     = 1500 * time.Millisecond
+	targetSeqMbps = 30.0
 )
 
 func cmdReport(paths []string) error {
@@ -62,20 +64,36 @@ func printSummary(w io.Writer, r *Results) {
 		fmt.Fprintf(w, "| %s | %s | %s | %s |\n", n.URL, n.Shard, ms(n.ColdCall), ms(n.WarmCall))
 	}
 
-	fmt.Fprintln(w, "\nCold random reads (Done = whole Chunk received, the earliest proofs can serve its first byte):")
-	fmt.Fprintln(w, "\n| Chunk | reads | Done p50 | Done p95 | max | first segment p50 | slowest segment TTFB p50 | over 4 s | failed | p50 ≤ 500 ms | p95 ≤ 1.5 s |")
-	fmt.Fprintln(w, "| --: | --: | --: | --: | --: | --: | --: | --: | --: | :-- | :-- |")
+	var lookups []time.Duration
+	for _, l := range r.Indexer.FileLocations {
+		lookups = append(lookups, l.Lookup)
+	}
+	lookup := Summarise(lookups).P50
+
+	fmt.Fprintln(w, "\nCold random reads, warm connections (Done = whole Chunk received, the earliest proofs can serve its first byte):")
+	fmt.Fprintf(w, "\n| Chunk | reads | Done p50 | Done p95 | max | first segment p50 | slowest segment TTFB p50 | new TCP conns | over %s | failed | p50 ≤ %s | p95 ≤ %s | first touch of a Pack p50 (+ indexer lookup %s) |\n",
+		chunkTimeout, targetP50, targetP95, ms(lookup))
+	fmt.Fprintln(w, "| --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | :-- | :-- | --: |")
 	for _, s := range r.Random {
-		fmt.Fprintf(w, "| %d MiB | %d | %s | %s | %s | %s | %s | %d | %d | %s | %s |\n", s.ChunkMiB, s.Done.N,
-			ms(s.Done.P50), ms(s.Done.P95), ms(s.Done.Max), ms(s.FirstSeg.P50), ms(s.SegTTFB.P50), s.Over4s, s.Failed,
-			pass(s.Done.P50 <= targetP50), pass(s.Done.P95 <= targetP95))
+		conns := "n/a"
+		if r.TracksConns {
+			n := 0
+			for _, rd := range s.Reads {
+				n += rd.NewConns
+			}
+			conns = fmt.Sprint(n)
+		}
+		fmt.Fprintf(w, "| %d MiB | %d | %s | %s | %s | %s | %s | %s | %d | %d | %s | %s | %s |\n", s.ChunkMiB, s.Done.N,
+			ms(s.Done.P50), ms(s.Done.P95), ms(s.Done.Max), ms(s.FirstSeg.P50), ms(s.SegTTFB.P50), conns, s.Over4s, s.Failed,
+			pass(s.Done.P50 <= targetP50), pass(s.Done.P95 <= targetP95), ms(lookup+s.Done.P50))
 	}
 
 	fmt.Fprintln(w, "\nSequential reads (1 MiB Chunks):")
-	fmt.Fprintln(w, "\n| Chunks in flight | MB/s | Mbit/s | wire MB/s | first Chunk | retries | error |")
-	fmt.Fprintln(w, "| --: | --: | --: | --: | --: | --: | :-- |")
+	fmt.Fprintf(w, "\n| Chunks in flight | MB/s | Mbit/s | wire MB/s | first Chunk | retries | ≥ %.0f Mbit/s | error |\n", targetSeqMbps)
+	fmt.Fprintln(w, "| --: | --: | --: | --: | --: | --: | :-- | :-- |")
 	for _, s := range r.Seq {
-		fmt.Fprintf(w, "| %d | %.2f | %.1f | %.2f | %s | %d | %s |\n", s.Window, s.MBps, s.MBps*8, s.WireMBps, ms(s.FirstChunk), s.Retries, s.Error)
+		fmt.Fprintf(w, "| %d | %.2f | %.1f | %.2f | %s | %d | %s | %s |\n", s.Window, s.MBps, s.MBps*8, s.WireMBps, ms(s.FirstChunk), s.Retries,
+			pass(s.Error == "" && s.MBps*8 >= targetSeqMbps), s.Error)
 	}
 
 	type kv struct {

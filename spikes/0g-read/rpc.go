@@ -37,7 +37,7 @@ func NewRPC(limitMbps float64) *RPC {
 		IdleConnTimeout:     120 * time.Second,
 		DisableCompression:  true, // storage nodes do not compress; keep byte counts honest
 	}
-	r := &RPC{http: &http.Client{Transport: tr}}
+	r := &RPC{http: &http.Client{Transport: tr, Timeout: 60 * time.Second}} // backstop; reads set tighter deadlines
 	if limitMbps > 0 {
 		bytesPerSec := limitMbps * 1e6 / 8
 		r.limiter = rate.NewLimiter(rate.Limit(bytesPerSec), 64<<10)
