@@ -15,7 +15,7 @@ concurrency:
 jobs:
   rust:
     # The client targets Apple Silicon only (SPEC §3); macos-latest runs on arm64.
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -29,7 +29,7 @@ jobs:
       - run: cargo run --locked -p proofs-cli -- --version
 
   relayer:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     defaults:
       run:
