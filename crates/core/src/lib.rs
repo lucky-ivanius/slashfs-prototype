@@ -5,8 +5,9 @@
 //!
 //! The entry points are [`seed`], which commits a folder to a [`Storage`] as one Drive
 //! and returns its [`Head`], and [`cat`]/[`read`], which read a file (or a byte range of
-//! one) back. Tests exercise all of this against the in-RAM [`storage::fake::FakeStorage`]
-//! so they run without the network (issue #5).
+//! one) back. [`storage::zero_g::ZeroGStorage`] stores Drives on a real 0G network. Tests
+//! exercise the engine against the in-RAM [`storage::fake::FakeStorage`] so they run
+//! without the network (issue #5).
 
 pub mod chunk;
 pub mod crypto;

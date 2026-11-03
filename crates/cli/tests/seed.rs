@@ -1,5 +1,6 @@
-//! CLI tests for `proofs seed` (issue #5). `seed` reads a real directory, runs the whole
-//! engine path against the in-RAM 0G, and verifies the round-trip in-process.
+//! CLI tests for `proofs seed` and `proofs cat` (issue #5). They run without the network:
+//! `seed` goes to the in-memory store, and the 0G paths are only exercised up to the
+//! checks that fail before any network call.
 
 use std::fs;
 use std::process::Command;
@@ -27,6 +28,7 @@ fn seed_prints_a_head_and_verifies_the_round_trip() {
     let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
         .arg("seed")
         .arg(tree.path())
+        .args(["--network", "memory"])
         .output()
         .expect("run proofs seed");
 
@@ -52,10 +54,51 @@ fn seed_on_a_missing_directory_fails_cleanly() {
     let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
         .arg("seed")
         .arg("/no/such/directory/here")
+        .args(["--network", "memory"])
         .output()
         .expect("run proofs seed");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("proofs:"), "stderr: {stderr}");
+}
+
+#[test]
+fn seeding_to_0g_without_a_dev_wallet_key_names_the_variable() {
+    let tree = sample_tree();
+    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+        .arg("seed")
+        .arg(tree.path())
+        .env_remove("PROOFS_DEV_WALLET_KEY")
+        .output()
+        .expect("run proofs seed");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("PROOFS_DEV_WALLET_KEY"), "stderr: {stderr}");
+}
+
+#[test]
+fn cat_rejects_a_malformed_head_before_connecting() {
+    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+        .args(["cat", "not-a-head", "a.txt"])
+        .output()
+        .expect("run proofs cat");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Head"), "stderr: {stderr}");
+}
+
+#[test]
+fn cat_from_the_in_memory_store_explains_why_it_cannot_work() {
+    let head = "00".repeat(88);
+    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+        .args(["cat", &head, "a.txt", "--network", "memory"])
+        .output()
+        .expect("run proofs cat");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not outlive"), "stderr: {stderr}");
 }

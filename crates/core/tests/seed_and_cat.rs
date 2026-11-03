@@ -1,7 +1,7 @@
 //! End-to-end tests for the first path through the engine: seed a folder, read it back
 //! (issue #5). Everything runs against the in-RAM fake 0G, so these need no network.
 
-use proofs_core::manifest::{FileNode, FolderNode};
+use proofs_core::manifest::{FileNode, FolderNode, Location};
 use proofs_core::storage::{Storage, TxSeq, fake::FakeStorage};
 use proofs_core::{Error, SourceDir, cat, read, seed};
 
@@ -96,20 +96,10 @@ fn reusing_chunks_points_the_new_manifest_at_the_old_pack() {
     dir.insert_file("a.bin", bytes(7, 5 * 1024 * 1024));
 
     let head1 = seed(&store, &dir, None).expect("first seed");
-    let first_tx = file_node(&store, &head1, "a.bin")
-        .chunks
-        .first()
-        .expect("a chunk")
-        .location
-        .tx_seq;
+    let first_tx = first_chunk_location(&store, &head1, "a.bin").tx_seq;
 
     let head2 = seed(&store, &dir, Some(&head1)).expect("second seed");
-    let second_tx = file_node(&store, &head2, "a.bin")
-        .chunks
-        .first()
-        .expect("a chunk")
-        .location
-        .tx_seq;
+    let second_tx = first_chunk_location(&store, &head2, "a.bin").tx_seq;
 
     assert_eq!(
         first_tx, second_tx,
@@ -136,7 +126,7 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
 
     // The file has many Chunks; the read should have touched only the few segments that
     // cover the requested range, not the whole Pack.
-    let file = file_node(&store, &head, "big.bin");
+    let (file, _) = file_node(&store, &head, "big.bin");
     let covering = file.chunks_for_range(offset, length).expect("hits").len();
     let fetched = store.fetched_segments().len();
     assert!(
@@ -157,16 +147,12 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
         inner: FakeStorage,
     }
     impl Storage for Corrupting {
-        fn reserve(&self, n: usize) -> proofs_core::Result<TxSeq> {
-            self.inner.reserve(n)
-        }
         fn commit(
             &self,
             drive_id: &[u8; 32],
-            base: TxSeq,
             packs: &[proofs_core::pack::Pack],
         ) -> proofs_core::Result<Vec<TxSeq>> {
-            self.inner.commit(drive_id, base, packs)
+            self.inner.commit(drive_id, packs)
         }
         fn read_range(
             &self,
@@ -233,15 +219,28 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
 // --- helpers ---------------------------------------------------------------
 
 /// Reads back the file node for `path` by walking the Manifest, for white-box checks.
-fn file_node(store: &impl Storage, head: &proofs_core::Head, path: &str) -> FileNode {
+/// Returns the node and the Pack it was read from, which its references count from.
+fn file_node(store: &impl Storage, head: &proofs_core::Head, path: &str) -> (FileNode, TxSeq) {
     let cipher = head.drive_key.cipher();
-    let sealed = store
-        .read_range(head.root.tx_seq, head.root.offset, head.root.length)
-        .expect("root");
-    let root = FolderNode::decode(&cipher.open_manifest(&sealed).expect("open")).expect("decode");
+    let fetch = |at: Location| {
+        let sealed = store
+            .read_range(at.tx_seq, at.offset, at.length)
+            .expect("read node");
+        cipher.open_manifest(&sealed).expect("open")
+    };
+    let root = FolderNode::decode(&fetch(head.root)).expect("decode");
     let entry = root.child(path).expect("entry in root");
-    let sealed = store
-        .read_range(entry.node.tx_seq, entry.node.offset, entry.node.length)
-        .expect("file node");
-    FileNode::decode(&cipher.open_manifest(&sealed).expect("open")).expect("decode")
+    let at = entry.node.resolve(head.root.tx_seq).expect("resolve");
+    (FileNode::decode(&fetch(at)).expect("decode"), at.tx_seq)
+}
+
+/// The absolute location of the first Chunk of the file at `path`.
+fn first_chunk_location(store: &impl Storage, head: &proofs_core::Head, path: &str) -> Location {
+    let (file, holder) = file_node(store, head, path);
+    file.chunks
+        .first()
+        .expect("a chunk")
+        .location
+        .resolve(holder)
+        .expect("resolve")
 }

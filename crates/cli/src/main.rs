@@ -10,19 +10,20 @@
 //! Relayer stores it (a later issue). Drive *content* never touches local disk (SPEC §1):
 //! the source directory is only ever read, and `cat` output goes to stdout.
 //!
-//! The backend is the in-RAM fake 0G for now; see [`storage_backend`] for why the
-//! persistent 0G backend is a follow-up. Because the fake does not outlive the process,
-//! `seed` verifies the round-trip in the same run, and a cross-process `cat` reports that
-//! it needs the persistent backend.
+//! Both commands default to 0G Galileo, so `cat` can read a Drive in a separate run from
+//! the `seed` that made it. See [`storage_backend`] for the networks and the dev wallet.
 
 mod head_codec;
 mod source_walk;
 mod storage_backend;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use storage_backend::{Access, Network};
 
 /// proofs: a zero-disk virtual drive backed by 0G Storage.
 #[derive(Parser)]
@@ -39,9 +40,10 @@ enum Command {
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
 
-        /// 0G network to target (recorded for when the persistent backend lands).
-        #[arg(long, value_enum, default_value_t = storage_backend::Network::Galileo)]
-        network: storage_backend::Network,
+        /// Where to commit the Drive. 0G networks charge the dev wallet in
+        /// `PROOFS_DEV_WALLET_KEY`.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
     },
 
     /// Read a file back from a Drive and write it to stdout.
@@ -51,6 +53,10 @@ enum Command {
 
         /// Slash-separated path of the file within the Drive.
         path: String,
+
+        /// The network the Drive was seeded to.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
     },
 }
 
@@ -59,7 +65,11 @@ fn main() -> ExitCode {
     match cli.command {
         None => ExitCode::SUCCESS, // `proofs --version` / `--help` handled by clap.
         Some(Command::Seed { dir, network }) => run(|| cmd_seed(&dir, network)),
-        Some(Command::Cat { head, path }) => run(|| cmd_cat(&head, &path)),
+        Some(Command::Cat {
+            head,
+            path,
+            network,
+        }) => run(|| cmd_cat(&head, &path, network)),
     }
 }
 
@@ -75,33 +85,50 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
     }
 }
 
-fn cmd_seed(dir: &std::path::Path, _network: storage_backend::Network) -> anyhow::Result<()> {
+fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {
     let source = source_walk::read_dir(dir)?;
     let files = source_walk::file_count(&source);
 
-    let store = storage_backend::connect();
+    let store = storage_backend::connect(network, Access::Write)?;
+    eprintln!(
+        "proofs: committing {files} file(s) to {}...",
+        network.label()
+    );
     let head = proofs_core::seed(&store, &source, None)?;
 
     // Prove the first promise of the issue: every file reads back byte-identical.
+    eprintln!("proofs: reading every file back to verify...");
     source_walk::verify_round_trip(&store, &head, &source)?;
 
     println!("{}", head_codec::encode(&head));
+    let hint = match network {
+        Network::Memory => {
+            "The in-memory store is gone once this process exits, so this Head cannot be \
+             read from another run."
+        }
+        Network::Galileo | Network::Mainnet => {
+            "Read a file back with `proofs cat <head> <path>`. The Head holds the Drive Key, \
+             so keep it private."
+        }
+    };
     eprintln!(
-        "proofs: seeded and verified {files} file(s) across {} Pack(s). \
-         The Head above is valid within this process; a persistent 0G backend \
-         (follow-up) is needed to `cat` it from a separate run.",
-        store.pack_count()
+        "proofs: seeded and verified {files} file(s) on {}. {hint}",
+        network.label()
     );
     Ok(())
 }
 
-fn cmd_cat(head: &str, path: &str) -> anyhow::Result<()> {
-    // Validate the Head so the error is about the backend, not a malformed Head.
-    let _head = head_codec::decode(head)?;
-    let _ = path;
-    anyhow::bail!(
-        "cross-process `cat` needs the persistent 0G backend, which is a follow-up \
-         (the in-RAM store does not outlive `seed`). `seed` already verifies the \
-         read path end to end within its own run."
-    )
+fn cmd_cat(head: &str, path: &str, network: Network) -> anyhow::Result<()> {
+    let head = head_codec::decode(head)?;
+    anyhow::ensure!(
+        network != Network::Memory,
+        "the in-memory store does not outlive `seed`, so there is nothing to read; \
+         seed to a 0G network instead"
+    );
+    let store = storage_backend::connect(network, Access::Read)?;
+    let bytes = proofs_core::cat(&store, &head, path)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
 }

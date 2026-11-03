@@ -51,8 +51,25 @@ Client (Rust, Apple Silicon):
 
 ```sh
 cargo run -p proofs-cli -- --version
-cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
+
+The build needs `protoc`, because the 0G SDK's libp2p dependency compiles `.proto` files. If
+Homebrew's `protoc` fails with a missing abseil library, download a standalone release and set
+`PROTOC` to its `bin/protoc`. Always build with `--locked`: the SDK pulls a yanked crate
+(`core2`) that Cargo resolves only from the committed `Cargo.lock`.
+
+Seed a folder to 0G Galileo and read a file back in a separate run. Until the Relayer pays for
+uploads, a dev wallet funded from the [Galileo faucet](https://faucet.0g.ai) does:
+
+```sh
+export PROOFS_DEV_WALLET_KEY=<hex private key>   # only `seed` needs it
+HEAD=$(cargo run -q --release -p proofs-cli -- seed ./some-folder)
+cargo run -q --release -p proofs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
+```
+
+The Head holds the Drive Key, so keep it private. Pass `--network memory` to `seed` to try the
+engine offline; nothing it writes outlives the process.
 
 Relayer (from `relayer/`):
 

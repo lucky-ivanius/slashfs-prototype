@@ -20,6 +20,16 @@ pub enum Error {
     #[error("manifest node is malformed")]
     Manifest(#[source] Box<bincode::ErrorKind>),
 
+    /// A Manifest reference points before the first Pack on 0G. Only a malformed node can
+    /// hold one.
+    #[error("manifest reference points {packs_back} Pack(s) before Pack {}", holder.0)]
+    InvalidRef {
+        /// The Pack the reference was read from.
+        holder: crate::storage::TxSeq,
+        /// How many Packs back it pointed.
+        packs_back: u64,
+    },
+
     /// A path component was looked up but does not exist in the Manifest.
     #[error("path not found: {0}")]
     NotFound(String),

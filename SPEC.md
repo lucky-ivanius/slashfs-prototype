@@ -142,7 +142,9 @@ sees plaintext or unwrapped keys. It provides:
 - The Manifest is a tree of encrypted nodes: one node per folder, plus a Chunk-list node for
   each file.
 - Every reference points at a location (Pack transaction sequence number, offset, length).
-  References inside the same Pack are relative to that Pack.
+  References into the same Commit are relative to the Pack that holds the referring node
+  ("n Packs back"), because 0G assigns sequence numbers only when the Commit lands. A Commit's
+  Packs share one `batchSubmit`, so their sequence numbers are consecutive.
 - A Commit rewrites only the nodes on the paths that changed. The new nodes ride in the same
   Pack as the new Chunks.
 - The Head points at the root node.

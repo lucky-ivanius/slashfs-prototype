@@ -23,6 +23,12 @@ use crate::error::{Error, Result};
 /// The length of an XChaCha20-Poly1305 nonce, in bytes.
 const NONCE_LEN: usize = 24;
 
+/// The length of a Poly1305 authentication tag, in bytes.
+const TAG_LEN: usize = 16;
+
+/// How many bytes sealing adds to a plaintext: the nonce in front and the tag behind.
+pub const SEAL_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
+
 /// The length of the keyed-BLAKE3 Chunk ID, in bytes.
 pub const CHUNK_ID_LEN: usize = 32;
 
@@ -224,6 +230,13 @@ mod tests {
         let sealed = cipher.seal_chunk(plaintext).expect("seal");
         let opened = cipher.open_chunk(&sealed).expect("open");
         assert_eq!(opened, plaintext);
+    }
+
+    #[test]
+    fn sealing_adds_exactly_the_overhead() {
+        let cipher = DriveKey::generate().cipher();
+        let sealed = cipher.seal_manifest(&[0u8; 123]).expect("seal");
+        assert_eq!(sealed.len(), 123 + SEAL_OVERHEAD);
     }
 
     #[test]

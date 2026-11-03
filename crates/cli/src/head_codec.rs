@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use proofs_core::Head;
 use proofs_core::crypto::DriveKey;
-use proofs_core::manifest::Ref;
+use proofs_core::manifest::Location;
 use proofs_core::storage::TxSeq;
 
 /// Encodes a Head as a single hex string.
@@ -45,7 +45,7 @@ pub fn decode(text: &str) -> Result<Head> {
     Ok(Head {
         drive_id,
         drive_key: DriveKey::from_bytes(key),
-        root: Ref {
+        root: Location {
             tx_seq: TxSeq(tx_seq),
             offset,
             length,
@@ -81,7 +81,7 @@ mod tests {
         let head = Head {
             drive_id: [0xab; 32],
             drive_key: DriveKey::from_bytes([0xcd; 32]),
-            root: Ref {
+            root: Location {
                 tx_seq: TxSeq(42),
                 offset: 1000,
                 length: 256,

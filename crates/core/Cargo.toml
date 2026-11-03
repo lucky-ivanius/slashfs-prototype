@@ -23,6 +23,18 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 # Error types.
 thiserror = "2"
+# The official 0G Storage Rust SDK, for the persistent 0G backend (SPEC §4.1). Pinned to
+# the commit the Phase 0 Pack Commit spike measured. It pulls a yanked transitive crate
+# (`core2`), which Cargo only resolves because `Cargo.lock` already pins it: keep the
+# lockfile and build with `--locked`.
+zg-storage-client = { git = "https://github.com/0gfoundation/0g-storage-sdk-rust", rev = "660268e4" }
+# The SDK's chain types (receipts, logs, hashes). Same version the SDK uses.
+ethers = "2.0.14"
+# The SDK is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
+# trait stays synchronous.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+futures = "0.3"
+anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"

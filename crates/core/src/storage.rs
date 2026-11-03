@@ -1,9 +1,9 @@
 //! The boundary between the engine and 0G Storage (SPEC §4.1).
 //!
 //! The engine never talks to 0G directly. It commits Packs and reads byte ranges from
-//! them through the [`Storage`] trait. The real implementation wraps the 0G Rust SDK and
-//! the storage-node segment RPC; the [`fake`] implementation keeps Packs in RAM so the
-//! engine's tests run without the network (an issue #5 acceptance criterion).
+//! them through the [`Storage`] trait. The [`zero_g`] implementation wraps the 0G Rust
+//! SDK and the storage-node segment RPC; the [`fake`] implementation keeps Packs in RAM
+//! so the engine's tests run without the network (an issue #5 acceptance criterion).
 //!
 //! Reads are expressed as byte ranges within a Pack. Because 0G serves data in 256 KiB
 //! segments built from 256-byte sectors (SPEC §7), a range is planned into the segments
@@ -64,39 +64,27 @@ pub fn plan_segments(offset: u64, length: u64) -> Vec<SegmentRequest> {
 
 /// The 0G Storage backend the engine commits Packs to and reads ranges from.
 ///
-/// It is synchronous and object-safe so the engine stays simple and can be mocked; the
-/// real 0G adapter bridges to the async SDK internally.
+/// It is synchronous so the engine stays simple and can be mocked; the real 0G backend
+/// ([`zero_g`]) bridges to the async SDK internally.
 ///
-/// A Commit is two steps so Manifest nodes can embed the absolute location of the Packs
-/// they reference (SPEC §5.3). The engine first [`reserve`](Storage::reserve)s the
-/// `pack_count` consecutive transaction sequence numbers the Commit will occupy, seals
-/// its nodes against those numbers, then [`commit`](Storage::commit)s the finished Packs
-/// at the reserved base. Because the engine's node encoding is fixed-width in the
-/// reference fields, it can size the Packs up front with placeholder references and know
-/// `pack_count` before it reserves.
+/// 0G assigns a Pack's transaction sequence number when the Commit's transaction lands,
+/// not before. Manifest nodes therefore point into their own Commit with Pack-relative
+/// references (see [`crate::manifest::PackRef`]), and the engine learns the absolute
+/// numbers from [`commit`](Storage::commit).
 pub trait Storage {
-    /// Reserves `pack_count` consecutive transaction sequence numbers and returns the
-    /// base (the sequence number of the first Pack). Pack `i` of the Commit will be at
-    /// `base + i`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Storage`](crate::error::Error::Storage) if numbers cannot be
-    /// reserved.
-    fn reserve(&self, pack_count: usize) -> Result<TxSeq>;
-
-    /// Commits a Drive's Packs in one 0G transaction at the reserved `base`.
+    /// Commits a Drive's Packs in one 0G transaction and returns their sequence numbers.
     ///
     /// Several Packs in one Commit are submitted together with `batchSubmit` (SPEC §5.2,
-    /// ADR-0004). Each Pack carries the `drive_id` as its 0G tag so a lost Head can be
-    /// rebuilt from the chain (SPEC §5.3). The returned sequence numbers line up with
-    /// `packs` in order and start at `base`.
+    /// ADR-0004), so they get consecutive sequence numbers. Each Pack carries the
+    /// `drive_id` as its 0G tag so a lost Head can be rebuilt from the chain (SPEC §5.3).
+    /// The returned numbers line up with `packs` in order. The call returns once every
+    /// Pack can be read back.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Storage`](crate::error::Error::Storage) if the submission or
     /// upload fails.
-    fn commit(&self, drive_id: &[u8; 32], base: TxSeq, packs: &[Pack]) -> Result<Vec<TxSeq>>;
+    fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>>;
 
     /// Reads the byte range `[offset, offset + length)` from the Pack named by `tx_seq`.
     ///
@@ -111,6 +99,7 @@ pub trait Storage {
 }
 
 pub mod fake;
+pub mod zero_g;
 
 #[cfg(test)]
 mod tests {

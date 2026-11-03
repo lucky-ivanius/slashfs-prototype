@@ -73,18 +73,13 @@ impl FakeStorage {
 }
 
 impl Storage for FakeStorage {
-    fn reserve(&self, pack_count: usize) -> Result<TxSeq> {
-        let mut inner = self.inner.borrow_mut();
-        let base = inner.next_seq;
-        inner.next_seq += pack_count as u64;
-        Ok(TxSeq(base))
-    }
-
-    fn commit(&self, drive_id: &[u8; 32], base: TxSeq, packs: &[Pack]) -> Result<Vec<TxSeq>> {
+    fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>> {
         let mut inner = self.inner.borrow_mut();
         let mut seqs = Vec::with_capacity(packs.len());
-        for (i, pack) in packs.iter().enumerate() {
-            let seq = base.0 + i as u64;
+        for pack in packs {
+            // Consecutive numbers, as one `batchSubmit` on 0G gives (ADR-0004).
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
             inner.packs.insert(seq, pack.bytes().to_vec());
             inner.tags.insert(seq, *drive_id);
             seqs.push(TxSeq(seq));
@@ -137,10 +132,7 @@ mod tests {
         b.append(&[4, 5, 6]);
         let drive = [9u8; 32];
 
-        let base = store.reserve(2).unwrap();
-        let seqs = store
-            .commit(&drive, base, &[a.finish(), b.finish()])
-            .unwrap();
+        let seqs = store.commit(&drive, &[a.finish(), b.finish()]).unwrap();
 
         assert_eq!(seqs, vec![TxSeq(0), TxSeq(1)]);
         assert_eq!(store.pack_count(), 2);
@@ -153,8 +145,7 @@ mod tests {
         let mut pack = PackBuilder::new();
         let data: Vec<u8> = (0..=255).cycle().take(4000).collect();
         let (offset, _len) = pack.append(&data);
-        let base = store.reserve(1).unwrap();
-        let seqs = store.commit(&[0u8; 32], base, &[pack.finish()]).unwrap();
+        let seqs = store.commit(&[0u8; 32], &[pack.finish()]).unwrap();
 
         let got = store.read_range(seqs[0], offset + 100, 50).unwrap();
         assert_eq!(got, &data[100..150]);
@@ -167,8 +158,7 @@ mod tests {
         // Four segments' worth of data.
         let data = vec![7u8; (4 * SEGMENT_SIZE) as usize];
         pack.append(&data);
-        let base = store.reserve(1).unwrap();
-        let seqs = store.commit(&[0u8; 32], base, &[pack.finish()]).unwrap();
+        let seqs = store.commit(&[0u8; 32], &[pack.finish()]).unwrap();
 
         store.reset_fetch_log();
         // Read a small slice that lives entirely in segment 2.
