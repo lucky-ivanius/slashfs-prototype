@@ -1,0 +1,9 @@
+[package]
+name = "proofs-core"
+description = "The proofs engine: Chunks, encryption, Packs, the Manifest tree, and the Commit pipeline."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

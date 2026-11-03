@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/nfs", "crates/cli"]
+# Phase 0 spikes are throwaway and build on their own.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+proofs-core = { path = "crates/core" }
+proofs-nfs = { path = "crates/nfs" }

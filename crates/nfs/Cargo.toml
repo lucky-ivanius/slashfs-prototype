@@ -1,0 +1,10 @@
+[package]
+name = "proofs-nfs"
+description = "The macOS mount adapter for proofs: a loopback NFSv3 server (ADR-0001)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+proofs-core.workspace = true

@@ -37,6 +37,39 @@ Because old manifests are never changed, every commit is a complete version of t
 | Linux | libfuse | Planned |
 | Windows | WinFSP / ProjectedFS | Later |
 
+## Development
+
+| Path | What it is |
+| :-- | :-- |
+| `crates/core` | The engine. No knowledge of NFS. |
+| `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
+| `crates/cli` | The `proofs` binary. |
+| `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
+| `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
+
+Client (Rust, Apple Silicon):
+
+```sh
+cargo run -p proofs-cli -- --version
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+```
+
+Relayer (from `relayer/`):
+
+```sh
+vp install
+vp dev                      # local Worker on Galileo settings; GET /health
+vp check && vp test
+vp run cf-typegen           # regenerate worker-configuration.d.ts after editing wrangler.jsonc
+vp run deploy:dev           # Worker proofs-relayer-dev, Galileo testnet
+vp run deploy:production    # Worker proofs-relayer, 0G mainnet
+```
+
+Galileo and mainnet settings live in separate Cloudflare environments in
+`relayer/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
+ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `relayer/.dev.vars` locally (see
+`.dev.vars.example`) and `wrangler secret put` for deployed Workers.
+
 ## Documentation
 
 See [`SPEC.md`](SPEC.md) for the full technical specification, or visit [proofs.0verlabs.com/docs](https://proofs.0verlabs.com/docs).
