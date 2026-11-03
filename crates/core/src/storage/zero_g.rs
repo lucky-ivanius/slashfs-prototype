@@ -79,17 +79,19 @@ impl ZeroGConfig {
 pub struct ZeroGStorage {
     runtime: tokio::runtime::Runtime,
     config: ZeroGConfig,
-    /// The dev wallet's private key (hex). Never logged.
+    /// The dev wallet's private key (hex). Never logged. It is a plain `String` (not
+    /// zeroized) because it only ever holds a test-network dev key until the Relayer
+    /// signs submissions instead (SPEC §4.2).
     wallet_key: Option<String>,
     indexer: IndexerClient,
     /// The indexer's trusted storage nodes, the fallback for every read.
     trusted: Vec<ZgsClient>,
-    /// Per-Pack read routing, filled on first read of each Pack (or by `commit`).
-    packs: Mutex<HashMap<u64, Arc<PackNodes>>>,
+    /// Read routes keyed by Pack sequence number, filled on first read (or by `commit`).
+    routes: Mutex<HashMap<u64, Arc<PackRoute>>>,
 }
 
-/// What a read needs to know about one Pack on 0G.
-struct PackNodes {
+/// How to read one Pack: where it sits in the Flow and which nodes to ask.
+struct PackRoute {
     /// The Pack's first segment in the global Flow, which decides each segment's shard.
     start_segment: u64,
     /// The Pack's size in bytes.
@@ -122,7 +124,7 @@ impl ZeroGStorage {
             wallet_key,
             indexer,
             trusted,
-            packs: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -144,7 +146,10 @@ impl ZeroGStorage {
             .select_nodes(1, &[])
             .await
             .context("selecting storage nodes for upload")?;
-        let flow_address = clients[0]
+        let first_client = clients
+            .first()
+            .context("the 0G indexer offered no storage nodes for upload")?;
+        let flow_address = first_client
             .get_status()
             .await
             .context("reading the storage node's network identity")?
@@ -155,7 +160,7 @@ impl ZeroGStorage {
             .await
             .context("connecting the uploader")?;
 
-        let datas = packs
+        let pack_data = packs
             .iter()
             .map(|p| {
                 DataInMemory::new(p.bytes().to_vec()).map(|d| Arc::new(d) as Arc<dyn IterableData>)
@@ -177,27 +182,28 @@ impl ZeroGStorage {
             task_size: UPLOAD_TASK_SIZE,
         };
         let (tx_hash, roots) = uploader
-            .batch_upload(datas, true, &opt)
+            .batch_upload(pack_data, true, &opt)
             .await
             .context("uploading Packs")?;
 
         let receipt = web3
             .get_transaction_receipt(tx_hash)
             .await
-            .context("fetching the Commit receipt")?
-            .with_context(|| format!("no receipt for Commit transaction {tx_hash:?}"))?;
+            .context("fetching the Flow transaction receipt")?
+            .with_context(|| format!("no receipt for Flow transaction {tx_hash:?}"))?;
         let seqs = submission_indices(&receipt, flow_address)?;
         ensure!(
             seqs.len() == packs.len(),
-            "Commit transaction {tx_hash:?} has {} Submit events for {} Packs",
+            "Flow transaction {tx_hash:?} has {} Submit events for {} Packs",
             seqs.len(),
             packs.len()
         );
 
         // Confirm each sequence number names the Pack we built, and remember the nodes we
         // uploaded to: they hold the Pack before the indexer knows about it.
+        let nodes = merge_nodes(&clients, &self.trusted);
         for ((&seq, root), pack) in seqs.iter().zip(&roots).zip(packs) {
-            let info = clients[0]
+            let info = first_client
                 .get_file_info_by_tx_seq(seq.0)
                 .await
                 .with_context(|| format!("reading Pack {}", seq.0))?
@@ -213,10 +219,9 @@ impl ZeroGStorage {
                 "Pack {} has the wrong size",
                 seq.0
             );
-            let nodes = merge_nodes(&clients, &self.trusted);
             self.remember(
                 seq,
-                pack_nodes(info.tx.start_entry_index, info.tx.size, nodes),
+                PackRoute::new(info.tx.start_entry_index, info.tx.size, nodes.clone()),
             );
         }
         Ok(seqs)
@@ -228,37 +233,50 @@ impl ZeroGStorage {
         offset: u64,
         length: u64,
     ) -> anyhow::Result<Vec<u8>> {
-        let pack = self.pack(tx_seq).await?;
+        let route = self.route(tx_seq).await?;
         let end = offset.checked_add(length).context("read range overflows")?;
         ensure!(
-            end <= pack.size,
+            end <= route.size,
             "range [{offset}, {end}) is past the {}-byte Pack {}",
-            pack.size,
+            route.size,
             tx_seq.0
         );
         let pieces = try_join_all(
             plan_segments(offset, length)
                 .into_iter()
-                .map(|req| fetch_piece(&pack, tx_seq, req)),
+                .map(|req| fetch_piece(&route, tx_seq, req)),
         )
         .await?;
         Ok(pieces.concat())
     }
 
-    /// Returns read routing for a Pack, looking it up on first use.
-    async fn pack(&self, tx_seq: TxSeq) -> anyhow::Result<Arc<PackNodes>> {
-        if let Some(found) = self.lock_packs().get(&tx_seq.0) {
+    /// Returns the read route for a Pack, looking it up on first use.
+    async fn route(&self, tx_seq: TxSeq) -> anyhow::Result<Arc<PackRoute>> {
+        if let Some(found) = self.lock_routes().get(&tx_seq.0) {
             return Ok(Arc::clone(found));
         }
 
         let mut info = None;
+        let mut last_error = None;
         for node in &self.trusted {
-            if let Ok(Some(found)) = node.get_file_info_by_tx_seq(tx_seq.0).await {
-                info = Some(found);
-                break;
+            match node.get_file_info_by_tx_seq(tx_seq.0).await {
+                Ok(Some(found)) => {
+                    info = Some(found);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => last_error = Some(e),
             }
         }
-        let info = info.with_context(|| format!("Pack {} is not on 0G", tx_seq.0))?;
+        let info = match (info, last_error) {
+            (Some(info), _) => info,
+            (None, Some(e)) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("looking up Pack {} on 0G", tx_seq.0))
+                );
+            }
+            (None, None) => bail!("Pack {} is not on 0G", tx_seq.0),
+        };
 
         // Ask the indexer which nodes hold this Pack (SPEC §5.4), once per Pack. If it
         // does not know yet, every trusted node is still tried.
@@ -273,19 +291,19 @@ impl ZeroGStorage {
         let nodes = merge_nodes(&located, &self.trusted);
         Ok(self.remember(
             tx_seq,
-            pack_nodes(info.tx.start_entry_index, info.tx.size, nodes),
+            PackRoute::new(info.tx.start_entry_index, info.tx.size, nodes),
         ))
     }
 
-    fn remember(&self, tx_seq: TxSeq, pack: PackNodes) -> Arc<PackNodes> {
-        let pack = Arc::new(pack);
-        self.lock_packs().insert(tx_seq.0, Arc::clone(&pack));
-        pack
+    fn remember(&self, tx_seq: TxSeq, route: PackRoute) -> Arc<PackRoute> {
+        let route = Arc::new(route);
+        self.lock_routes().insert(tx_seq.0, Arc::clone(&route));
+        route
     }
 
-    fn lock_packs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<PackNodes>>> {
+    fn lock_routes(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<PackRoute>>> {
         // The map is only a cache, so a panic elsewhere cannot leave it inconsistent.
-        self.packs
+        self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -341,7 +359,7 @@ async fn connect_wallet(rpc: &str, key: &str) -> anyhow::Result<Web3Client> {
     )))
 }
 
-/// Reads the Flow `Submit` events from a Commit receipt, in submission order. Each
+/// Reads the Flow `Submit` events from a Commit's receipt, in submission order. Each
 /// event's submission index is the Pack's transaction sequence number.
 fn submission_indices(receipt: &TransactionReceipt, flow: Address) -> anyhow::Result<Vec<TxSeq>> {
     receipt
@@ -362,16 +380,16 @@ fn submission_indices(receipt: &TransactionReceipt, flow: Address) -> anyhow::Re
 
 /// Fetches one segment-bounded piece of a range from whichever node serves it.
 async fn fetch_piece(
-    pack: &PackNodes,
+    route: &PackRoute,
     tx_seq: TxSeq,
     req: SegmentRequest,
 ) -> anyhow::Result<Vec<u8>> {
     let (start_entry, end_entry) = entry_range(req);
     let want = ((end_entry - start_entry) * SECTOR_SIZE) as usize;
-    let global_segment = pack.start_segment + req.segment;
+    let global_segment = route.start_segment + req.segment;
 
     let mut last_error = None;
-    for node in &pack.nodes {
+    for node in &route.nodes {
         if !node.shard_config().has_segment(global_segment) {
             continue;
         }
@@ -409,11 +427,13 @@ fn entry_range(req: SegmentRequest) -> (u64, u64) {
     (start, end)
 }
 
-fn pack_nodes(start_entry_index: u64, size: u64, nodes: Vec<ZgsClient>) -> PackNodes {
-    PackNodes {
-        start_segment: start_entry_index / SECTORS_PER_SEGMENT,
-        size,
-        nodes,
+impl PackRoute {
+    fn new(start_entry_index: u64, size: u64, nodes: Vec<ZgsClient>) -> Self {
+        Self {
+            start_segment: start_entry_index / SECTORS_PER_SEGMENT,
+            size,
+            nodes,
+        }
     }
 }
 
@@ -443,7 +463,10 @@ fn merge_nodes(first: &[ZgsClient], rest: &[ZgsClient]) -> Vec<ZgsClient> {
     out
 }
 
-/// Turns a backend error into the engine's, keeping the whole cause chain.
+/// Turns a backend error into the engine's, keeping the whole cause chain as text.
+///
+/// The SDK reports every failure as `anyhow::Error`, so this module uses `anyhow`
+/// internally to add context, and the public API still only exposes [`Error`].
 fn storage_error(err: anyhow::Error) -> Error {
     Error::Storage(format!("{err:#}"))
 }

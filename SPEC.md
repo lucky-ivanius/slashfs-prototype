@@ -33,6 +33,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Namespace | Encrypted Manifests on 0G's log layer; Head in a Cloudflare Durable Object; no 0G KV | [ADR-0003](docs/adr/0003-manifest-files-and-durable-object-head.md) |
 | Uploads | Chunks and Manifest nodes travel in Packs, one 0G transaction per Commit | [ADR-0004](docs/adr/0004-chunks-uploaded-in-packs.md) |
 | Durability | Saved means encrypted in RAM; Commit follows within seconds | [ADR-0005](docs/adr/0005-saved-means-encrypted-in-ram.md) |
+| Manifest references | References into the same Commit count Packs back from the referring node | [ADR-0006](docs/adr/0006-pack-relative-manifest-references.md) |
 | 0G client | Own minimal client in `crates/zg`, no SDK or `ethers`, after #7 | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
@@ -144,7 +145,8 @@ sees plaintext or unwrapped keys. It provides:
 - Every reference points at a location (Pack transaction sequence number, offset, length).
   References into the same Commit are relative to the Pack that holds the referring node
   ("n Packs back"), because 0G assigns sequence numbers only when the Commit lands. A Commit's
-  Packs share one `batchSubmit`, so their sequence numbers are consecutive.
+  Packs share one `batchSubmit`, so their sequence numbers are consecutive
+  ([ADR-0006](docs/adr/0006-pack-relative-manifest-references.md)).
 - A Commit rewrites only the nodes on the paths that changed. The new nodes ride in the same
   Pack as the new Chunks.
 - The Head points at the root node.
