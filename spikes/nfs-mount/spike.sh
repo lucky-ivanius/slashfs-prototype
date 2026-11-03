@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Helper for the issue #1 spike. Usage:
-#   spike.sh mount   [mountpoint] [port]   mount the running spike server (SPEC §6 options)
+#   spike.sh mount   [mountpoint] [port]   mount the running spike server (pre-spike SPEC §6 options)
 #   spike.sh unmount [mountpoint]          unmount it
 set -eu
 cmd=${1:?mount|unmount}

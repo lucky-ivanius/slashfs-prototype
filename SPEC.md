@@ -140,8 +140,9 @@ sees plaintext or unwrapped keys. It provides:
 5. Read-ahead fetches the next 4 Chunks when reads are sequential.
 6. **Read cache:** an LRU of RAM/8, between 256 MiB and 2 GiB. It halves on a macOS
    memory-pressure WARN and drops to the floor on CRITICAL.
-7. **Fetch timeout:** if a Chunk cannot be fetched within 4 s, the read returns `EIO`. Stalling
-   longer makes macOS show its "server not responding" dialog.
+7. **Fetch timeout:** if a Chunk cannot be fetched within 4 s, the read returns `EIO`. In the
+   Phase 0 spike macOS never flagged the mount "not responding" for a stall of 8 s or less (the
+   earliest flag came at 8.4 s), so every reply must stay well under 8 s.
 
 The 0G indexer gateway and Hot Storage are not used. The gateway downloads whole files before
 serving them, only serves finalized files, and caps them at 100 MiB. Hot Storage serves whole
@@ -194,7 +195,8 @@ files only.
 | Chunk fetch timeout | 4 s, then `EIO` |
 | Writer Lease | renewed every 30 s, expires after 2 min |
 | Quota | 100 GiB uploaded per user |
-| Mount options | `locallocks`, `rwsize=1048576`, `hard` |
+| Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
+| NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
 
 ## 7. 0G facts this design relies on
 
@@ -225,6 +227,12 @@ Checked against 0G source and mainnet in November 2026:
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
   that uploads share a Drive ID tag. All Packs come from one sponsor wallet.
+- **"Works with the apps you already use"** comes with one macOS prompt per app. macOS treats
+  the Drive as a network volume, so the first time an app other than Finder touches it, macOS
+  asks whether that app may access files on a network volume, and the app's file calls wait for
+  the answer. Onboarding explains this. A process with no app to show the dialog (launchd jobs,
+  cron, SSH sessions) can fail with `EPERM`; `proofs status` should name the permission when it
+  sees `stat` succeed and `open` fail. See ADR-0001.
 
 ## 9. Phase 0 spikes and go/no-go targets
 
@@ -235,7 +243,7 @@ Measured on Galileo and on mainnet, over a 100 Mbps link:
 | Cold random read, time to first byte | p50 ≤ 500 ms, p95 ≤ 1.5 s |
 | Sequential read throughput | ≥ 30 MB/s |
 | Commit, start to Head moved | ≤ 10 s |
-| Loopback NFS mount | Works on macOS 14, 15, 26 with no prompts, no root, no kext |
+| Loopback NFS mount | Mounts on macOS 14, 15, 26 with no password, no System Settings visit, no root, no kext; apps other than Finder ask once for network-volume access |
 | Retention | Actual 0G expiry or renewal rule confirmed |
 
 If the read targets are missed, the "open without downloading first" promise has to be

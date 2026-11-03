@@ -16,7 +16,7 @@ macOS 14 and 15 are untested.
 - **macOS 14 and 15: untested.** This Mac has no VM tooling (UTM, Tart, Parallels) to run them.
 - `nfsserve` 0.11.0, Rust 1.94.1. The server is an in-memory filesystem (`src/main.rs`) bound to
   `127.0.0.1:11111`, run as the logged-in user (uid 501).
-- Mount command, with the SPEC §6 options:
+- Mount command, with the options SPEC §6 listed before this spike:
   `mount_nfs -o vers=3,tcp,port=11111,mountport=11111,locallocks,rwsize=1048576,hard localhost:/ ~/Proofs/spike`
 
 ## Files
@@ -24,7 +24,7 @@ macOS 14 and 15 are untested.
 | File | Purpose |
 | :-- | :-- |
 | `src/main.rs` | In-memory `NFSFileSystem`. Logs every call, delays replies from a control file, and can release WRITE replies at a fixed rate. |
-| `spike.sh` | Mount and unmount with the SPEC §6 options. |
+| `spike.sh` | Mount and unmount with the pre-spike SPEC §6 options. |
 | `probe.sh` | Runs a command with a reply delay in force, and samples `nfsstat -m` and on-screen windows every 250 ms. |
 | `locktest.pl` | Takes `flock`, `fcntl(F_SETLK)` and `O_EXLOCK` locks on a file. |
 | `windows.swift` | Lists on-screen window owners. Needs no Screen Recording grant. |
@@ -34,7 +34,7 @@ Run it:
 1. `cargo build --release && swiftc -O windows.swift -o target/windows`
 2. `target/release/nfs-mount-spike 11111 /tmp/nfs-spike-delay 2>>/tmp/nfs-spike.log`. Set
    `SPIKE_RTPREF=1048576` to advertise 1 MiB reads (section 5); the default is `nfsserve`'s 124 KiB.
-3. `./spike.sh mount`. It uses the SPEC §6 options as tested, not the recommended ones.
+3. `./spike.sh mount`. It uses the pre-spike options as tested, not the recommended ones.
 4. Write `write 2000`, `* 6000` or `writerate 8388608` into `/tmp/nfs-spike-delay` to delay
    replies, or run `./probe.sh 'write 2000' dd if=/dev/zero of=$HOME/Proofs/spike/w.bin bs=1m count=64`.
 
@@ -210,4 +210,4 @@ Product consequence, not a mount change:
    user once for network-volume access, and its file calls block until the user answers.
    Onboarding has to say so. Terminal apps, editors and agents will each ask once.
 
-SPEC §6 (mount options) and §5.4 item 7 ("server not responding" timing) need the same updates.
+SPEC §6 (mount options), §5.4 item 7 ("server not responding" timing) and §9 are updated to match.
