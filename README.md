@@ -65,7 +65,8 @@ vp run deploy:production    # Worker proofs-relayer, 0G mainnet
 ```
 
 Galileo and mainnet settings live in separate Cloudflare environments in
-`relayer/wrangler.jsonc`. Secrets are never committed: use `relayer/.dev.vars` locally (see
+`relayer/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
+ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `relayer/.dev.vars` locally (see
 `.dev.vars.example`) and `wrangler secret put` for deployed Workers.
 
 ## Documentation

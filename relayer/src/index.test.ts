@@ -9,7 +9,7 @@ const env: Env = {
   ZG_INDEXER_RPC: "https://indexer-storage-testnet-turbo.0g.ai",
 };
 
-function call(path: string, init?: RequestInit): Promise<Response> {
+function fetchWorker(path: string, init?: RequestInit): Promise<Response> {
   // Requests built in tests carry no Cloudflare `cf` properties.
   const request = new Request(`https://relayer.test${path}`, init) as Request<
     unknown,
@@ -20,14 +20,14 @@ function call(path: string, init?: RequestInit): Promise<Response> {
 
 describe("GET /health", () => {
   it("answers ok with the 0G network the Worker is configured for", async () => {
-    const response = await call("/health");
+    const response = await fetchWorker("/health");
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "ok", network: "galileo" });
   });
 
   it("rejects other methods", async () => {
-    const response = await call("/health", { method: "POST" });
+    const response = await fetchWorker("/health", { method: "POST" });
 
     expect(response.status).toBe(405);
     expect(response.headers.get("allow")).toBe("GET, HEAD");
@@ -35,7 +35,7 @@ describe("GET /health", () => {
 });
 
 it("answers 404 for unknown paths", async () => {
-  const response = await call("/nope");
+  const response = await fetchWorker("/nope");
 
   expect(response.status).toBe(404);
 });
