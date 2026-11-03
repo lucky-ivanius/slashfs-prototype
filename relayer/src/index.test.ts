@@ -1,16 +1,8 @@
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vite-plus/test";
 
-import app from "./index.ts";
-
-const env: CloudflareBindings = {
-  ZG_NETWORK: "galileo",
-  ZG_CHAIN_ID: "16602",
-  ZG_EVM_RPC: "https://evmrpc-testnet.0g.ai",
-  ZG_INDEXER_RPC: "https://indexer-storage-testnet-turbo.0g.ai",
-};
-
 function fetchWorker(path: string, init?: RequestInit): Promise<Response> {
-  return Promise.resolve(app.request(path, init, env));
+  return exports.default.fetch(`https://relayer.test${path}`, init);
 }
 
 describe("GET /health", () => {

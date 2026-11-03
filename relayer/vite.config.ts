@@ -1,13 +1,16 @@
 import { cloudflare } from "@cloudflare/vite-plugin";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vite-plus";
 
 // Written by `vp run cf-typegen` (wrangler types); never edited by hand.
 const generated = ["worker-configuration.d.ts"];
 
 export default defineConfig({
-  // The Cloudflare plugin starts its own dev server, which clashes with the one Vitest
-  // creates, so tests run the Worker's handler directly in Node instead.
-  plugins: process.env.VITEST ? [] : [cloudflare({ viteEnvironment: { name: "worker" } })],
+  // Tests run inside workerd with the top-level (Galileo) bindings from wrangler.jsonc.
+  // The dev plugin starts its own server, which clashes with Vitest's, so only one loads.
+  plugins: process.env.VITEST
+    ? [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })]
+    : [cloudflare({ viteEnvironment: { name: "worker" } })],
   fmt: {
     ignorePatterns: generated,
   },
