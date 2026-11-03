@@ -1,0 +1,23 @@
+[package]
+name = "pack-commit-latency"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Phase 0 throwaway spike (proofs issue #3): time each step of a Pack Commit on 0G."
+
+# This is a throwaway spike, not part of the eventual Cargo workspace (SPEC §4.1).
+# It is deliberately standalone so it can be deleted once Phase 0 is signed off.
+[workspace]
+
+[dependencies]
+# The official 0G Storage Rust SDK (SPEC §4.1, ADR-0004). Pinned to a commit so the
+# spike's numbers are reproducible; bump the rev deliberately if you re-run against a
+# newer SDK, and re-record the measurements in FINDINGS.md when you do.
+zg-storage-client = { git = "https://github.com/0gfoundation/0g-storage-sdk-rust", rev = "660268e4" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+ethers = { version = "2.0.14", features = ["ws"] }
+hex = "0.4"
+rand = "0.8"
+tokio = { version = "1", features = ["full"] }
