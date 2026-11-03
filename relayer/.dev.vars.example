@@ -1,0 +1,9 @@
+# Copy to .dev.vars (git-ignored) for local secrets when `vp dev` needs them.
+# Use Galileo-only values here: local development never talks to mainnet.
+# Deployed secrets are set per environment, never committed:
+#   vp exec wrangler secret put <NAME>                    # dev (Galileo)
+#   vp exec wrangler secret put <NAME> --env production   # production (mainnet)
+#
+# No secrets are read yet. Expected later (SPEC §4.2):
+# CLERK_SECRET_KEY=
+# SPONSOR_PRIVATE_KEY=

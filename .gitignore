@@ -1,0 +1,10 @@
+/target
+.DS_Store
+
+# Secrets stay out of git. Local Worker secrets live in relayer/.dev.vars (see
+# relayer/.dev.vars.example); deployed ones are set with `wrangler secret put`.
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+!.dev.vars.example

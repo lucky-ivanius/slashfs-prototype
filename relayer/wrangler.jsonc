@@ -1,0 +1,34 @@
+// Two Cloudflare environments, one per 0G network (SPEC §2):
+//   - top level: the dev Worker, on the Galileo testnet. `vp dev` and `deploy:dev` use it.
+//   - "production": the alpha Worker, on 0G mainnet. Only `deploy:production` selects it,
+//     through CLOUDFLARE_ENV at build time (the Vite plugin applies environments then).
+// `vars` do not inherit, so each environment lists all of its 0G settings.
+// Secrets never go here: see .dev.vars.example.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "proofs-relayer-dev",
+  "main": "./src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "upload_source_maps": true,
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "ZG_NETWORK": "galileo",
+    "ZG_CHAIN_ID": "16602",
+    "ZG_EVM_RPC": "https://evmrpc-testnet.0g.ai",
+    "ZG_INDEXER_RPC": "https://indexer-storage-testnet-turbo.0g.ai",
+  },
+  "env": {
+    "production": {
+      "name": "proofs-relayer",
+      "workers_dev": true,
+      "preview_urls": false,
+      "vars": {
+        "ZG_NETWORK": "mainnet",
+        "ZG_CHAIN_ID": "16661",
+        "ZG_EVM_RPC": "https://evmrpc.0g.ai",
+        "ZG_INDEXER_RPC": "https://indexer-storage-turbo.0g.ai",
+      },
+    },
+  },
+}
