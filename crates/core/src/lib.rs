@@ -1,4 +1,23 @@
-//! The proofs engine (SPEC §4.1): Chunking, encryption, Packs, the Manifest tree, the read
-//! cache, the Pending buffer, the Commit pipeline, the 0G client and the Relayer client.
+//! The proofs engine (SPEC §4.1): Chunking, encryption, Packs, the Manifest tree, the
+//! read path and the Commit pipeline, plus the [`Storage`] boundary to 0G.
 //!
 //! This crate has no knowledge of NFS or any other mount mechanism.
+//!
+//! The entry points are [`seed`], which commits a folder to a [`Storage`] as one Drive
+//! and returns its [`Head`], and [`cat`]/[`read`], which read a file (or a byte range of
+//! one) back. Tests exercise all of this against the in-RAM [`storage::fake::FakeStorage`]
+//! so they run without the network (issue #5).
+
+pub mod chunk;
+pub mod crypto;
+pub mod engine;
+pub mod error;
+pub mod manifest;
+pub mod pack;
+pub mod source;
+pub mod storage;
+
+pub use engine::{Head, cat, read, seed};
+pub use error::{Error, Result};
+pub use source::{SourceDir, SourceEntry};
+pub use storage::Storage;

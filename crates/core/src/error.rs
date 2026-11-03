@@ -1,0 +1,60 @@
+//! The engine's error type (err-thiserror-lib).
+
+/// A result from the proofs engine.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Something the engine could not do.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// A Chunk or Manifest node could not be sealed.
+    #[error("encryption failed")]
+    Encrypt,
+
+    /// A Chunk or Manifest node failed to decrypt: it was truncated or a byte changed
+    /// (ADR-0002). This is the clear error the acceptance criteria require.
+    #[error("decryption failed: ciphertext was truncated or tampered with")]
+    Decrypt,
+
+    /// A Manifest node could not be (de)serialized.
+    #[error("manifest node is malformed")]
+    Manifest(#[source] Box<bincode::ErrorKind>),
+
+    /// A path component was looked up but does not exist in the Manifest.
+    #[error("path not found: {0}")]
+    NotFound(String),
+
+    /// A path named a folder where a file was expected, or the reverse.
+    #[error("path is not a {expected}: {path}")]
+    WrongKind {
+        /// What the caller expected ("file" or "directory").
+        expected: &'static str,
+        /// The path that was the wrong kind.
+        path: String,
+    },
+
+    /// A read asked for bytes beyond the end of a file.
+    #[error("read range [{offset}, {end}) is outside the {size}-byte file")]
+    RangeOutOfBounds {
+        /// The requested start offset.
+        offset: u64,
+        /// The requested end offset (exclusive).
+        end: u64,
+        /// The file's size in bytes.
+        size: u64,
+    },
+
+    /// The storage backend could not serve or accept data.
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    /// A source directory could not be read while seeding.
+    #[error("reading source {path}")]
+    Source {
+        /// The path that could not be read.
+        path: String,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+}
