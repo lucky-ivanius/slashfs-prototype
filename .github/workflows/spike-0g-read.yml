@@ -1,0 +1,49 @@
+# Throwaway: runs the issue #2 read spike from a GitHub-hosted runner, a second
+# vantage point with a fast link capped to 100 Mbps. Reads only; no keys needed.
+# Edit spikes/0g-read/ci-run.json to request a run. Delete with the spike.
+name: spike-0g-read
+
+on:
+  push:
+    paths:
+      - spikes/0g-read/ci-run.json
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: spikes/0g-read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: spikes/0g-read/go.mod
+          cache-dependency-path: spikes/0g-read/go.sum
+      - run: go build -o 0g-read .
+      - name: Link check
+        run: |
+          curl -sS -o /dev/null -w 'download to runner: %{speed_download} B/s\n' https://proof.ovh.net/files/100Mb.dat || true
+          curl -sS https://ipinfo.io/json || true
+      - name: Bench
+        run: |
+          mkdir -p out
+          jq -c '.[]' ci-run.json | while read -r run; do
+            net=$(jq -r .network <<<"$run")
+            ./0g-read bench -uploads "uploads-$net.json" \
+              -part "$(jq -r .part <<<"$run")" \
+              -limit-mbps "$(jq -r .limitMbps <<<"$run")" \
+              -exclude "$(jq -r '.exclude // ""' <<<"$run")" \
+              -sizes-mib 4,1 -random-per-size 40 \
+              -label "GitHub Actions ubuntu-latest, capped at $(jq -r .limitMbps <<<"$run") Mbps" \
+              -out "out/$(jq -r .name <<<"$run").json" 2> "out/$(jq -r .name <<<"$run").log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike-0g-read-results
+          path: spikes/0g-read/out/

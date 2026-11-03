@@ -1,0 +1,95 @@
+{
+  "network": "mainnet",
+  "files": [
+    {
+      "role": "random",
+      "root": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+      "txHash": "0xf1d7c178bc3b0a0a641991a429a73c76c541e07bf44e4440fae299892fecb0e0",
+      "txSeq": 256638,
+      "size": 67108864,
+      "startEntryIndex": 2263351296,
+      "seed": 5928267921087741907
+    },
+    {
+      "role": "random",
+      "root": "0xcc9e07934c5cc77201c6bd6e3092d626c133ab0b022245ef3141a4d7294c512a",
+      "txHash": "0x45b058d8be39839b26ed2ba327d349ad3a4377cc77a4c815574be373cccaf1f5",
+      "txSeq": 256639,
+      "size": 67108864,
+      "startEntryIndex": 2263613440,
+      "seed": 12412846671205858227
+    },
+    {
+      "role": "random",
+      "root": "0xbfaa9733e55b266c715bb997b1932f6000d5763ca390fb823da51a6cc56efc04",
+      "txHash": "0x5d037e543c4687fb211d7155932ace688f692a425f2c18980edc47862feb1038",
+      "txSeq": 256640,
+      "size": 67108864,
+      "startEntryIndex": 2263875584,
+      "seed": 17453935957727322715
+    },
+    {
+      "role": "random",
+      "root": "0x84b9005405163a0ee9af5991b26b5c7b4c056db52ea39bfdbf7208299a485dfc",
+      "txHash": "0x6730e6f7d611b78e27bb8217cbf6d7e69de6f81beea42af13f2fafbc2f951f9a",
+      "txSeq": 256641,
+      "size": 67108864,
+      "startEntryIndex": 2264137728,
+      "seed": 18250510994355733696
+    },
+    {
+      "role": "seq",
+      "root": "0xecd676db800013426f685bbea8e1afc03ddb8e081f00ff3bd92e68279b53a2f3",
+      "txHash": "0x09453be6bd7855be064dece83b2528164366cdc5d4f578a43b55fd67667ffbe0",
+      "txSeq": 256642,
+      "size": 67108864,
+      "startEntryIndex": 2264399872,
+      "seed": 12511535568240668167
+    },
+    {
+      "role": "seq",
+      "root": "0xb093de9aefe24ae51e10b9a52fcee4d6e249a3005feddd946ea7eb5fc68b3e03",
+      "txHash": "0xb32ee0aed80841ff2280d265f976dffb04c564ff5453b284af1553d767def8ca",
+      "txSeq": 256643,
+      "size": 67108864,
+      "startEntryIndex": 2264662016,
+      "seed": 10009623279968583092
+    },
+    {
+      "role": "random",
+      "root": "0x7a72e20c263766ee4f26c4f79a159f7e2f597165e2732d31275e9ff900ecf501",
+      "txHash": "0xae8bd4760404a60ccfa0289f2fd6aee013fc5280623c0a676930e3ef051cd60f",
+      "txSeq": 256645,
+      "size": 67108864,
+      "startEntryIndex": 2265186304,
+      "seed": 9531888810938169807
+    },
+    {
+      "role": "random",
+      "root": "0x103651f897c85298be8a509f13833fea7969f6688af0f831ab257885c9aff215",
+      "txHash": "0xa88e25adfe2dd9e27ad397fecfd240c382d3961b30b498888ef4838ba296172b",
+      "txSeq": 256646,
+      "size": 67108864,
+      "startEntryIndex": 2265448448,
+      "seed": 9889234545139275081
+    },
+    {
+      "role": "random",
+      "root": "0x200207f79e8fe2331471d698f60efdbb5193e33e9f9164639faef4214be72ae1",
+      "txHash": "0xf580714820399718fe45ceed0d3ce951ec6f1696ce34fb1fe34fc2f2195403b5",
+      "txSeq": 256647,
+      "size": 67108864,
+      "startEntryIndex": 2265710592,
+      "seed": 12753549915821958837
+    },
+    {
+      "role": "random",
+      "root": "0xc659fafabfbd47263c44f0f849ba5a4a0f29fa75dd9f07ffcfcfd274a127ae51",
+      "txHash": "0xbf36ffa43dd864c11d33b1e26aa41e53b2d62a38cdfdb018f38b1efaa16ffc03",
+      "txSeq": 256648,
+      "size": 67108864,
+      "startEntryIndex": 2265972736,
+      "seed": 8234850239348775718
+    }
+  ]
+}

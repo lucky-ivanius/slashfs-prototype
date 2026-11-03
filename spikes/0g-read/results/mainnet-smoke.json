@@ -1,0 +1,186 @@
+{
+  "network": "mainnet",
+  "label": "",
+  "limitMbps": 0,
+  "startedAt": "2026-11-03T10:47:34.685402Z",
+  "fetchTimeout": "4s",
+  "indexer": {
+    "Trusted": 4,
+    "Discovered": 14,
+    "ShardLayouts": {
+      "0/1": 3,
+      "0/2": 6,
+      "1/2": 8,
+      "1/4": 1
+    },
+    "FileLocations": [
+      {
+        "Root": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+        "TxSeq": 256638,
+        "Lookup": 411759750,
+        "Nodes": [
+          "http://34.169.236.186:5678 1/2",
+          "http://34.66.131.173:5678 0/2"
+        ],
+        "Covered": true
+      }
+    ]
+  },
+  "nodes": [
+    {
+      "URL": "http://34.169.236.186:5678",
+      "Shard": "1/2",
+      "ColdCall": 371382958,
+      "WarmCall": 182420791,
+      "Reachable": true
+    },
+    {
+      "URL": "http://34.66.131.173:5678",
+      "Shard": "0/2",
+      "ColdCall": 458883209,
+      "WarmCall": 228418209,
+      "Reachable": true
+    }
+  ],
+  "random": [
+    {
+      "ChunkMiB": 1,
+      "Reads": [
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 22788297,
+          "Length": 1048576,
+          "Segments": 5,
+          "FirstSeg": 246852584,
+          "Done": 549323625,
+          "SegTTFB": 237765209,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 1398632,
+          "OverTimeout": false
+        },
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 6100448,
+          "Length": 1048576,
+          "Segments": 5,
+          "FirstSeg": 309699834,
+          "Done": 492446084,
+          "SegTTFB": 263593625,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 1398632,
+          "OverTimeout": false
+        },
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 29046529,
+          "Length": 1048576,
+          "Segments": 5,
+          "FirstSeg": 254222125,
+          "Done": 679791375,
+          "SegTTFB": 252196875,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 1398632,
+          "OverTimeout": false
+        }
+      ],
+      "Done": {
+        "N": 3,
+        "Min": 492446084,
+        "P50": 549323625,
+        "P95": 679791375,
+        "Max": 679791375
+      },
+      "FirstSeg": {
+        "N": 3,
+        "Min": 246852584,
+        "P50": 254222125,
+        "P95": 309699834,
+        "Max": 309699834
+      },
+      "SegTTFB": {
+        "N": 3,
+        "Min": 237765209,
+        "P50": 252196875,
+        "P95": 263593625,
+        "Max": 263593625
+      },
+      "Failed": 0,
+      "Over4s": 0
+    },
+    {
+      "ChunkMiB": 4,
+      "Reads": [
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 58149012,
+          "Length": 4194304,
+          "Segments": 17,
+          "FirstSeg": 732843833,
+          "Done": 1485331208,
+          "SegTTFB": 478832625,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 5593404,
+          "OverTimeout": false
+        },
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 1332650,
+          "Length": 4194304,
+          "Segments": 17,
+          "FirstSeg": 236491083,
+          "Done": 1091086000,
+          "SegTTFB": 264401584,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 5593400,
+          "OverTimeout": false
+        },
+        {
+          "File": "0x2aec9146b1dbc4075d4d489ec5cad2590d9d311ecce99b518f3b7805c93571b5",
+          "Offset": 24403742,
+          "Length": 4194304,
+          "Segments": 17,
+          "FirstSeg": 522314833,
+          "Done": 985723041,
+          "SegTTFB": 620925708,
+          "Nodes": 2,
+          "Retries": 0,
+          "WireBytes": 5593400,
+          "OverTimeout": false
+        }
+      ],
+      "Done": {
+        "N": 3,
+        "Min": 985723041,
+        "P50": 1091086000,
+        "P95": 1485331208,
+        "Max": 1485331208
+      },
+      "FirstSeg": {
+        "N": 3,
+        "Min": 236491083,
+        "P50": 522314833,
+        "P95": 732843833,
+        "Max": 732843833
+      },
+      "SegTTFB": {
+        "N": 3,
+        "Min": 264401584,
+        "P50": 478832625,
+        "P95": 620925708,
+        "Max": 620925708
+      },
+      "Failed": 0,
+      "Over4s": 0
+    }
+  ],
+  "sequential": null,
+  "nodesUsed": {
+    "http://34.169.236.186:5678": 34,
+    "http://34.66.131.173:5678": 32
+  }
+}
