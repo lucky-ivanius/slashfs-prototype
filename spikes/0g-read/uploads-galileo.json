@@ -1,0 +1,95 @@
+{
+  "network": "galileo",
+  "files": [
+    {
+      "role": "random",
+      "root": "0xdecea6a499fa1409cb7bdb1e3980c1304703ac739c5a646b5308159bc7b53ce0",
+      "txHash": "0x62c477141f021207ca78744787b02673dda69522c18656a1fddcce65f252d39e",
+      "txSeq": 158133,
+      "size": 67108864,
+      "startEntryIndex": 2009333760,
+      "seed": 6959406043625987444
+    },
+    {
+      "role": "random",
+      "root": "0xa19dc0bea479b74d4d1df7af884a1fd96df8f9923e67a1612b73506a1b7bd033",
+      "txHash": "0xe77e7fd08b5d7f61dea9fd551143ceb080287577ad92e8eeb051b6f793eaf1c4",
+      "txSeq": 158134,
+      "size": 67108864,
+      "startEntryIndex": 2009595904,
+      "seed": 1040755786467498021
+    },
+    {
+      "role": "random",
+      "root": "0x34d489db732988d03d3ee9a13f72ae2d11d3154c8b5e40aeba838519ac0d70ba",
+      "txHash": "0x2b0e38f2107833410372378d585b91a9d901ba46a9e37b6680fb234daff8a627",
+      "txSeq": 158135,
+      "size": 67108864,
+      "startEntryIndex": 2009858048,
+      "seed": 9257772051195425221
+    },
+    {
+      "role": "random",
+      "root": "0x25ace4c85a04bbefd2dd6ed61c6b0b5f9b7fd974cedac4c62a526795c742fbc4",
+      "txHash": "0x2fcded77d679091482a403476e9df8d4374aed5fa2c9617b9ec133f0be2622b9",
+      "txSeq": 158136,
+      "size": 67108864,
+      "startEntryIndex": 2010120192,
+      "seed": 8855867565016198401
+    },
+    {
+      "role": "random",
+      "root": "0xeadfa107053d6081b187423c653486fc1b521769604adfd5c1f1137101528076",
+      "txHash": "0xc894171bba18dab1ae9e14070d4d6ec7fa8098fce99fdff4b9ef7c78cb675225",
+      "txSeq": 158137,
+      "size": 67108864,
+      "startEntryIndex": 2010382336,
+      "seed": 10149483047984134969
+    },
+    {
+      "role": "random",
+      "root": "0x868ea267c63ff6e11b8be9f1f1858f65ceb9b7581fbbe33df1759181563e3169",
+      "txHash": "0x5e4d6cc0c42b85ac1e88a2ca28c24033a2fcc8c4766d5567b18b09ba3ef87ffa",
+      "txSeq": 158138,
+      "size": 67108864,
+      "startEntryIndex": 2010644480,
+      "seed": 3653398598652199116
+    },
+    {
+      "role": "random",
+      "root": "0xae6d92af097827cfc1a95c9111da6756af3e2b34e80154d36ffa47e79311a7ed",
+      "txHash": "0xc6ea3efdc58e1581ed645c5be4c1c8e347024573813532784a4ce1f95e968d49",
+      "txSeq": 158139,
+      "size": 67108864,
+      "startEntryIndex": 2010906624,
+      "seed": 18269689665462666542
+    },
+    {
+      "role": "random",
+      "root": "0xf19d82382d27e1e44bcaa623c24914b2d58f8c45c6f557e8d43f19a8f83179f2",
+      "txHash": "0x58aea041f2bf21d69ab0511f2b72beb3ffda09c930aa6e89c7fecd747ceb540a",
+      "txSeq": 158140,
+      "size": 67108864,
+      "startEntryIndex": 2011168768,
+      "seed": 4423346056946306272
+    },
+    {
+      "role": "seq",
+      "root": "0x81892cad18c07e3d16e42f64652b95d87906e75864401a3448a7d39070f0cbe0",
+      "txHash": "0xc8b8afd01f74ce15ac6181fdf38241f393391266e33809b47698cf6d7188d62a",
+      "txSeq": 158141,
+      "size": 67108864,
+      "startEntryIndex": 2011430912,
+      "seed": 10379199831722068914
+    },
+    {
+      "role": "seq",
+      "root": "0x0a664cb05cc6a0c479af2a64e52583e46a4211d9ae1d8eebee2c5521118bad65",
+      "txHash": "0xbba5ba3718a7a2958dab9bc3ec84837ba6d303463a81586964549bc8194fa3ed",
+      "txSeq": 158142,
+      "size": 67108864,
+      "startEntryIndex": 2011693056,
+      "seed": 14866140488101563660
+    }
+  ]
+}

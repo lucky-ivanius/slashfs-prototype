@@ -1,3 +1,3 @@
 [
-  { "network": "mainnet", "part": "1/2", "limitMbps": 100, "name": "mainnet-ci-100mbps", "exclude": "results/mainnet-smoke.json" }
+  { "network": "galileo", "part": "1/2", "limitMbps": 100, "name": "galileo-ci-100mbps" }
 ]
