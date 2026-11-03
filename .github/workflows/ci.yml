@@ -41,6 +41,8 @@ jobs:
           working-directory: relayer
           node-version-file: .node-version
           cache: true
+      # worker-configuration.d.ts is committed; fail if wrangler.jsonc changed without it.
+      - run: vp exec wrangler types --env-interface CloudflareBindings --check
       - run: vp check
       - run: vp test
       # Build both Cloudflare environments so a broken Galileo or mainnet config fails here.

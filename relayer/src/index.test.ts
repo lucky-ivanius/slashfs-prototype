@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import worker, { type Env } from "./index.ts";
+import app from "./index.ts";
 
-const env: Env = {
+const env: CloudflareBindings = {
   ZG_NETWORK: "galileo",
   ZG_CHAIN_ID: "16602",
   ZG_EVM_RPC: "https://evmrpc-testnet.0g.ai",
@@ -10,12 +10,7 @@ const env: Env = {
 };
 
 function fetchWorker(path: string, init?: RequestInit): Promise<Response> {
-  // Requests built in tests carry no Cloudflare `cf` properties.
-  const request = new Request(`https://relayer.test${path}`, init) as Request<
-    unknown,
-    IncomingRequestCfProperties
-  >;
-  return Promise.resolve(worker.fetch(request, env));
+  return Promise.resolve(app.request(path, init, env));
 }
 
 describe("GET /health", () => {

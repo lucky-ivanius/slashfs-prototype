@@ -4,15 +4,18 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "cf-typegen": "wrangler types --env-interface CloudflareBindings",
     "dev": "vp dev",
     "build": "vp build",
     "preview": "vp build && vp preview",
     "deploy:dev": "vp build && wrangler deploy",
     "deploy:production": "CLOUDFLARE_ENV=production vp build && wrangler deploy"
   },
+  "dependencies": {
+    "hono": "^4.13.16"
+  },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^1.67.0",
-    "@cloudflare/workers-types": "^5.20261101.1",
     "@types/node": "^26.6.6",
     "typescript": "~7.0.2",
     "vite": "catalog:",

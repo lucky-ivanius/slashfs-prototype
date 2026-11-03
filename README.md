@@ -60,6 +60,7 @@ Relayer (from `relayer/`):
 vp install
 vp dev                      # local Worker on Galileo settings; GET /health
 vp check && vp test
+vp run cf-typegen           # regenerate worker-configuration.d.ts after editing wrangler.jsonc
 vp run deploy:dev           # Worker proofs-relayer-dev, Galileo testnet
 vp run deploy:production    # Worker proofs-relayer, 0G mainnet
 ```
