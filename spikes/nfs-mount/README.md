@@ -4,7 +4,11 @@ Throwaway code. It answers one question for [ADR-0001](../../docs/adr/0001-loopb
 can the proofs client mount a Drive on macOS through a loopback NFSv3 server written in Rust,
 with no root, no prompts and no kernel extension?
 
-**Verdict: go, with four changes to the mount design** (see [Changes for ADR-0001](#changes-for-adr-0001)).
+**Verdict: conditional go.** On macOS 26.5 a normal user can mount and unmount with no password,
+no System Settings visit and no kext, and Finder works. The mount design needs three changes (see
+[Changes for ADR-0001](#changes-for-adr-0001)). The SPEC §9 target ("no prompts") is not met as
+written: every app other than Finder shows a one-time network-volume privacy prompt (section 1).
+macOS 14 and 15 are untested.
 
 ## Test setup
 
@@ -25,9 +29,14 @@ with no root, no prompts and no kernel extension?
 | `locktest.pl` | Takes `flock`, `fcntl(F_SETLK)` and `O_EXLOCK` locks on a file. |
 | `windows.swift` | Lists on-screen window owners. Needs no Screen Recording grant. |
 
-Run it: `cargo build --release`, start `target/release/nfs-mount-spike 11111 /tmp/nfs-spike-delay`,
-then `./spike.sh mount`. Write `write 2000`, `* 6000` or `writerate 8388608` into
-`/tmp/nfs-spike-delay` to delay replies.
+Run it:
+
+1. `cargo build --release && swiftc -O windows.swift -o target/windows`
+2. `target/release/nfs-mount-spike 11111 /tmp/nfs-spike-delay 2>>/tmp/nfs-spike.log`. Set
+   `SPIKE_RTPREF=1048576` to advertise 1 MiB reads (section 5); the default is `nfsserve`'s 124 KiB.
+3. `./spike.sh mount`. It uses the SPEC §6 options as tested, not the recommended ones.
+4. Write `write 2000`, `* 6000` or `writerate 8388608` into `/tmp/nfs-spike-delay` to delay
+   replies, or run `./probe.sh 'write 2000' dd if=/dev/zero of=$HOME/Proofs/spike/w.bin bs=1m count=64`.
 
 ## 1. Mount and unmount as a normal user
 
@@ -44,12 +53,15 @@ then `./spike.sh mount`. Write `write 2000`, `* 6000` or `writerate 8388608` int
 **One prompt does appear: the per-app network-volume privacy prompt.** macOS treats the mount as
 a network volume (TCC service `kTCCServiceSystemPolicyNetworkVolumes`). The first time a process
 touches the Drive, macOS asks whether its responsible app may "access files on a network volume".
-The call blocks until the user answers. Here, the first `ls` from T3 Code blocked from 17:17:59
-until the user allowed it at 17:20:12 (2 min 13 s, `tccd` `AUTHREQ_PROMPTING` then
-`authReason=2`, user consent). Raycast's file indexer got the same prompt. Finder and TextEdit
-(opened from Finder) were never prompted. The grant persists per app. I found no mount option
-that avoids the prompt. Apple documents network-volume consent since macOS 10.15, so macOS 14
-and 15 probably prompt too (untested).
+The call blocks until the user answers. The user answers in the dialog itself, so no trip to
+System Settings is needed. It is not a mount prompt and does not stop the mount, but it does
+break "no prompts" for apps.
+
+Here, the first `ls` from T3 Code blocked from 17:17:59 until the user allowed it at 17:20:12
+(2 min 13 s; `tccd` logged `AUTHREQ_PROMPTING`, then `authReason=2`, user consent). Raycast's
+file indexer got the same prompt. Finder and TextEdit (opened from Finder) were never prompted.
+The grant persists per app. I found no mount option that avoids the prompt. Apple documents
+network-volume consent since macOS 10.15, so macOS 14 and 15 probably prompt too (untested).
 
 ## 2. Finder
 
@@ -81,8 +93,9 @@ anything.
 | default (no `locallocks`) | blocked for more than 45 s, killed | not reached | not reached | none. launchd started `rpc.lockd`, which looks for an NLM service that `nfsserve` does not have. |
 
 With `locallocks` every lock stays in the macOS kernel, so the server cannot see the lock calls
-Finder and other apps make. Recording them per app would need `dtrace` or `fs_usage`, which need
-root. `locallocks` is required.
+Finder and other apps make. **Which locks Finder and TextEdit take was not recorded.** That needs
+`sudo fs_usage` or `dtrace`, which I did not run because they need an admin password.
+`locallocks` is required either way.
 
 ## 3. How long a reply can stall before macOS reports the server down
 
@@ -103,11 +116,15 @@ Method: delay one LOOKUP (a `stat` of a missing name) and poll `nfsstat -m` ever
 On a mount that had already served many requests, stalls of 3–16 s were never flagged (16 runs).
 Longer stalls there were flagged at 9.6 s (40 s stall) and 19.0 s (60 s stall).
 
-**The earliest flag was at 8.4 s. No stall of 8 s or less was ever flagged.** ADR-0001's "roughly
-5 seconds" is too low. Apple's client source explains the spread: `nfs_request_timer` in
-`nfs_socket.c` flags the mount only after a request has timed out more than twice *and*
-`initialdowndelay` (5 s) has passed since the last reply on the mount. Timeouts back off, so the
-flag lands later than 5 s. A reply to *any* request resets the clock.
+**No stall of 8 s or less was ever flagged; the earliest flag was at 8.4 s.** Longer stalls are
+not always flagged, and when they are, the flag lands anywhere from 8.4 s to 19 s. The sample is
+small (1–4 runs per delay), so treat 8 s as a ceiling to stay well under, not a safe target.
+ADR-0001's "roughly 5 seconds" is too low.
+
+Apple's client source explains the spread. `nfs_request_timer` in `nfs_socket.c` flags the mount
+only after a request has timed out more than twice *and* `initialdowndelay` (5 s) has passed
+since the last reply on the mount. Timeouts back off, so the flag lands later than 5 s. A reply
+to *any* request resets the clock.
 
 **The "Server connections interrupted" dialog: not confirmed.** During the 60 s stall a 261 × 163
 window owned by `loginwindow` appeared, centred near the top of the screen, 33.4 s into the stall
@@ -138,7 +155,10 @@ arriving:
 With `wsize` of 512 KiB or more, a WRITE reply delay of 30 ms or more makes the macOS client send
 about 40 WRITEs, then send nothing for 20–30 s. During the gap both TCP queues on the connection
 are empty and the server is idle, so the client holds the data. Writes resume in bursts on a
-30 s cadence. A 10 ms delay does not trigger it: 128 MiB took 0.35 s.
+30 s cadence.
+
+`dd` of 128 MiB with a 1 MiB wsize: 10 ms per reply took 0.35 s (no stall), 30 ms took 50.1 s and
+50 ms took 60.3 s.
 
 `dd` of 64 MiB with every WRITE reply delayed:
 
@@ -173,13 +193,21 @@ Other `nfsserve` behaviour that matters:
 
 ## Changes for ADR-0001
 
+Mount design:
+
 1. **Mount options:** use `rsize=1048576,wsize=262144` instead of `rwsize=1048576`. Keep
-   `locallocks` and `hard`. With 1 MiB writes, any WRITE reply slower than about 30 ms stalls
-   writers for up to 30 s, and Pending backpressure (SPEC §5.5) depends on delayed WRITE replies.
-2. **Override `fsinfo`** in the `MountAdapter` to advertise `rtpref` = 1 MiB and `wtpref` equal
-   to the write size. Otherwise reads stay at 124 KiB.
-3. **Stall budget:** the measured threshold is about 8.5 s or more, not 5 s. SPEC's 4 s Chunk
-   fetch timeout and 2 s WRITE hold fit inside it. Keep every reply under 8 s.
+   `locallocks` and `hard`. With 1 MiB writes, a WRITE reply of 30 ms or more stalls writers for
+   up to 30 s, and Pending backpressure (SPEC §5.5) depends on delayed WRITE replies.
+2. **Override `fsinfo`** in the `MountAdapter` to advertise `rtpref` = 1 MiB. Otherwise reads
+   stay at 124 KiB. (All runs kept `nfsserve`'s `wtpref` of 1 MiB; the mount option alone set the
+   write size.)
+3. **Stall budget:** no stall of 8 s or less was flagged, against ADR-0001's "roughly 5 seconds".
+   SPEC's 4 s Chunk fetch timeout and 2 s WRITE hold fit well inside it.
+
+Product consequence, not a mount change:
+
 4. **Network-volume privacy prompt:** every app other than Finder that opens the Drive asks the
    user once for network-volume access, and its file calls block until the user answers.
    Onboarding has to say so. Terminal apps, editors and agents will each ask once.
+
+SPEC §6 (mount options) and §5.4 item 7 ("server not responding" timing) need the same updates.
