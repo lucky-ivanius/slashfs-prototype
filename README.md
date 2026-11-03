@@ -22,18 +22,18 @@
 
 proofs mounts a userspace file server that the OS talks to like any local drive, then maps reads and writes to 0G Storage:
 
-- **Content chunks** are FastCDC-chunked, encrypted, and stored immutably on 0G's content-addressed log layer.
-- **The filesystem namespace** (directory tree + metadata + chunk maps) lives as a mutable manifest on 0G's KV layer.
-- **Reads** fetch byte ranges on demand through 0G's Hot Storage fast path, decrypt in RAM, and serve — never touching disk.
-- **Writes** land in an in-RAM buffer, then flush as new encrypted chunks plus a manifest update, which other devices pick up to sync.
+- **Content** is cut into content-defined chunks, encrypted on your machine, and uploaded to 0G in packs, one transaction per commit.
+- **The filesystem tree** (folders, file metadata, chunk lists) is stored as encrypted manifests on 0G too. A small pointer to the latest manifest is the only mutable state.
+- **Reads** fetch just the chunks that cover the requested range straight from 0G storage nodes, decrypt them in RAM, and serve them, without touching disk.
+- **Writes** land encrypted in an in-RAM buffer and are committed to 0G a few seconds later. Mount the drive on another machine and it's there.
 
-Because chunks are content-addressed and immutable, versioning and drive forks come essentially for free.
+Because old manifests are never changed, every commit is a complete version of the drive.
 
 ## Platforms
 
 | Platform | Mount backend | Status |
 | :-- | :-- | :-- |
-| macOS | NFS/FSKit userspace server (no kext, no reboot) | In progress |
+| macOS | Loopback NFS server in userspace (no kext, no reboot) | In progress |
 | Linux | libfuse | Planned |
 | Windows | WinFSP / ProjectedFS | Later |
 

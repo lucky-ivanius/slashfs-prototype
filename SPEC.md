@@ -1,299 +1,259 @@
-# Technical Specification: Zero-Disk Virtual Drive on 0G Storage
+# Technical Specification: proofs MVP
 
-> Status: v2 (macOS-first). Supersedes v1 (FUSE/relayer draft).
-> Product shape: terabytes of files that appear as a normal drive, open instantly over the
-> network, and use zero local disk, backed by **0G Storage** with client-side E2E encryption.
-
----
-
-## 1. Product Vision
-
-A single persistent drive that mounts on the user's machine and behaves like a normal local
-disk, while all data actually lives in 0G Storage.
-
-Headline promises (the marketing, and the engineering bar):
-- **Terabytes of files, zero bytes on disk.** Nothing is persisted to the local disk; data is
-  streamed from 0G and cached only in RAM.
-- **Instant open.** Files open immediately by streaming the needed byte ranges on demand,
-  rather than downloading the whole file first. (Honestly: perceived-instant, bounded by the
-  user's internet connection — acceptable and good as a marketing claim.)
-- **Works with the apps you already use.** Finder, Excel, Blender, Premiere, editors, and AI
-  agents see it as a normal drive. No plugins.
-- **Private by default.** Client-side E2E encryption; 0G storage nodes only ever see ciphertext.
-- **Persistent, synced, versioned.** Save on one machine, see it on another in seconds. Every
-  change is a new version (0G's content-addressed model gives this for free).
-
-Non-goals (v2): Windows (comes later), true multi-writer real-time conflict resolution
-(we do last-writer-wins + versioning first).
+> Status: v3 (MVP). Supersedes v2. Decisions are recorded in [`docs/adr/`](docs/adr/) and
+> terms are defined in [`GLOSSARY.md`](GLOSSARY.md); this document uses the glossary's terms.
 
 ---
 
-## 2. The macOS Mount Decision (and why)
+## 1. Product and MVP scope
 
-Three ways to present a userspace filesystem as a drive on macOS. We evaluated all three
-against the product promises above.
+proofs is a zero-disk virtual drive. A Drive mounts on the user's Mac like a normal disk, while
+its encrypted content lives on 0G Storage and is only ever held locally in RAM.
 
-| Approach | Kext / reboot / security downgrade | Arbitrary mount path | True zero-disk | On-demand range reads | Apple-sanctioned |
-| :-- | :-- | :-- | :-- | :-- | :-- |
-| **macFUSE** | **Yes — kext, Recovery reboot, Reduced Security** | Yes | Yes | Yes | Declining (legacy kext) |
-| **File Provider** (`NSFileProviderReplicatedExtension`) | No | **No** (`~/Library/CloudStorage/`) | **No** (system-managed on-disk replica) | Opt-in only | Yes (best Finder UX) |
-| **NFS / FSKit userspace server** (FUSE-T style) | No | Yes | **Yes** | Yes | Gray area |
+The MVP proves these promises on macOS:
 
-### Decision: NFS/FSKit userspace file server (FUSE-T style) on macOS.
+- **Zero bytes on disk.** Drive content and metadata are never written to local disk by proofs.
+- **Open without downloading first.** Reads fetch only the Chunks that cover the requested range.
+- **Private by default.** Everything leaving the Mac is encrypted with keys only the user holds.
+- **Persistent across machines.** Files saved on one Mac are there when the Drive is mounted on
+  another Mac.
 
-Rationale tied to the product promises:
-- **macFUSE is rejected.** It is a kernel extension. On Apple Silicon the user must boot into
-  Recovery (1TR), drop to Reduced Security, enable user-managed kexts, and reboot. That is a
-  reboot + a permanent lowering of boot security just to mount a drive — unacceptable UX for a
-  product sold on trust. Confirmed by Apple's security guide and the macFUSE wiki.
-- **File Provider is rejected for this product** — not because it's bad (it powers OneDrive /
-  Dropbox / Google Drive and has the best Finder integration), but because it structurally
-  breaks two headline promises:
-  - It is a **replicated** model: the OS keeps a **decrypted on-disk replica** under
-    `~/Library/CloudStorage/`. That defeats "zero bytes on disk."
-  - Domains can only live under `~/Library/CloudStorage/<provider>/` — **no arbitrary mount
-    path**. The product must present as a normal drive at a path of its choosing; File
-    Provider can't.
-  - Byte-range reads require the opt-in `NSFileProviderPartialContentFetching` capability;
-    whole-file materialization is the default.
-- **NFS/FSKit userspace server (the FUSE-T approach) is selected.** It runs entirely in user
-  space, needs **no kext, no reboot, no security downgrade**, mounts at an **arbitrary path**,
-  and — critically — the kernel sends read/write/getattr calls to **our** userspace server, so
-  **we** decide to serve reads from a RAM cache + 0G range fetch and never touch local disk.
-  This is what makes the "zero bytes on disk + normal drive + no extensions" claim
-  achievable. (EdenFS and FUSE-T both use NFS-to-kernel on macOS.)
+**Audience:** a closed alpha of about 5–20 invited users. Sign-in is invite-only, there is no
+billing, and every user has a 100 GiB quota.
 
-Known tradeoff / risk to own: this is a **gray area**, not an Apple-blessed API surface. It
-relies on macOS's NFS client behavior and/or FSKit. A future macOS could change it.
-Mitigation: isolate everything behind a `MountAdapter` interface (Section 6) so the macOS
-backend can be swapped (e.g. to FSKit proper, or File Provider in a degraded "cached" mode)
-without touching the core engine. Track Apple's **FSKit** as the long-term sanctioned target.
+**Out of scope for the MVP:** live sync between Macs that are mounted at the same time, a
+version browser, Drive fork, garbage collection, storage renewal, a Swift app, Linux, Windows.
 
-Per-platform mount backends:
-- **macOS:** NFS/FSKit userspace server (v2 focus).
-- **Linux:** libfuse (true zero-disk, arbitrary mount).
-- **Windows (later):** WinFSP or ProjectedFS.
+## 2. Decisions
 
----
+| Area | Decision | Record |
+| :-- | :-- | :-- |
+| macOS mount | Loopback NFSv3 server written in Rust, mounted with `mount_nfs` | [ADR-0001](docs/adr/0001-loopback-nfs-mount-on-macos.md) |
+| Encryption | XChaCha20-Poly1305 per Chunk; keyed BLAKE3 Chunk IDs; dedup within a Drive only | [ADR-0002](docs/adr/0002-chunk-encryption-and-dedup.md) |
+| Namespace | Encrypted Manifests on 0G's log layer; Head in a Cloudflare Durable Object; no 0G KV | [ADR-0003](docs/adr/0003-manifest-files-and-durable-object-head.md) |
+| Uploads | Chunks and Manifest nodes travel in Packs, one 0G transaction per Commit | [ADR-0004](docs/adr/0004-chunks-uploaded-in-packs.md) |
+| Durability | Saved means encrypted in RAM; Commit follows within seconds | [ADR-0005](docs/adr/0005-saved-means-encrypted-in-ram.md) |
+| Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
+| Identity | Clerk, invite-only | §4.2 |
+| Concurrency | One Writer Lease per Drive; other Macs mount read-only | §5.6 |
+| Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
-## 3. 0G Storage as the Backend
-
-Verified capabilities from the 0G Storage client/SDK and docs that this design relies on:
-
-- **Segment-based storage with on-chain Merkle roots.** The Flow contract receives storage
-  requests + metadata and maintains the global storage Merkle root. Files are addressed by
-  their Merkle **root hash**.
-- **Partial retrieval via gateway.** The indexer exposes a RESTful gateway:
-  `GET /file?root=<root>` (or `?txSeq=`), and folder-aware `GET /file/{root}/path/to/file`.
-  Uploads are **per-segment**: `POST /file/segment` with `{root|txSeq, index, data, proof}`.
-  Segment granularity + Merkle proofs are what make on-demand ranged reads feasible.
-- **Hot Storage fast path.** A hot-router pre-caches on a hot node for faster downloads, with
-  automatic fallback to the regular indexer/node path on a cache miss. This is our primary
-  lever for **low time-to-first-byte** (the thing that makes "instant open" feel instant).
-- **KV layer with millisecond reads + mutability.** A Key-Value layer sits on top of the
-  append-only log layer and supports mutable, queryable state. This is where our **mutable
-  filesystem namespace** lives (see 3.1).
-- **Client-side encryption built in.** SDK supports AES-256-CTR client-side encryption for
-  uploads and KV streams; we layer our own E2EE key management on top.
-- **Throughput:** ~30+ MB/s measured on mainnet; good enough for streaming media/large-file
-  workflows when combined with hot-path prefetch.
-
-### 3.1 Immutable log + mutable namespace (the core modeling decision)
-
-0G's log layer is **append-only and content-addressed** — a chunk's identity IS its Merkle
-root, so you cannot mutate a chunk in place. A real filesystem needs overwrite/rename/delete.
-We resolve this the standard way:
-
-- **Content chunks (immutable) -> 0G Log layer.** File data is FastCDC-chunked, each chunk
-  E2E-encrypted, uploaded as segments, addressed by root hash. Editing a file produces *new*
-  chunks with *new* roots; old chunks remain (this is what gives us free versioning).
-- **Filesystem namespace (mutable) -> 0G KV layer.** The directory tree, file metadata, and
-  each file's ordered list of `{chunk_root, offset, length, iv}` live in the KV layer as the
-  **manifest**. A "write" ultimately = upload new encrypted chunks, then update the KV manifest
-  entry to point at them. Sync across devices = other clients read the updated KV manifest.
-- **Versioning / fork.** Because chunks are content-addressed and immutable, a version is just a
-  prior manifest; forking a whole drive is copying a manifest pointer, not bytes.
-
----
-
-## 4. Architecture
+## 3. Architecture
 
 ```
-+--------------------------------------------------------------------------------+
-|                               LOCAL HOST (macOS)                               |
-|                                                                                |
-|   Finder / Apps / AI Agents                                                    |
-|            |  (open, read, write, stat — normal POSIX/VFS)                     |
-|            v                                                                   |
-|   macOS kernel NFS client  ---- loopback NFS/FSKit ---->  Userspace Mount Srv  |
-|            (mounts drive at arbitrary path, no kext)              |            |
-|                                                                  v             |
-|                                                     +--------------------------+|
-|                                                     |      CORE ENGINE (RAM)   ||
-|                                                     |  - VFS state machine     ||
-|                                                     |  - Manifest cache (tree) ||
-|                                                     |  - LRU chunk cache (RAM) ||
-|                                                     |  - FastCDC chunker       ||
-|                                                     |  - E2EE (AES-256)        ||
-|                                                     |  - Write ring-buffer     ||
-|                                                     |  - Prefetcher            ||
-|                                                     +------------+-------------+|
-|                                                                  |             |
-|   E2EE key: macOS Keychain (auto) + recovery phrase (any mgr)    |             |
-+------------------------------------------------------------------|-------------+
-                              [Read path]                     [Write path]
-                                   |                                |
-                    GET /file?root=... (ranged)         POST /file/segment (+proof)
-                    via Hot Storage router (fast)        + KV manifest update
-                                   |                                |
-                                   v                                v
-+--------------------------------------------------------------------------------+
-|                               0G STORAGE NETWORK                                |
-|   Log layer: immutable E2E-encrypted FastCDC chunks (addressed by Merkle root)  |
-|   KV  layer: mutable, encrypted filesystem manifest (tree + chunk maps)         |
-|   Flow contract: global Merkle root / on-chain commitment                       |
-+--------------------------------------------------------------------------------+
-            ^ on-chain submission (optional Relayer for gas sponsorship, Section 7)
++------------------------------- Mac (Apple Silicon, macOS 14+) -------------------------------+
+|  Finder / apps / agents                                                                       |
+|        | POSIX file calls                                                                     |
+|  macOS kernel NFS client --- localhost NFSv3 ---> proofs client (Rust, launchd agent)         |
+|                                                     - NFS server (nfsserve)                   |
+|                                                     - Manifest tree (RAM)                     |
+|                                                     - read cache, read-ahead (RAM)            |
+|                                                     - Pending buffer (RAM, encrypted)         |
+|                                                     - FastCDC, XChaCha20-Poly1305, Packs      |
+|  macOS Keychain: Master Key                         |                     |                   |
++-----------------------------------------------------|---------------------|-------------------+
+                       Pack segments up / down      |                     | HTTPS (Clerk JWT)
+                       (storage node RPC)           v                     v
++------------------- 0G Storage ----------------------+   +------- Cloudflare: Relayer -------------+
+|  storage nodes: Packs (ciphertext) in 256 KiB        |   |  Worker (TypeScript, Vite+)             |
+|  segments; indexer: node discovery                   |   |  Durable Object per Drive: Head,        |
+|  Flow contract: one submission per Commit  <---------+---|    Writer Lease, wrapped Drive Key      |
++------------------------------------------------------+   |  Durable Object: sponsor wallet nonces |
+                                                           |  quota per user                        |
+                                                           +----------------------------------------+
 ```
 
----
+## 4. Components
 
-## 5. Data Flow
+### 4.1 Client (Rust)
 
-### 5.1 Mount & cold start
-1. User signs in; client fetches the E2EE master key from the macOS Keychain (or prompts for
-   the recovery phrase on a new device).
-2. Client reads the **root manifest** from the 0G KV layer, decrypts it, builds the in-RAM
-   directory tree. No file *contents* are fetched yet.
-3. Client starts the userspace NFS/FSKit server and issues the mount. The drive appears at the
-   chosen path. Enumeration is served from the manifest — so browsing is instant and downloads
-   nothing.
+One Cargo workspace:
 
-### 5.2 Read (instant open)
-1. App opens a file -> kernel issues `read(offset, len)` to our server.
-2. Engine maps the range to chunk(s) via the manifest. If a chunk is in the RAM LRU cache,
-   serve immediately.
-3. On miss: `GET /file?root=<chunk_root>` through the **Hot Storage router** (low TTFB),
-   decrypt in RAM, serve the requested bytes, insert into LRU. **Nothing is written to disk.**
-4. Prefetcher reads ahead sequentially (and uses app-specific heuristics, e.g. media/scrub
-   patterns) to keep perceived latency low.
+- `crates/core`: Chunking, encryption, Packs, the Manifest tree, the read cache, the Pending
+  buffer, the Commit pipeline, the 0G client and the Relayer client. It has no knowledge of NFS.
+- `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
+- `crates/cli`: the `proofs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
+  `launchd` agent that keeps a Drive mounted.
 
-### 5.3 Write
-1. `write(offset, data)` lands in the in-RAM write ring-buffer; the call is acknowledged with
-   sub-ms latency. Reads of not-yet-flushed ranges are served from this buffer (read-through).
-2. Background workers FastCDC-chunk dirty regions, AES-256-encrypt each chunk in RAM.
-3. Chunks upload to 0G via `POST /file/segment` with Merkle proofs. On confirmation, the engine
-   updates the **KV manifest** to point the file's affected ranges at the new chunk roots, then
-   drops the bytes from the RAM buffer.
-4. Other devices on the same drive observe the KV manifest change and refresh their view (sync).
+The 0G client uses the official Rust SDK
+([0g-storage-sdk-rust](https://github.com/0gfoundation/0g-storage-sdk-rust)) where it fits, and
+calls storage-node JSON-RPC directly for ranged reads.
 
-### 5.4 Sync, versioning, fork
-- Sync = re-read changed KV manifest entries; content-addressing means unchanged chunks are
-  never re-fetched.
-- Version = retained prior manifest snapshot (chunks are immutable, so old versions stay valid).
-- Fork a drive = copy a manifest pointer; zero bytes copied.
+### 4.2 Relayer (TypeScript on Cloudflare)
 
----
+A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `relayer/`. It never
+sees plaintext or unwrapped keys. It provides:
 
-## 6. Core Engine & the MountAdapter abstraction
+- **Sign-in check:** verifies the Clerk JWT on every call; only invited accounts pass.
+- **Quota:** counts uploaded Pack bytes per user and rejects submissions over 100 GiB.
+- **Pack submission:** takes a Pack's Merkle root and size from the client, signs and sends the
+  0G Flow submission from the sponsor wallet, and returns the transaction sequence number. A
+  single Durable Object assigns wallet nonces one at a time, because concurrent transactions
+  from one wallet otherwise collide.
+- **Drive state** (one Durable Object per Drive): the Head, the Writer Lease, and the Drive Key
+  wrapped under the Master Key. The Head moves only by compare-and-swap.
 
-The pipeline (manifest, FastCDC, E2EE, caches, 0G client) is **platform-independent**. Only the
-OS surface differs, behind one interface:
+## 5. Data model and flows
 
-```
-MountAdapter (per-platform)
-  enumerate(dir)            -> items from manifest
-  getattr(path)             -> metadata
-  read(path, off, len)      -> bytes   (RAM cache -> 0G ranged fetch)
-  write(path, off, bytes)   -> ack     (RAM ring-buffer)
-  flush/commit(path)        -> upload chunks + update KV manifest
-  unlink / rename / mkdir   -> KV manifest mutation
+### 5.1 Keys
 
-Implementations:
-  macOS  : NFS/FSKit userspace server  (v2)
-  Linux  : libfuse
-  Windows: WinFSP / ProjectedFS        (later)
-```
+- The **Master Key** is 256 random bits created on the first Mac. It is shown once as a 24-word
+  BIP39 **Recovery Phrase** and stored in the macOS Keychain.
+- Each **Drive Key** is 256 random bits, wrapped (encrypted) under the Master Key with
+  XChaCha20-Poly1305 and stored in the Drive's Durable Object.
+- Keys for Chunk encryption, Chunk IDs and Manifest encryption are derived from the Drive Key
+  with HKDF, one key per purpose.
+- No key rotation in the MVP.
 
-Only the macOS adapter carries the NFS/FSKit gray-area risk; swapping it (e.g. to File Provider
-"cached" mode or native FSKit) does not touch the engine.
+### 5.2 Chunks and Packs
 
----
+- File content is cut with FastCDC: minimum 256 KiB, average 1 MiB, maximum 4 MiB.
+- **Chunk ID** = BLAKE3 of the plaintext, keyed with the Drive's Chunk ID key. If a Chunk ID is
+  already in the Drive, the Chunk is not uploaded again.
+- Each Chunk is encrypted with XChaCha20-Poly1305 and a random 24-byte nonce.
+- A **Pack** is one 0G file holding the encrypted Chunks and Manifest nodes of one Commit. It is
+  sized to a 0G padding boundary (power of two, or a multiple of nextPow2/16) and capped at
+  64 MiB by default. A Commit that needs more than one Pack submits them in one `batchSubmit`.
+- Every Pack upload carries a 0G tag containing the random Drive ID, so the Head can be rebuilt
+  from the chain later.
 
-## 7. Auth, Billing, Keys, and the Relayer
+### 5.3 Manifest tree
 
-- **Identity & billing:** Clerk (OAuth / passkeys / JWT, subscription + quota tiers). Short-lived
-  JWT authenticates client -> backend calls.
-- **E2EE key management:**
-  - Random 256-bit master key generated client-side on first setup.
-  - Stored in **macOS Keychain** for seamless auto-mount.
-  - A human-readable **recovery phrase** is shown once; the user saves it in any password
-    manager (1Password, iCloud Keychain, Bitwarden). *(No first-party 1Password integration
-    implied — manager-agnostic.)*
-  - New-device flow: sign in with Clerk (restores subscription) + enter recovery phrase
-    (restores data access + repopulates Keychain).
-- **Relayer (gas sponsorship) — optional but recommended:** 0G writes require on-chain Flow
-  submissions and gas. To keep a Web2 UX (no wallet, no gas for the end user), a backend Relayer
-  verifies the Clerk JWT + quota, then signs/sponsors the 0G Chain submission from a sponsor
-  wallet over dedicated RPC. This also sidesteps public RPC rate limits. Encrypted chunk
-  payloads stream directly to 0G; only the commitment goes through the Relayer.
+- The Manifest is a tree of encrypted nodes: one node per folder, plus a Chunk-list node for
+  each file.
+- Every reference points at a location (Pack transaction sequence number, offset, length).
+  References inside the same Pack are relative to that Pack.
+- A Commit rewrites only the nodes on the paths that changed. The new nodes ride in the same
+  Pack as the new Chunks.
+- The Head points at the root node.
+- Old nodes are never changed, so every past Head is a complete, readable version.
 
----
+### 5.4 Read
 
-## 8. Honesty notes on the marketing claims
+1. On mount, the client fetches the Head from the Relayer, then the Manifest nodes it needs,
+   lazily, by folder. Listing a folder never fetches file content.
+2. A `read(offset, len)` maps to the Chunks that cover the range.
+3. If a Chunk is in the read cache, it is served from RAM.
+4. On a cache miss, the client asks the 0G indexer which storage nodes hold each 256 KiB
+   segment. It fetches the segments in parallel with `zgs_downloadSegmentByTxSeq`, checks and
+   decrypts the Chunk, serves the bytes, and caches the Chunk.
+5. Read-ahead fetches the next 4 Chunks when reads are sequential.
+6. **Read cache:** an LRU of RAM/8, between 256 MiB and 2 GiB. It halves on a macOS
+   memory-pressure WARN and drops to the floor on CRITICAL.
+7. **Fetch timeout:** if a Chunk cannot be fetched within 4 s, the read returns `EIO`. Stalling
+   longer makes macOS show its "server not responding" dialog.
 
-- **"Zero bytes on disk":** True for data content on macOS/Linux with this architecture (RAM
-  cache only). Be precise internally that app-managed temp files, swap, and memory pressure are
-  OS behaviors outside our control; the claim is about *our* storage of drive data.
-- **"Instant open":** Perceived-instant via ranged reads + hot-path prefetch, **bounded by the
-  user's connection**. Good and fair as marketing; set expectations for very large first reads
-  over slow links.
-- **"Private / zero-knowledge":** Storage nodes only ever see ciphertext; the key never leaves
-  the client. Accurate.
+The 0G indexer gateway and Hot Storage are not used. The gateway downloads whole files before
+serving them, only serves finalized files, and caps them at 100 MiB. Hot Storage serves whole
+files only.
 
----
+### 5.5 Write and Commit
 
-## 9. Technical Requirements
+1. NFS WRITEs are chunked and encrypted into the **Pending** buffer and answered as `FILE_SYNC`.
+   An app's `close()` returns as soon as the data is in RAM.
+2. **Pending buffer cap:** RAM/8, clamped to 256 MiB–1 GiB, not locked in RAM. When the buffer
+   is full, the server delays WRITE replies so the app's `write()` waits. It never answers with
+   `JUKEBOX` or `NOSPC` for this. Delayed replies are released at the upload rate, so the server
+   always answers something within about 2 s and macOS never sees a stalled server. On memory-pressure WARN the cap halves; on CRITICAL it drops to the floor.
+3. **A Commit starts** when Pending data has been idle for 2 s, or when it reaches 64 MiB. At
+   most one Commit per Drive is in flight; new writes collect for the next one.
+4. **The Commit pipeline:**
+   1. Build the Pack: new Chunks plus the rewritten Manifest nodes.
+   2. Compute its Merkle root locally.
+   3. Have the Relayer submit it.
+   4. Upload the segments to storage nodes once they have the transaction.
+   5. Wait until the Pack is finalized.
+   6. Move the Head with compare-and-swap against the Head the Commit started from.
+5. Rename, delete, truncate and mkdir change only Manifest nodes, and are Committed the same way.
+6. macOS metadata files (`._*` AppleDouble files and `.DS_Store`) are stored like any other file.
+7. `proofs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
+   is Pending.
+8. **While offline,** writes stay Pending up to the cap; then writes wait.
 
-| Module | Strategy / Technology |
-| :--- | :--- |
-| **macOS mount** | **NFS/FSKit userspace server (FUSE-T style)** — no kext, no reboot, arbitrary path, zero-disk |
-| **Linux mount** | libfuse |
-| **Windows mount (later)** | WinFSP / ProjectedFS |
-| **Storage backend** | **0G Storage** — Log layer (immutable chunks) + KV layer (mutable manifest) + Hot Storage fast path |
-| **Retrieval** | 0G indexer gateway `GET /file?root=...` ranged, via Hot Storage router for low TTFB |
-| **Ingestion** | `POST /file/segment` with Merkle proofs; KV manifest update on confirm |
-| **Chunking** | FastCDC (~2 MiB target), content-addressed |
-| **Encryption (E2EE)** | Client-side AES-256 (align with 0G SDK AES-256-CTR) or XChaCha20-Poly1305 |
-| **Caching** | RAM-only LRU chunk cache + in-RAM manifest; **nothing on disk** |
-| **Writes** | In-RAM ring-buffer (adaptive size), batched chunk upload + KV manifest commit |
-| **Auth & billing** | Clerk (JWT, subscriptions, quotas) |
-| **Gas / on-chain** | Optional Relayer with sponsored wallet + dedicated 0G RPC |
-| **Key persistence** | macOS Keychain (primary) + manager-agnostic recovery phrase (backup) |
+### 5.6 More than one Mac
 
----
+- The **Writer Lease** for a Drive lives in its Durable Object.
+- The Mac holding it mounts read-write and renews it every 30 s. If renewals stop for 2 minutes,
+  the lease expires, so a crashed Mac doesn't lock the Drive forever.
+- Any other Mac mounts read-only and sees the Drive as of the Head it read at mount.
+- `proofs mount --take-over` moves the lease. The old holder Commits what is Pending and
+  switches to read-only before the new holder gets the lease.
+- **New Mac setup:** sign in with Clerk, enter the Recovery Phrase. The Master Key is stored in
+  that Mac's Keychain, and the wrapped Drive Key comes from the Durable Object.
 
-## 10. Implementation Phases
+## 6. Defaults
 
-**Phase 0 — Spikes / de-risking (do these first):**
-- Prove NFS/FSKit userspace mount on current macOS (Apple Silicon, no kext, arbitrary path).
-- Prove 0G ranged retrieval latency through the Hot Storage router (measure TTFB; this makes or
-  breaks "instant open").
-- Prove KV-layer manifest read/write latency for a realistic directory tree.
+| Setting | Default |
+| :-- | :-- |
+| FastCDC sizes | min 256 KiB, average 1 MiB, max 4 MiB |
+| Pack size cap | 64 MiB, 0G padding-aligned |
+| Commit trigger | Pending idle for 2 s, or 64 MiB Pending |
+| Pending buffer cap | RAM/8, clamped to 256 MiB–1 GiB |
+| Read cache | RAM/8, clamped to 256 MiB–2 GiB |
+| Read-ahead | 4 Chunks when reads are sequential |
+| Chunk fetch timeout | 4 s, then `EIO` |
+| Writer Lease | renewed every 30 s, expires after 2 min |
+| Quota | 100 GiB uploaded per user |
+| Mount options | `locallocks`, `rwsize=1048576`, `hard` |
 
-**Phase 1 — Read-only drive on 0G:**
-- Core engine: manifest model, RAM LRU chunk cache, 0G ranged fetch + decrypt.
-- macOS NFS/FSKit mount adapter; enumerate + read.
-- Clerk auth + Keychain key management + recovery phrase.
+## 7. 0G facts this design relies on
 
-**Phase 2 — Writes, sync, versioning:**
-- RAM write ring-buffer, FastCDC + E2EE pipeline, segment upload, KV manifest commit.
-- Relayer for gas-sponsored on-chain submission.
-- Cross-device sync via KV manifest; version snapshots; drive fork.
+Checked against 0G source and mainnet in November 2026:
 
-**Phase 3 — Performance & UX polish:**
-- Prefetch heuristics (sequential + app-aware), cache sizing, backpressure.
-- Finder niceties (sizes, icons, progress), offline/error states.
-- Linux libfuse adapter.
+- **Segments:** 256 KiB, built from 256-byte sectors. Submissions pad to a multiple of
+  nextPow2/16 sectors, which adds up to 12.5%.
+- **Batching:** `Flow.batchSubmit` puts several files in one transaction at about 95k gas per
+  extra file (block gas limit 36M). The Rust SDK exposes `Uploader::batch_upload`.
+- **Storage fee:** about 0.129 0G per GiB.
+- **Gas:** about 0.002 0G per submission, at ~4 gwei.
+- **Block time:** about 0.84 s.
+- **Uploads larger than 10 MB:** the client must wait for the transaction receipt and for
+  storage nodes to see the log entry. The SDKs poll for this at 1 s intervals.
+- **Reads:** storage-node RPC serves any range within one file, up to 256 KiB per call.
+  Segments are sharded across nodes, and the indexer reports which nodes hold which shards.
+- **Retention:** storage is priced per year. Whether data expires is not confirmed; this is a
+  Phase 0 item.
 
-**Later:** Windows (WinFSP/ProjectedFS), team workspaces / shared drives, search.
+## 8. Honesty notes
+
+- **"Zero bytes on disk"** covers proofs' own storage of Drive data. Pending data and the read
+  cache are not locked in RAM, so macOS can swap them out. Apple Silicon always encrypts swap,
+  with a key that is lost at reboot. Apps can still write their own temp files elsewhere.
+- **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
+  data, up to the Pending buffer cap. `proofs status` shows how much is at risk.
+- **"Open without downloading first"** is bounded by the user's connection and by 0G storage
+  node latency. Phase 0 sets the bar.
+- **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
+  that uploads share a Drive ID tag. All Packs come from one sponsor wallet.
+
+## 9. Phase 0 spikes and go/no-go targets
+
+Measured on Galileo and on mainnet, over a 100 Mbps link:
+
+| Spike | Target |
+| :-- | :-- |
+| Cold random read, time to first byte | p50 ≤ 500 ms, p95 ≤ 1.5 s |
+| Sequential read throughput | ≥ 30 MB/s |
+| Commit, start to Head moved | ≤ 10 s |
+| Loopback NFS mount | Works on macOS 14, 15, 26 with no prompts, no root, no kext |
+| Retention | Actual 0G expiry or renewal rule confirmed |
+
+If the read targets are missed, the "open without downloading first" promise has to be
+rethought, not tuned.
+
+## 10. Assumptions
+
+These were not decided explicitly; change them here if they are wrong.
+
+- Default mount point is `~/Proofs/<Drive name>`, because `/Volumes` needs root.
+- The alpha ships as a signed, notarized binary through a Homebrew tap, using an Apple
+  Developer ID.
+- Drive names and file names are only stored inside encrypted Manifest nodes.
+- Logs never contain file names or content.
+
+## 11. After the MVP
+
+Live sync across mounted Macs through the Durable Object, a version browser, Drive fork, garbage
+collection with Pack compaction, storage renewal, a durable-save mode (UNSTABLE writes plus
+COMMIT), an FSKit mount, a Swift menubar app, Linux (libfuse), Windows (WinFSP or ProjectedFS),
+billing, team Drives.
