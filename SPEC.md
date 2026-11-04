@@ -33,6 +33,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Namespace | Encrypted Manifests on 0G's log layer; Head in a Cloudflare Durable Object; no 0G KV | [ADR-0003](docs/adr/0003-manifest-files-and-durable-object-head.md) |
 | Uploads | Chunks and Manifest nodes travel in Packs, one 0G transaction per Commit | [ADR-0004](docs/adr/0004-chunks-uploaded-in-packs.md) |
 | Durability | Saved means encrypted in RAM; Commit follows within seconds | [ADR-0005](docs/adr/0005-saved-means-encrypted-in-ram.md) |
+| 0G client | Own minimal client in `crates/zg`, no SDK or `ethers`, after #7 | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
 | Concurrency | One Writer Lease per Drive; other Macs mount read-only | §5.6 |
@@ -70,14 +71,21 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 One Cargo workspace:
 
 - `crates/core`: Chunking, encryption, Packs, the Manifest tree, the read cache, the Pending
-  buffer, the Commit pipeline, the 0G client and the Relayer client. It has no knowledge of NFS.
+  buffer, the Commit pipeline, the 0G storage adapter and the Relayer client. It has no
+  knowledge of NFS.
+- `crates/zg` (package `proofs-zg`, arrives after #7): the 0G client. It computes the 0G
+  Merkle tree (Pack root, submission `nodes`, segment proofs) and the shard config, and talks
+  async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
+  Packs, Drives or the Relayer.
 - `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
 - `crates/cli`: the `proofs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
   `launchd` agent that keeps a Drive mounted.
 
-The 0G client uses the official Rust SDK
-([0g-storage-sdk-rust](https://github.com/0gfoundation/0g-storage-sdk-rust)) where it fits, and
-calls storage-node JSON-RPC directly for ranged reads.
+Until #7 lands, the 0G storage adapter uses the official Rust SDK
+([0g-storage-sdk-rust](https://github.com/0gfoundation/0g-storage-sdk-rust)) and a dev wallet.
+From #7 the client signs nothing and holds no wallet or private key; it still uses the SDK's
+Merkle tree and storage-node RPC. After #7, `crates/zg` replaces the SDK and `ethers`
+([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)).
 
 ### 4.2 Relayer (TypeScript on Cloudflare)
 
@@ -85,11 +93,23 @@ A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `rela
 sees plaintext or unwrapped keys. It provides:
 
 - **Sign-in check:** verifies the Clerk JWT on every call; only invited accounts pass.
-- **Quota:** counts uploaded Pack bytes per user and rejects submissions over 100 GiB.
-- **Pack submission:** takes a Pack's Merkle root and size from the client, signs and sends the
-  0G Flow submission from the sponsor wallet, and returns the transaction sequence number. A
-  single Durable Object assigns wallet nonces one at a time, because concurrent transactions
-  from one wallet otherwise collide.
+- **Quota:** counts uploaded Pack bytes per user and rejects submissions over 100 GiB. It
+  counts the sectors in each Pack's `nodes`, which is what the Flow contract charges for, and
+  never trusts the `length` the client sends.
+- **Pack submission:** one call per Commit.
+  - *Request:* the Drive ID, plus a list of Packs, each with its `length` and `nodes` (the
+    subtree roots and heights of the 0G Merkle tree). The client computes `nodes`, because the
+    Relayer never sees Pack bytes, and a root and size alone can't be submitted.
+  - *Relayer's job:* check sign-in and quota, then build each Flow `Submission`. It sets `tags`
+    to the Drive ID and `submitter` to the sponsor wallet, so the client sets neither. It sends
+    all of the Commit's Packs in one `batchSubmit` from the sponsor wallet. A single Durable
+    Object assigns wallet nonces one at a time, because concurrent transactions from one
+    wallet otherwise collide.
+  - *Response:* the transaction hash, plus each Pack's sequence number, read from the
+    transaction's `Submit` events.
+  - Until #8 records who owns a Drive, the Relayer trusts the client's Drive ID. Tags are
+    public, and readers find Packs through the Manifest, so the worst case is noise in another
+    Drive's tag stream at the sender's own quota. #8 adds the ownership check.
 - **Drive state** (one Durable Object per Drive): the Head, the Writer Lease, and the Drive Key
   wrapped under the Master Key. The Head moves only by compare-and-swap.
 
@@ -160,9 +180,12 @@ files only.
    most one Commit per Drive is in flight; new writes collect for the next one.
 4. **The Commit pipeline:**
    1. Build the Pack: new Chunks plus the rewritten Manifest nodes.
-   2. Compute its Merkle root locally.
-   3. Have the Relayer submit it.
-   4. Upload the segments to storage nodes once they have the transaction.
+   2. Compute its 0G Merkle tree locally: the root, the submission `nodes`, and the segment
+      proofs.
+   3. Send each Pack's `length` and `nodes` to the Relayer, which submits the Commit and
+      returns each Pack's sequence number (§4.2).
+   4. Upload the segments with their proofs to storage nodes once they have the transaction.
+      This is unsigned storage-node RPC and needs no wallet.
    5. Wait until the Pack is finalized.
    6. Move the Head with compare-and-swap against the Head the Commit started from.
 5. Rename, delete, truncate and mkdir change only Manifest nodes, and are Committed the same way.
@@ -205,7 +228,13 @@ Checked against 0G source and mainnet in November 2026:
 - **Segments:** 256 KiB, built from 256-byte sectors. Submissions pad to a multiple of
   nextPow2/16 sectors, which adds up to 12.5%.
 - **Batching:** `Flow.batchSubmit` puts several files in one transaction at about 95k gas per
-  extra file (block gas limit 36M). The Rust SDK exposes `Uploader::batch_upload`.
+  extra file (block gas limit 36M). Each `Submission` carries `length`, `tags`, `nodes` and
+  `submitter`; `nodes` can only be computed from the file's bytes.
+- **Merkle tree:** keccak over 256-byte sectors, with 0G's own padding rules. Storage nodes
+  accept a segment only if its proof matches the root the Flow contract recorded, so our tree
+  must match 0G's exactly (checked by golden vectors, ADR-0007).
+- **Segment upload:** `zgs_uploadSegments` is plain, unsigned JSON-RPC. Only the Flow
+  transaction needs a key, and the Relayer sends it.
 - **Storage fee:** about 0.129 0G per GiB.
 - **Gas:** about 0.002 0G per submission, at ~4 gwei.
 - **Block time:** about 0.84 s.
