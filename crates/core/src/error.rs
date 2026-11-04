@@ -58,6 +58,16 @@ pub enum Error {
     #[error("storage error: {0}")]
     Storage(String),
 
+    /// 0G did not deliver a Chunk or Manifest node before the reader's deadline
+    /// (SPEC §5.4: 4 s, then `EIO`). The fetch carries on and fills the cache if it
+    /// finishes later.
+    #[error("timed out waiting for 0G")]
+    Timeout,
+
+    /// A mount asked for a node number the reader never handed out.
+    #[error("unknown node {0}")]
+    UnknownNode(u64),
+
     /// A source directory could not be read while seeding.
     #[error("reading source {path}")]
     Source {

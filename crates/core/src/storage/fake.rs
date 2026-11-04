@@ -7,18 +7,19 @@
 //! [`plan_segments`](super::plan_segments) and records the exact set of
 //! `(tx_seq, segment)` pairs it touched.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::pack::Pack;
 
 use super::{SEGMENT_SIZE, Storage, TxSeq, plan_segments};
 
-/// An in-memory Storage backend for tests.
+/// An in-memory Storage backend for tests. It is `Sync`, so the mount's reader can fetch
+/// from it on several threads at once.
 #[derive(Default)]
 pub struct FakeStorage {
-    inner: RefCell<Inner>,
+    inner: Mutex<Inner>,
 }
 
 #[derive(Default)]
@@ -40,10 +41,16 @@ impl FakeStorage {
         Self::default()
     }
 
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A test that panicked mid-call cannot leave the maps half-updated in a way that
+        // matters to another test, so a poisoned lock is still usable.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns how many distinct Packs have been committed.
     #[must_use]
     pub fn pack_count(&self) -> usize {
-        self.inner.borrow().packs.len()
+        self.lock().packs.len()
     }
 
     /// Returns the set of `(tx_seq, segment)` pairs fetched so far.
@@ -52,29 +59,24 @@ impl FakeStorage {
     /// test confirm the read fetched just the covering segments (SPEC §5.4).
     #[must_use]
     pub fn fetched_segments(&self) -> Vec<(u64, u64)> {
-        self.inner
-            .borrow()
-            .fetched_segments
-            .iter()
-            .copied()
-            .collect()
+        self.lock().fetched_segments.iter().copied().collect()
     }
 
     /// Clears the record of fetched segments, so a test can measure one read in isolation.
     pub fn reset_fetch_log(&self) {
-        self.inner.borrow_mut().fetched_segments.clear();
+        self.lock().fetched_segments.clear();
     }
 
     /// Returns the Drive tag a committed Pack carries (SPEC §5.3).
     #[must_use]
     pub fn tag_of(&self, tx_seq: TxSeq) -> Option<[u8; 32]> {
-        self.inner.borrow().tags.get(&tx_seq.0).copied()
+        self.lock().tags.get(&tx_seq.0).copied()
     }
 }
 
 impl Storage for FakeStorage {
     fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.lock();
         let mut seqs = Vec::with_capacity(packs.len());
         for pack in packs {
             // Consecutive numbers, as one `batchSubmit` on 0G gives (ADR-0004).
@@ -88,7 +90,7 @@ impl Storage for FakeStorage {
     }
 
     fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> Result<Vec<u8>> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.lock();
         let pack = inner
             .packs
             .get(&tx_seq.0)

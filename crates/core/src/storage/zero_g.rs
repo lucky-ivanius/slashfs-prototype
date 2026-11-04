@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use ethers::contract::parse_log;
@@ -45,6 +46,13 @@ use super::{SECTOR_SIZE, SECTORS_PER_SEGMENT, SegmentRequest, Storage, TxSeq, pl
 
 /// Segments per storage-node upload call (the SDK default).
 const UPLOAD_TASK_SIZE: u64 = 10;
+
+/// The longest one [`read_range`](Storage::read_range) may take. A mount gives up on a
+/// read after 4 s (SPEC §5.4), but the fetch behind it holds a reader thread, and while
+/// it runs every later request for the same item joins it. Without this bound a dropped
+/// connection keeps a Chunk failing until the HTTP client's own timeout, well after the
+/// network is back.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where a 0G network's services live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,7 +326,16 @@ impl Storage for ZeroGStorage {
 
     fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> Result<Vec<u8>> {
         self.runtime
-            .block_on(self.read_range_async(tx_seq, offset, length))
+            .block_on(async {
+                tokio::time::timeout(READ_TIMEOUT, self.read_range_async(tx_seq, offset, length))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow!(
+                            "reading Pack {} took longer than {READ_TIMEOUT:?}",
+                            tx_seq.0
+                        ))
+                    })
+            })
             .map_err(storage_error)
     }
 }

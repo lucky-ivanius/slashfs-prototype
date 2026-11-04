@@ -95,7 +95,7 @@ impl Ref {
 
 /// An absolute location on 0G: the Pack's transaction sequence number, and the item's
 /// offset and length within it. The Head's root and every storage read use this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Location {
     /// The Flow transaction sequence number of the Pack holding the item.
     pub tx_seq: TxSeq,

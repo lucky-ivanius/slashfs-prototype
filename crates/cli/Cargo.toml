@@ -15,6 +15,13 @@ clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 proofs-core.workspace = true
 proofs-nfs.workspace = true
+# The NFS server `mount` runs (ADR-0001), and the runtime it runs on.
+nfsserve = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+# `sysctlbyname("hw.memsize")`, which sizes the read cache.
+libc = "0.2"
+# Server warnings to stderr. Never to a file (SPEC §1), and never file names (SPEC §10).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
 tempfile = "3"
