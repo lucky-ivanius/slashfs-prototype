@@ -124,11 +124,29 @@ impl PackSet {
         }
     }
 
+    /// Returns the index of the Pack that an item of `item_len` bytes would land in if it
+    /// were appended next.
+    ///
+    /// The engine uses this to fill in a Manifest node's Pack-relative references before
+    /// it seals and appends the node (SPEC §5.3).
+    #[must_use]
+    pub fn next_pack_index(&self, item_len: u64) -> usize {
+        if self.rolls_over(item_len) {
+            self.finished.len() + 1
+        } else {
+            self.finished.len()
+        }
+    }
+
+    /// Whether appending `item_len` bytes would push a non-empty Pack over the cap.
+    fn rolls_over(&self, item_len: u64) -> bool {
+        self.current.content_len() > 0 && self.current.content_len() + item_len > self.cap
+    }
+
     /// Appends a sealed item and returns the slot that locates it.
     pub fn append(&mut self, item: &[u8]) -> PackSlot {
         let item_len = item.len() as u64;
-        // Roll over to a new Pack if this item would push a non-empty Pack over the cap.
-        if self.current.content_len() > 0 && self.current.content_len() + item_len > self.cap {
+        if self.rolls_over(item_len) {
             let full = std::mem::take(&mut self.current);
             self.finished.push(full.finish());
         }
@@ -235,6 +253,17 @@ mod tests {
         assert_eq!(b.pack_index, 1);
         assert_eq!(b.offset, 0, "second item starts a fresh Pack");
         assert_eq!(set.finish().len(), 2);
+    }
+
+    #[test]
+    fn next_pack_index_predicts_where_append_lands() {
+        let cap = SEGMENT_SIZE * 2;
+        let mut set = PackSet::with_cap(cap);
+        assert_eq!(set.next_pack_index(100), 0);
+        set.append(&vec![1u8; (cap - 100) as usize]);
+        assert_eq!(set.next_pack_index(50), 0, "still fits");
+        assert_eq!(set.next_pack_index(200), 1, "would roll over");
+        assert_eq!(set.append(&[2u8; 200]).pack_index, 1);
     }
 
     #[test]
