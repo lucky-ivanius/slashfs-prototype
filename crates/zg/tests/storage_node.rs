@@ -332,6 +332,29 @@ async fn a_segment_being_uploaded_is_a_duplicate_too_but_other_errors_are_not() 
 }
 
 #[tokio::test]
+async fn an_oversized_response_is_refused_without_reading_it_all() {
+    let (mut server, client) = node().await;
+    let _mock = server
+        .mock("POST", "/")
+        .with_body(vec![b' '; 9 * 1024 * 1024])
+        .create_async()
+        .await;
+
+    let err = client.get_file_info_by_tx_seq(1).await.unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::ResponseTooLarge {
+                method: "zgs_getFileInfoByTxSeq",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_http_error_without_a_json_rpc_body_reports_its_status() {
     let (mut server, client) = node().await;
     let _mock = server

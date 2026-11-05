@@ -184,3 +184,9 @@ fn segment_range_is_the_flow_segments_a_file_spans() {
     assert_eq!(segment_range(1023, 512), 0..2);
     assert_eq!(segment_range(2048, 0), 2..2);
 }
+
+#[test]
+fn a_storage_nodes_impossible_placement_does_not_overflow() {
+    let range = segment_range(u64::MAX, u64::MAX);
+    assert_eq!(range.end, u64::MAX / 1024 + 1);
+}

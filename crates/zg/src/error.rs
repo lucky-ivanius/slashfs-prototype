@@ -40,7 +40,18 @@ pub enum Error {
         url: String,
         /// Why it does not parse, if it doesn't.
         #[source]
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+        source: Option<url::ParseError>,
+    },
+
+    /// A JSON-RPC response is larger than any answer 0G sends.
+    #[error("the {method} response from {url} is over {limit} bytes")]
+    ResponseTooLarge {
+        /// The JSON-RPC method.
+        method: &'static str,
+        /// The server's URL.
+        url: String,
+        /// The largest response read, in bytes.
+        limit: usize,
     },
 
     /// A shard config that 0G does not allow: `num_shard` must be a power of two and
@@ -141,10 +152,10 @@ impl Error {
         let Self::Rpc { message, data, .. } = self else {
             return false;
         };
-        let data = match data {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => String::new(),
+        let data: std::borrow::Cow<'_, str> = match data {
+            Some(serde_json::Value::String(s)) => s.into(),
+            Some(other) => other.to_string().into(),
+            None => "".into(),
         };
         DUPLICATE_UPLOAD
             .iter()

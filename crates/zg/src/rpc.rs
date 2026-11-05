@@ -19,6 +19,10 @@ use crate::error::{Error, Result};
 /// timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The largest JSON-RPC response read. The largest answer 0G sends is a downloaded
+/// segment: 256 KiB as base64, about 350 KB. An indexer's node list is far smaller.
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+
 /// Request ids. Each call is its own HTTP request, so they only need to differ.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -60,7 +64,7 @@ impl RpcClient {
     pub(crate) fn new(http: reqwest::Client, url: &str) -> Result<Self> {
         let endpoint = reqwest::Url::parse(url).map_err(|e| Error::InvalidUrl {
             url: url.to_string(),
-            source: Some(Box::new(e)),
+            source: Some(e),
         })?;
         if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(Error::InvalidUrl {
@@ -103,7 +107,7 @@ impl RpcClient {
             url: self.url.clone(),
             source,
         };
-        let response = self
+        let mut response = self
             .http
             .post(self.endpoint.clone())
             .json(&request)
@@ -111,7 +115,18 @@ impl RpcClient {
             .await
             .map_err(http_error)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(http_error)?;
+        // The server is untrusted, so read at most `MAX_RESPONSE` bytes of its answer.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            if body.len() + chunk.len() > MAX_RESPONSE {
+                return Err(Error::ResponseTooLarge {
+                    method,
+                    url: self.url.clone(),
+                    limit: MAX_RESPONSE,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
 
         let decode_error = |source| Error::Decode {
             method,

@@ -21,6 +21,8 @@ serde_json = "1"
 # Hashes travel as 0x-prefixed hex, segment data as base64.
 hex = "0.4"
 base64 = "0.23"
+# The parse error of a bad node URL. The same crate `reqwest::Url` comes from.
+url = "2"
 
 [dev-dependencies]
 # Fake storage nodes and indexers for the RPC tests.

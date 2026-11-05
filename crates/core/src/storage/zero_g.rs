@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use futures::StreamExt;
 use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt};
 use proofs_zg::{
     FileInfo, IndexerClient, MerkleTree, SegmentWithProof, ShardedNode, StorageNodeClient,
     check_replica, data_segments, segment_range,
@@ -46,6 +46,10 @@ const UPLOAD_TASK_SIZE: usize = 10;
 
 /// Packs of one Commit that upload at the same time (the 0G SDK's default batch).
 const PACKS_IN_FLIGHT: usize = 10;
+
+/// Upload calls of one Pack in flight at a time. With [`PACKS_IN_FLIGHT`] Packs, at most
+/// 10 × 4 × 10 segments (100 MiB of segment data) are held for upload at once.
+const UPLOADS_IN_FLIGHT: usize = 4;
 
 /// How often to ask storage nodes whether a Pack has appeared or been finalized. The SDKs
 /// poll at 1 s (SPEC §7).
@@ -465,20 +469,24 @@ async fn upload_segments_with(
                 segment.saturating_add(shard.num_shard.saturating_mul(UPLOAD_TASK_SIZE as u64));
         }
     }
-    try_join_all(tasks.into_iter().map(|(client, first, step)| async move {
-        let segments = segment_batch(pack, first, step)?;
-        if segments.is_empty() {
-            return Ok(());
-        }
-        match with_retries(retry, || client.upload_segments(&segments)).await {
-            // A node that already has a segment turns the upload down; that is success.
-            Err(e) if !e.is_duplicate_upload() => Err(anyhow::Error::new(e)
-                .context(format!("uploading segments of a Pack to {}", client.url()))),
-            _ => Ok(()),
-        }
-    }))
-    .await?;
-    Ok(())
+    // Each call holds its segments' bytes and their JSON encoding until it returns, so
+    // only a few run at once.
+    futures::stream::iter(tasks)
+        .map(|(client, first, step)| async move {
+            let segments = segment_batch(pack, first, step)?;
+            if segments.is_empty() {
+                return Ok(());
+            }
+            match with_retries(retry, || client.upload_segments(&segments)).await {
+                // A node that already has a segment turns the upload down; that is success.
+                Err(e) if !e.is_duplicate_upload() => Err(anyhow::Error::new(e)
+                    .context(format!("uploading segments of a Pack to {}", client.url()))),
+                _ => Ok(()),
+            }
+        })
+        .buffer_unordered(UPLOADS_IN_FLIGHT)
+        .try_collect::<()>()
+        .await
 }
 
 /// Up to [`UPLOAD_TASK_SIZE`] segments of a Pack with their proofs: segment `first`, then
@@ -507,7 +515,11 @@ async fn fetch_piece(
 ) -> anyhow::Result<Vec<u8>> {
     let (start_entry, end_entry) = entry_range(req);
     let want = ((end_entry - start_entry) * SECTOR_SIZE) as usize;
-    let global_segment = route.start_segment + req.segment;
+    // `start_segment` comes from a storage node, so a bad one must not overflow.
+    let global_segment = route
+        .start_segment
+        .checked_add(req.segment)
+        .context("a storage node placed the Pack past the end of the Flow")?;
 
     let mut last_error = None;
     for node in &route.nodes {

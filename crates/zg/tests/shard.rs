@@ -48,6 +48,13 @@ fn the_next_segment_of_a_shard_is_the_first_one_it_holds_from_there_on() {
 }
 
 #[test]
+fn the_next_segment_saturates_instead_of_overflowing() {
+    assert_eq!(config(3, 4).next_segment_index(u64::MAX - 1), u64::MAX);
+    // An invalid config holds no segment, and must not underflow.
+    assert_eq!(config(5, 4).next_segment_index(0), u64::MAX);
+}
+
+#[test]
 fn configs_and_nodes_have_the_indexers_json_shape() {
     assert_eq!(
         serde_json::to_value(config(1, 4)).unwrap(),

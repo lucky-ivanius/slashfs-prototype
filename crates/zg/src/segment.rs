@@ -131,6 +131,7 @@ pub fn segment_range(start_entry_index: u64, size: u64) -> Range<u64> {
     if size == 0 {
         return first..first;
     }
-    let last_sector = start_entry_index + size.div_ceil(SECTOR_SIZE as u64) - 1;
+    // Both values come from a storage node, so saturate rather than overflow.
+    let last_sector = start_entry_index.saturating_add(size.div_ceil(SECTOR_SIZE as u64) - 1);
     first..last_sector / sectors_per_segment + 1
 }

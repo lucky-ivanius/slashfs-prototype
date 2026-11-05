@@ -44,14 +44,24 @@ impl ShardConfig {
         self.num_shard < 2 || segment % self.num_shard == self.shard_id
     }
 
-    /// The first global segment from `first` on that a node with this config holds.
+    /// The first global segment from `first` on that a node with this config holds,
+    /// saturating at `u64::MAX`. An invalid config holds no segment, so it gets
+    /// `u64::MAX`.
     #[must_use]
     pub fn next_segment_index(&self, first: u64) -> u64 {
         if self.num_shard < 2 {
             return first;
         }
-        (first + self.num_shard - 1 - self.shard_id) / self.num_shard * self.num_shard
-            + self.shard_id
+        if self.shard_id >= self.num_shard {
+            return u64::MAX;
+        }
+        let base = first - first % self.num_shard;
+        let candidate = base.saturating_add(self.shard_id);
+        if candidate >= first {
+            candidate
+        } else {
+            candidate.saturating_add(self.num_shard)
+        }
     }
 }
 
