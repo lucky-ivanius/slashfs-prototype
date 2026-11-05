@@ -1,0 +1,21 @@
+[package]
+name = "proofs-zg"
+description = "proofs' own minimal 0G Storage client (ADR-0007): the 0G Merkle tree, submission nodes and segment proofs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 0G concepts only: no Packs, Drives or Relayer, and no 0G SDK, `ethers` or other EVM
+# library (ADR-0007).
+[dependencies]
+# Keccak-256, the hash of 0G's Merkle tree.
+sha3 = "0.10"
+# Error types (err-thiserror-lib).
+thiserror = "2"
+
+[dev-dependencies]
+# Reading the golden vectors written by tools/zg-golden.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
