@@ -166,7 +166,10 @@ sees plaintext or unwrapped keys. It provides:
    memory-pressure WARN and drops to the floor on CRITICAL.
 7. **Fetch timeout:** if a Chunk cannot be fetched within 4 s, the read returns `EIO`. In the
    Phase 0 spike macOS never flagged the mount "not responding" for a stall of 8 s or less (the
-   earliest flag came at 8.4 s), so every reply must stay well under 8 s.
+   earliest flag came at 8.4 s), so every reply must stay well under 8 s. The macOS client
+   retries a READ that failed with `EIO` straight away, so a read that needs a fetch whose
+   last caller timed out less than 4 s ago waits at most 0.5 s more, not a second 4 s.
+   The fetch itself carries on and fills the read cache if it finishes later.
 
 The 0G indexer gateway and Hot Storage are not used. The gateway downloads whole files before
 serving them, only serves finalized files, and caps them at 100 MiB. Hot Storage serves whole
@@ -254,6 +257,11 @@ Checked against 0G source and mainnet in November 2026:
 - **"Zero bytes on disk"** covers proofs' own storage of Drive data. Pending data and the read
   cache are not locked in RAM, so macOS can swap them out. Apple Silicon always encrypts swap,
   with a key that is lost at reboot. Apps can still write their own temp files elsewhere.
+  Every file on a Drive reports 0 bytes used, so Finder shows "Zero bytes on disk". `du`
+  and `stat` still count blocks for the full file size: the macOS NFSv3 client passes the
+  server's figure only to the allocation size Finder reads, and the kernel derives
+  `st_blocks` from the file size. So tools that guess at sparse files from `st_blocks`
+  (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
   data, up to the Pending buffer cap. `proofs status` shows how much is at risk.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage

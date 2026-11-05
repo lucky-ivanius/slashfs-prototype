@@ -15,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod manifest;
 pub mod pack;
+pub mod reader;
 pub mod source;
 pub mod storage;
 

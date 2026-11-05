@@ -8,3 +8,14 @@ publish.workspace = true
 
 [dependencies]
 proofs-core.workspace = true
+# The NFSv3 server (ADR-0001). The same version the Phase 0 spike measured.
+nfsserve = "0.11"
+async-trait = "0.1"
+# `nfsserve` runs on Tokio; reader calls block, so they go through `spawn_blocking`.
+tokio = { version = "1", features = ["rt", "process"] }
+# `getuid`/`getgid` for file owners, and `getmntinfo` to find mounts without touching them.
+libc = "0.2"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

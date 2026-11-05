@@ -24,7 +24,7 @@ pub const SEGMENT_SIZE: u64 = SECTOR_SIZE * SECTORS_PER_SEGMENT;
 ///
 /// A Manifest reference locates data by this sequence number plus an offset and length
 /// within the Pack (SPEC §5.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TxSeq(pub u64);
 
 /// One storage-node segment request covering part of a byte range (SPEC §5.4).

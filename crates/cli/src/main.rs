@@ -10,10 +10,18 @@
 //! Relayer stores it (a later issue). Drive *content* never touches local disk (SPEC §1):
 //! the source directory is only ever read, and `cat` output goes to stdout.
 //!
-//! Both commands default to 0G Galileo, so `cat` can read a Drive in a separate run from
-//! the `seed` that made it. See [`storage_backend`] for the networks and the dev wallet.
+//! Issue #6 adds the read-only mount:
+//!
+//! - `proofs mount <head> [mountpoint]` mounts the Drive read-only over loopback NFS and
+//!   serves it until it is unmounted. Files stream from 0G as they are read.
+//! - `proofs unmount [mountpoint]` unmounts it.
+//!
+//! Every command defaults to 0G Galileo, so `cat` and `mount` can read a Drive in a
+//! separate run from the `seed` that made it. See [`storage_backend`] for the networks and
+//! the dev wallet.
 
 mod head_codec;
+mod mount_cmd;
 mod source_walk;
 mod storage_backend;
 
@@ -58,6 +66,33 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
     },
+
+    /// Mount a Drive read-only and serve it until it is unmounted.
+    ///
+    /// Runs in the foreground. Unmount with `proofs unmount` from another terminal, by
+    /// ejecting the Drive in Finder, or with Ctrl-C here.
+    Mount {
+        /// The Head printed by `seed`.
+        head: String,
+
+        /// An empty folder to mount the Drive on. Created if missing. Defaults to
+        /// `~/Proofs/<first 8 hex digits of the Drive ID>`.
+        mountpoint: Option<PathBuf>,
+
+        /// The network the Drive was seeded to.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
+    },
+
+    /// Unmount a mounted Drive, or every mounted Drive if no mountpoint is given.
+    Unmount {
+        /// Where the Drive is mounted.
+        mountpoint: Option<PathBuf>,
+
+        /// Unmount even if files are open on the Drive; reads of them then fail.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -70,7 +105,26 @@ fn main() -> ExitCode {
             path,
             network,
         }) => run(|| cmd_cat(&head, &path, network)),
+        Some(Command::Mount {
+            head,
+            mountpoint,
+            network,
+        }) => run(|| {
+            init_logging();
+            mount_cmd::mount(&head, mountpoint, network)
+        }),
+        Some(Command::Unmount { mountpoint, force }) => {
+            run(|| mount_cmd::unmount(mountpoint, force))
+        }
     }
+}
+
+/// Sends the NFS server's warnings to stderr.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 /// Runs a command, turning any error into a non-zero exit with a message on stderr.
