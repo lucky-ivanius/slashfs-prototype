@@ -2,8 +2,12 @@
 //   - top level: the dev Worker, on the Galileo testnet. `vp dev` and `deploy:dev` use it.
 //   - "production": the alpha Worker, on 0G mainnet. Only `deploy:production` selects it,
 //     through CLOUDFLARE_ENV at build time (the Vite plugin applies environments then).
-// `vars` do not inherit, so each environment lists all of its 0G settings.
-// Secrets never go here: see .dev.vars.example.
+// `vars`, `durable_objects` and `secrets` do not inherit, so each environment lists all of
+// its own. Secrets never go here: see .dev.vars.example.
+//
+// The CLERK_* values are placeholders until the Clerk instance and its OAuth application
+// exist. CLERK_JWT_KEY is the instance's public key (PEM), not a secret: it lets the
+// Relayer verify sign-in tokens without calling Clerk.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "proofs-relayer-dev",
@@ -17,7 +21,25 @@
     "ZG_CHAIN_ID": "16602",
     "ZG_EVM_RPC": "https://evmrpc-testnet.0g.ai",
     "ZG_INDEXER_RPC": "https://indexer-storage-testnet-turbo.0g.ai",
+    // The Flow contract the storage nodes follow (their `zgs_getStatus` networkIdentity).
+    "ZG_FLOW_CONTRACT": "0x22e03a6a89b950f1c82ec5e74f8eca321a105296",
+    "CLERK_ISSUER": "https://REPLACE-ME.clerk.accounts.dev",
+    "CLERK_OAUTH_CLIENT_ID": "REPLACE_ME",
+    "CLERK_JWT_KEY": "REPLACE_ME",
   },
+  "secrets": {
+    // The sponsor wallet that pays for every 0G transaction (SPEC §4.2).
+    "required": ["SPONSOR_PRIVATE_KEY"],
+  },
+  "durable_objects": {
+    "bindings": [
+      // One instance: hands out sponsor-wallet nonces one transaction at a time.
+      { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
+      // One instance per Clerk user: their uploaded bytes against the quota.
+      { "name": "USER_QUOTA", "class_name": "UserQuota" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SponsorWallet", "UserQuota"] }],
   "env": {
     "production": {
       "name": "proofs-relayer",
@@ -28,6 +50,19 @@
         "ZG_CHAIN_ID": "16661",
         "ZG_EVM_RPC": "https://evmrpc.0g.ai",
         "ZG_INDEXER_RPC": "https://indexer-storage-turbo.0g.ai",
+        "ZG_FLOW_CONTRACT": "0x62d4144db0f0a6fbbaeb6296c785c71b3d57c526",
+        "CLERK_ISSUER": "https://clerk.REPLACE-ME.example",
+        "CLERK_OAUTH_CLIENT_ID": "REPLACE_ME",
+        "CLERK_JWT_KEY": "REPLACE_ME",
+      },
+      "secrets": {
+        "required": ["SPONSOR_PRIVATE_KEY"],
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
+          { "name": "USER_QUOTA", "class_name": "UserQuota" },
+        ],
       },
     },
   },

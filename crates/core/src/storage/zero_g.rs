@@ -1,51 +1,67 @@
 //! The persistent 0G Storage backend (SPEC §4.1, §5.4, §5.5).
 //!
-//! [`ZeroGStorage`] commits Packs to a real 0G network with the official Rust SDK and
-//! reads byte ranges back through storage-node segment RPC, so a Drive seeded in one
-//! process can be read in another.
+//! [`ZeroGStorage`] commits Packs to a real 0G network and reads byte ranges back through
+//! storage-node segment RPC, so a Drive seeded in one process can be read in another.
 //!
-//! - **Commit:** all of a Commit's Packs go in one Flow `batchSubmit` (ADR-0004), each
-//!   tagged with the Drive ID (SPEC §5.2). The call returns once every Pack is finalized
-//!   on the storage nodes. The sequence numbers come from the transaction's `Submit`
-//!   events, and are checked against each Pack's Merkle root.
+//! - **Commit** (SPEC §5.5 step 4): each Pack's 0G Merkle tree is computed here, and the
+//!   [Relayer](crate::relayer) gets each Pack's `length` and submission `nodes`. It sends
+//!   all of the Commit's Packs in one Flow `batchSubmit` (ADR-0004), tagged with the Drive
+//!   ID, pays for it, and returns each Pack's sequence number. This client then uploads
+//!   the segments with their proofs to storage nodes, which is unsigned RPC, and returns
+//!   once every Pack is finalized. It holds no wallet and never talks to an EVM node.
 //! - **Read:** a range is split into per-segment calls (see
 //!   [`plan_segments`](super::plan_segments)), each asking only for the 256-byte sectors
 //!   that cover it with `zgs_downloadSegmentByTxSeq`. The calls run in parallel and each
 //!   goes to a node whose shard holds that segment (SPEC §5.4). The indexer gateway is not
 //!   used.
 //!
-//! Until the Relayer exists (SPEC §4.2), a dev wallet signs and pays for submissions. Only
-//! [`commit`](Storage::commit) needs it, so a read-only backend needs no key.
+//! The Merkle tree, segment proofs and storage-node RPC still come from the official Rust
+//! SDK, without its wallet-bound `Uploader`; ADR-0007 replaces the SDK with `proofs-zg`.
 //!
 //! The SDK is async; this type owns a Tokio runtime and blocks on it, so the [`Storage`]
 //! trait stays synchronous. Do not call it from inside another Tokio runtime.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use ethers::contract::parse_log;
-use ethers::providers::{Http, Middleware, Provider};
-use ethers::signers::{LocalWallet, Signer};
-use ethers::types::{Address, TransactionReceipt, U256};
+use ethers::types::Address;
+use futures::StreamExt;
 use futures::future::try_join_all;
-use zg_storage_client::cmd::upload::{BatchUploadOption, FinalityRequirement, UploadOption};
-use zg_storage_client::common::shard::ShardedNode;
-use zg_storage_client::contracts::flow::SubmitFilter;
-use zg_storage_client::core::dataflow::IterableData;
+use zg_storage_client::common::shard::{ShardedNode, check_replica};
+use zg_storage_client::core::dataflow::{
+    DEFAULT_CHUNK_SIZE, DEFAULT_SEGMENT_MAX_CHUNKS, DEFAULT_SEGMENT_SIZE, IterableData,
+    merkle_tree, read_at, segment_range,
+};
+use zg_storage_client::core::flow::Flow;
 use zg_storage_client::core::in_mem::DataInMemory;
+use zg_storage_client::core::merkle::tree::Tree;
 use zg_storage_client::indexer::client::IndexerClient;
 use zg_storage_client::node::client_zgs::ZgsClient;
-use zg_storage_client::transfer::uploader::{Uploader, Web3Client};
+use zg_storage_client::node::types::{FileInfo, SegmentWithProof};
 
 use crate::error::{Error, Result};
 use crate::pack::Pack;
+use crate::relayer::{PackSubmission, RelayerClient, SubmissionNode};
 
 use super::{SECTOR_SIZE, SECTORS_PER_SEGMENT, SegmentRequest, Storage, TxSeq, plan_segments};
 
 /// Segments per storage-node upload call (the SDK default).
 const UPLOAD_TASK_SIZE: u64 = 10;
+
+/// Packs of one Commit that upload at the same time (the SDK's default batch).
+const PACKS_IN_FLIGHT: usize = 10;
+
+/// How often to ask storage nodes whether a Pack has appeared or been finalized. The SDKs
+/// poll at 1 s (SPEC §7).
+const LOG_POLL: Duration = Duration::from_secs(1);
+
+/// How long storage nodes may take to see a landed transaction's log entry.
+const LOG_ENTRY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long storage nodes may take to finalize a Pack once its segments are uploaded.
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The longest one [`read_range`](Storage::read_range) may take. A mount gives up on a
 /// read after 4 s (SPEC §5.4), but the fetch behind it holds a reader thread, and while
@@ -57,8 +73,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where a 0G network's services live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZeroGConfig {
-    /// The EVM JSON-RPC endpoint the Flow transaction goes to.
-    pub evm_rpc: String,
     /// The storage indexer, used only to discover storage nodes (SPEC §5.4).
     pub indexer: String,
 }
@@ -68,7 +82,6 @@ impl ZeroGConfig {
     #[must_use]
     pub fn galileo() -> Self {
         Self {
-            evm_rpc: "https://evmrpc-testnet.0g.ai".to_string(),
             indexer: "https://indexer-storage-testnet-turbo.0g.ai".to_string(),
         }
     }
@@ -77,7 +90,6 @@ impl ZeroGConfig {
     #[must_use]
     pub fn mainnet() -> Self {
         Self {
-            evm_rpc: "https://evmrpc.0g.ai".to_string(),
             indexer: "https://indexer-storage-turbo.0g.ai".to_string(),
         }
     }
@@ -86,11 +98,8 @@ impl ZeroGConfig {
 /// A [`Storage`] backed by a real 0G network.
 pub struct ZeroGStorage {
     runtime: tokio::runtime::Runtime,
-    config: ZeroGConfig,
-    /// The dev wallet's private key (hex). Never logged. It is a plain `String` (not
-    /// zeroized) because it only ever holds a test-network dev key until the Relayer
-    /// signs submissions instead (SPEC §4.2).
-    wallet_key: Option<String>,
+    /// Pays for Commits. `None` for a read-only backend.
+    relayer: Option<RelayerClient>,
     indexer: IndexerClient,
     /// The indexer's trusted storage nodes, the fallback for every read.
     trusted: Vec<ZgsClient>,
@@ -108,17 +117,61 @@ struct PackRoute {
     nodes: Vec<ZgsClient>,
 }
 
+/// A Pack ready to Commit: its bytes as 0G data, its Merkle tree, and what the Relayer
+/// needs to submit it.
+struct PreparedPack {
+    data: Arc<DataInMemory>,
+    tree: Tree,
+    submission: PackSubmission,
+}
+
+impl PreparedPack {
+    /// Computes a Pack's 0G Merkle tree and submission `nodes`. Only the client can,
+    /// because the Relayer never sees Pack bytes (SPEC §4.2).
+    async fn new(bytes: &[u8]) -> anyhow::Result<Self> {
+        let data = Arc::new(DataInMemory::new(bytes.to_vec())?);
+        let tree = merkle_tree(Arc::clone(&data) as Arc<dyn IterableData>)
+            .await
+            .context("computing a Pack's Merkle tree")?;
+        // The Relayer sets the tags and the submitter, so neither is filled in here.
+        let submission = Flow::new(Arc::clone(&data) as Arc<dyn IterableData>, Vec::new())
+            .create_submission(Address::zero())
+            .await
+            .context("computing a Pack's submission nodes")?;
+        let nodes = submission
+            .data
+            .nodes
+            .iter()
+            .map(|node| {
+                Ok(SubmissionNode {
+                    root: node.root,
+                    height: u32::try_from(node.height.as_u64())
+                        .context("a submission node is impossibly tall")?,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            data,
+            tree,
+            submission: PackSubmission {
+                length: bytes.len() as u64,
+                nodes,
+            },
+        })
+    }
+}
+
 impl ZeroGStorage {
     /// Connects to the 0G network in `config` and discovers its storage nodes.
     ///
-    /// `wallet_key` is the hex private key of the dev wallet that pays for Commits. Pass
-    /// `None` for a read-only backend; [`commit`](Storage::commit) then fails.
+    /// `relayer` pays for Commits on behalf of the signed-in user. Pass `None` for a
+    /// read-only backend; [`commit`](Storage::commit) then fails.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Storage`] if the runtime cannot start, the indexer cannot be
     /// reached, or it lists no usable storage nodes.
-    pub fn connect(config: ZeroGConfig, wallet_key: Option<String>) -> Result<Self> {
+    pub fn connect(config: ZeroGConfig, relayer: Option<RelayerClient>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -128,8 +181,7 @@ impl ZeroGStorage {
             .map_err(storage_error)?;
         Ok(Self {
             runtime,
-            config,
-            wallet_key,
+            relayer,
             indexer,
             trusted,
             routes: Mutex::new(HashMap::new()),
@@ -141,98 +193,56 @@ impl ZeroGStorage {
         drive_id: &[u8; 32],
         packs: &[Pack],
     ) -> anyhow::Result<Vec<TxSeq>> {
-        let key = self
-            .wallet_key
-            .as_deref()
-            .context("committing to 0G needs a dev wallet key")?;
+        let relayer = self
+            .relayer
+            .as_ref()
+            .context("committing to 0G needs a Relayer sign-in")?;
         ensure!(!packs.is_empty(), "a Commit needs at least one Pack");
 
-        let web3 = connect_wallet(&self.config.evm_rpc, key).await?;
+        let prepared = try_join_all(packs.iter().map(|p| PreparedPack::new(p.bytes()))).await?;
+        let submissions: Vec<PackSubmission> =
+            prepared.iter().map(|p| p.submission.clone()).collect();
+        let landed = relayer.submit_commit(drive_id, &submissions).await?;
+        ensure!(
+            landed.tx_seqs.len() == packs.len(),
+            "the Relayer returned {} sequence numbers for {} Packs",
+            landed.tx_seqs.len(),
+            packs.len()
+        );
+
         // One node per shard, so every segment has somewhere to go.
         let clients = self
             .indexer
             .select_nodes(1, &[])
             .await
             .context("selecting storage nodes for upload")?;
-        let first_client = clients
-            .first()
-            .context("the 0G indexer offered no storage nodes for upload")?;
-        let flow_address = first_client
-            .get_status()
-            .await
-            .context("reading the storage node's network identity")?
-            .network_identity
-            .flow_address;
-        // `Uploader::new` also checks the chain ID matches the storage node's.
-        let uploader = Uploader::new(web3.clone(), clients.clone())
-            .await
-            .context("connecting the uploader")?;
-
-        let pack_data = packs
-            .iter()
-            .map(|p| {
-                DataInMemory::new(p.bytes().to_vec()).map(|d| Arc::new(d) as Arc<dyn IterableData>)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let per_pack = UploadOption {
-            tags: drive_id.to_vec(),
-            finality_required: FinalityRequirement::FileFinalized,
-            task_size: UPLOAD_TASK_SIZE,
-            expected_replica: 1,
-            skip_tx: false,
-            fee: U256::zero(),
-            nonce: U256::zero(),
-        };
-        let opt = BatchUploadOption {
-            fee: U256::zero(),
-            nonce: U256::zero(),
-            data_options: vec![per_pack; packs.len()],
-            task_size: UPLOAD_TASK_SIZE,
-        };
-        let (tx_hash, roots) = uploader
-            .batch_upload(pack_data, true, &opt)
-            .await
-            .context("uploading Packs")?;
-
-        let receipt = web3
-            .get_transaction_receipt(tx_hash)
-            .await
-            .context("fetching the Flow transaction receipt")?
-            .with_context(|| format!("no receipt for Flow transaction {tx_hash:?}"))?;
-        let seqs = submission_indices(&receipt, flow_address)?;
+        let shards: Vec<_> = clients.iter().map(|c| c.shard_config().clone()).collect();
         ensure!(
-            seqs.len() == packs.len(),
-            "Flow transaction {tx_hash:?} has {} Submit events for {} Packs",
-            seqs.len(),
-            packs.len()
+            !clients.is_empty() && check_replica(&shards, 1),
+            "the 0G indexer offered no set of storage nodes that covers every shard"
         );
-
-        // Confirm each sequence number names the Pack we built, and remember the nodes we
-        // uploaded to: they hold the Pack before the indexer knows about it.
+        // The nodes we upload to hold each Pack before the indexer knows about it.
         let nodes = merge_nodes(&clients, &self.trusted);
-        for ((&seq, root), pack) in seqs.iter().zip(&roots).zip(packs) {
-            let info = first_client
-                .get_file_info_by_tx_seq(seq.0)
-                .await
-                .with_context(|| format!("reading Pack {}", seq.0))?
-                .with_context(|| format!("Pack {} is not on the storage node", seq.0))?;
-            ensure!(
-                info.tx.data_merkle_root == *root,
-                "Pack {} has Merkle root {:?}, expected {root:?}",
-                seq.0,
-                info.tx.data_merkle_root
-            );
-            ensure!(
-                info.tx.size == pack.len(),
-                "Pack {} has the wrong size",
-                seq.0
-            );
-            self.remember(
-                seq,
-                PackRoute::new(info.tx.start_entry_index, info.tx.size, nodes.clone()),
-            );
+        let tx_hash = landed.tx_hash.as_str();
+
+        let mut uploads = futures::stream::iter(prepared.iter().zip(&landed.tx_seqs))
+            .map(|(pack, &seq)| {
+                let clients = &clients;
+                async move {
+                    let infos = wait_for_log_entry(clients, seq, pack, tx_hash).await?;
+                    upload_segments(clients, &infos, pack).await?;
+                    wait_until_finalized(clients, seq).await?;
+                    let tx = &infos[0].tx;
+                    Ok::<_, anyhow::Error>((seq, tx.start_entry_index, tx.size))
+                }
+            })
+            .buffer_unordered(PACKS_IN_FLIGHT);
+        while let Some(done) = uploads.next().await {
+            let (seq, start_entry_index, size) = done?;
+            self.remember(seq, PackRoute::new(start_entry_index, size, nodes.clone()));
         }
-        Ok(seqs)
+        drop(uploads);
+        Ok(landed.tx_seqs)
     }
 
     async fn read_range_async(
@@ -357,42 +367,160 @@ async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<ZgsCl
     Ok((indexer, trusted))
 }
 
-/// Builds a signing client for the dev wallet on the chain at `rpc`.
-async fn connect_wallet(rpc: &str, key: &str) -> anyhow::Result<Web3Client> {
-    let provider =
-        Provider::<Http>::try_from(rpc).with_context(|| format!("bad EVM RPC URL {rpc}"))?;
-    let chain_id = provider
-        .get_chainid()
-        .await
-        .with_context(|| format!("reading the chain ID from {rpc}"))?;
-    // Do not attach the parse error: it could echo part of the key.
-    let wallet: LocalWallet = key
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("the dev wallet key is not a valid hex private key"))?;
-    let wallet = wallet.with_chain_id(chain_id.as_u64());
-    Ok(Arc::new(ethers::middleware::SignerMiddleware::new(
-        provider, wallet,
-    )))
+/// Waits until every upload node has the log entry for Pack `seq`, and checks that it names
+/// the Pack we built. Returns each node's view of it, in `clients` order.
+async fn wait_for_log_entry(
+    clients: &[ZgsClient],
+    seq: TxSeq,
+    pack: &PreparedPack,
+    tx_hash: &str,
+) -> anyhow::Result<Vec<FileInfo>> {
+    let root = pack.tree.root();
+    let deadline = Instant::now() + LOG_ENTRY_TIMEOUT;
+    loop {
+        let infos = file_infos(clients, seq).await?;
+        if infos.iter().all(Option::is_some) {
+            let infos: Vec<FileInfo> = infos.into_iter().flatten().collect();
+            for info in &infos {
+                ensure!(
+                    info.tx.data_merkle_root == root,
+                    "Pack {} has Merkle root {:?}, expected {root:?}",
+                    seq.0,
+                    info.tx.data_merkle_root
+                );
+                ensure!(
+                    info.tx.size == pack.submission.length,
+                    "Pack {} has the wrong size",
+                    seq.0
+                );
+            }
+            return Ok(infos);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "storage nodes did not see Pack {} of transaction {tx_hash} within {LOG_ENTRY_TIMEOUT:?}",
+            seq.0
+        );
+        tokio::time::sleep(LOG_POLL).await;
+    }
 }
 
-/// Reads the Flow `Submit` events from a Commit's receipt, in submission order. Each
-/// event's submission index is the Pack's transaction sequence number.
-fn submission_indices(receipt: &TransactionReceipt, flow: Address) -> anyhow::Result<Vec<TxSeq>> {
-    receipt
-        .logs
-        .iter()
-        .filter(|log| log.address == flow)
-        .filter_map(|log| parse_log::<SubmitFilter>(log.clone()).ok())
-        .map(|event| {
-            ensure!(
-                event.submission_index <= U256::from(u64::MAX),
-                "submission index {} does not fit in 64 bits",
-                event.submission_index
-            );
-            Ok(TxSeq(event.submission_index.as_u64()))
-        })
-        .collect()
+/// Waits until every upload node has finalized Pack `seq`.
+async fn wait_until_finalized(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Result<()> {
+    let deadline = Instant::now() + FINALIZE_TIMEOUT;
+    loop {
+        let infos = file_infos(clients, seq).await?;
+        if infos
+            .iter()
+            .all(|i| i.as_ref().is_some_and(|i| i.finalized))
+        {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "storage nodes did not finalize Pack {} within {FINALIZE_TIMEOUT:?}",
+            seq.0
+        );
+        tokio::time::sleep(LOG_POLL).await;
+    }
+}
+
+async fn file_infos(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Result<Vec<Option<FileInfo>>> {
+    try_join_all(clients.iter().map(|c| async move {
+        c.get_file_info_by_tx_seq(seq.0)
+            .await
+            .with_context(|| format!("asking {} about Pack {}", c.url, seq.0))
+    }))
+    .await
+}
+
+/// Uploads a Pack's segments, with their proofs, to the nodes whose shards hold them. This
+/// is plain storage-node RPC and needs no wallet (SPEC §7). `infos` is each node's
+/// [`FileInfo`] for the Pack, in `clients` order.
+///
+/// It follows the SDK's segment uploader: each node gets the segments of its shard, up to
+/// [`UPLOAD_TASK_SIZE`] per call, and nodes that already finalized the Pack get none.
+async fn upload_segments(
+    clients: &[ZgsClient],
+    infos: &[FileInfo],
+    pack: &PreparedPack,
+) -> anyhow::Result<()> {
+    let mut tasks = Vec::new();
+    for (client, info) in clients.iter().zip(infos) {
+        if info.finalized {
+            continue;
+        }
+        let shard = client.shard_config();
+        let (first, last) =
+            segment_range(info.tx.start_entry_index as usize, info.tx.size as usize);
+        let (first, last) = (first as u64, last as u64);
+        // Segment numbers are global for sharding, and Pack-relative in the upload.
+        let mut global = shard.next_segment_index(first);
+        while global <= last {
+            tasks.push((client, global - first, shard.num_shard));
+            global += shard.num_shard * UPLOAD_TASK_SIZE;
+        }
+    }
+    try_join_all(tasks.into_iter().map(|(client, start, step)| async move {
+        let segments = segment_batch(pack, start, step)?;
+        if segments.is_empty() {
+            return Ok(());
+        }
+        match client.upload_segments(&segments).await {
+            Err(e) if !is_duplicate_error(&e.to_string()) => Err(anyhow::Error::new(e)
+                .context(format!("uploading segments of a Pack to {}", client.url))),
+            _ => Ok(()),
+        }
+    }))
+    .await?;
+    Ok(())
+}
+
+/// Up to [`UPLOAD_TASK_SIZE`] segments of a Pack with their proofs: segment `start`, then
+/// every `step`th one after it. The last segment of the Pack is cut to its whole sectors.
+fn segment_batch(
+    pack: &PreparedPack,
+    start: u64,
+    step: u64,
+) -> anyhow::Result<Vec<SegmentWithProof>> {
+    let data = pack.data.as_ref();
+    let num_chunks = data.num_chunks() as usize;
+    let mut segments = Vec::new();
+    let mut index = start as usize;
+    for _ in 0..UPLOAD_TASK_SIZE {
+        let first_chunk = index * DEFAULT_SEGMENT_MAX_CHUNKS;
+        if first_chunk >= num_chunks {
+            break;
+        }
+        let mut bytes = read_at(
+            data,
+            DEFAULT_SEGMENT_SIZE,
+            (index * DEFAULT_SEGMENT_SIZE) as i64,
+            data.padded_size(),
+        )?;
+        let is_last = first_chunk + bytes.len() / DEFAULT_CHUNK_SIZE >= num_chunks;
+        if is_last {
+            bytes.truncate(DEFAULT_CHUNK_SIZE * (num_chunks - first_chunk));
+        }
+        segments.push(SegmentWithProof {
+            root: pack.tree.root(),
+            data: bytes,
+            index,
+            proof: pack.tree.proof_at(index),
+            file_size: data.size() as usize,
+        });
+        if is_last {
+            break;
+        }
+        index += step as usize;
+    }
+    Ok(segments)
+}
+
+/// Storage nodes answer a repeated segment upload with an error; it is not one.
+fn is_duplicate_error(message: &str) -> bool {
+    message.contains("already uploaded and finalized")
+        || message.contains("segment has already been uploaded or is being uploaded")
 }
 
 /// Fetches one segment-bounded piece of a range from whichever node serves it.
@@ -492,6 +620,155 @@ fn storage_error(err: anyhow::Error) -> Error {
 mod tests {
     use super::*;
     use crate::storage::SEGMENT_SIZE;
+
+    fn heights(pack_bytes: usize) -> Vec<u32> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bytes: Vec<u8> = (0..pack_bytes).map(|i| (i * 7 + 3) as u8).collect();
+        let prepared = rt.block_on(PreparedPack::new(&bytes)).unwrap();
+        assert_eq!(prepared.submission.length, pack_bytes as u64);
+        prepared.submission.nodes.iter().map(|n| n.height).collect()
+    }
+
+    // 0G pads a file to a multiple of nextPow2(sectors)/16 sectors (at least 1), then
+    // splits it into subtrees of falling power-of-two size (SPEC §7).
+
+    #[test]
+    fn a_pack_of_one_byte_is_one_single_sector_node() {
+        assert_eq!(heights(1), vec![0]);
+    }
+
+    #[test]
+    fn a_pack_of_three_sectors_is_a_two_sector_and_a_one_sector_node() {
+        assert_eq!(heights(3 * 256), vec![1, 0]);
+    }
+
+    #[test]
+    fn a_pack_of_seventeen_sectors_pads_to_eighteen() {
+        // nextPow2(17) = 32, so it pads to a multiple of 2 sectors: 16 + 2.
+        assert_eq!(heights(17 * 256), vec![4, 1]);
+    }
+
+    #[test]
+    fn a_pack_just_over_one_segment_pads_to_an_eighth_more() {
+        // 1025 sectors: nextPow2 = 2048, so it pads to a multiple of 128: 1024 + 128.
+        assert_eq!(heights(SEGMENT_SIZE as usize + 1), vec![10, 7]);
+    }
+
+    /// A fake storage node that records every segment uploaded to it.
+    async fn fake_storage_node(
+        shard_id: u64,
+        num_shard: u64,
+    ) -> (
+        mockito::ServerGuard,
+        ZgsClient,
+        Arc<Mutex<Vec<SegmentWithProof>>>,
+    ) {
+        let mut server = mockito::Server::new_async().await;
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let call: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                assert_eq!(call["method"], "zgs_uploadSegments");
+                let segments: Vec<SegmentWithProof> =
+                    serde_json::from_value(call["params"][0].clone()).unwrap();
+                sink.lock().unwrap().extend(segments);
+                serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": null })
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let client = ZgsClient::new_with_shard_config(
+            &server.url(),
+            zg_storage_client::common::shard::ShardConfig {
+                shard_id,
+                num_shard,
+            },
+        )
+        .await
+        .unwrap();
+        (server, client, received)
+    }
+
+    #[tokio::test]
+    async fn every_segment_reaches_the_node_of_its_shard_once_with_a_proof_that_checks_out() {
+        // 25 whole segments and 1000 bytes more: 26 segments, the last cut to 4 sectors.
+        let size = 25 * SEGMENT_SIZE as usize + 1000;
+        let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+        let pack = PreparedPack::new(&bytes).await.unwrap();
+        // The Pack starts at global segment 3, so shard 1 holds its even segments.
+        let info = FileInfo {
+            tx: zg_storage_client::node::types::Transaction {
+                stream_ids: Vec::new(),
+                data: Vec::new(),
+                data_merkle_root: pack.tree.root(),
+                start_entry_index: 3 * SECTORS_PER_SEGMENT,
+                size: size as u64,
+                seq: 77,
+            },
+            finalized: false,
+            is_cached: false,
+            uploaded_seg_num: 0,
+        };
+        let (_node0, shard0, got0) = fake_storage_node(0, 2).await;
+        let (_node1, shard1, got1) = fake_storage_node(1, 2).await;
+
+        upload_segments(&[shard0, shard1], &[info.clone(), info], &pack)
+            .await
+            .unwrap();
+
+        let got0 = got0.lock().unwrap();
+        let got1 = got1.lock().unwrap();
+        assert!(got0.iter().all(|s| (s.index + 3) % 2 == 0));
+        assert!(got1.iter().all(|s| (s.index + 3) % 2 == 1));
+        let mut indexes: Vec<usize> = got0.iter().chain(got1.iter()).map(|s| s.index).collect();
+        indexes.sort_unstable();
+        assert_eq!(indexes, (0..26).collect::<Vec<_>>());
+        for segment in got0.iter().chain(got1.iter()) {
+            let start = segment.index * SEGMENT_SIZE as usize;
+            let end = (start + SEGMENT_SIZE as usize).min(size);
+            let mut expected = bytes[start..end].to_vec();
+            expected.resize(expected.len().div_ceil(256) * 256, 0);
+            assert_eq!(segment.data, expected, "segment {}", segment.index);
+            assert_eq!(segment.file_size, size);
+            // What a storage node checks before it accepts a segment.
+            let (segment_root, segments) = zg_storage_client::core::dataflow::padded_segment_root(
+                segment.index as u64,
+                &segment.data,
+                size as u64,
+            );
+            segment
+                .proof
+                .validate_hash(
+                    pack.tree.root(),
+                    segment_root,
+                    segment.index as u64,
+                    segments,
+                )
+                .unwrap_or_else(|e| panic!("segment {}: {e}", segment.index));
+        }
+    }
+
+    #[test]
+    fn a_power_of_two_pack_is_one_node_whose_root_is_the_packs_merkle_root() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bytes = vec![9u8; 4 * SEGMENT_SIZE as usize];
+        let prepared = rt.block_on(PreparedPack::new(&bytes)).unwrap();
+
+        // Storage nodes only accept segments whose proofs match the root the Flow
+        // contract recorded, which it derives from these nodes.
+        assert_eq!(prepared.submission.nodes.len(), 1);
+        assert_eq!(prepared.submission.nodes[0].height, 12);
+        assert_eq!(
+            prepared.submission.nodes[0].root,
+            prepared.tree.root().to_fixed_bytes()
+        );
+    }
 
     #[test]
     fn a_small_range_asks_only_for_its_sectors() {

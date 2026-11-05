@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from "node:crypto";
+
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vite-plus";
@@ -5,11 +7,36 @@ import { defineConfig } from "vite-plus";
 // Written by `vp run cf-typegen` (wrangler types); never edited by hand.
 const generated = ["worker-configuration.d.ts"];
 
+/**
+ * Test-only bindings. They replace the Clerk placeholders with a key pair made for this
+ * run, so tests can sign their own sign-in tokens, and give the sponsor wallet a well-known
+ * development key (Anvil's first account). Neither key ever holds real funds or users.
+ */
+function testBindings(): Record<string, string> {
+  const clerk = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const sponsorKey = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+  // Wrangler checks required secrets against process.env; this keeps it from warning.
+  process.env.SPONSOR_PRIVATE_KEY ??= sponsorKey;
+  return {
+    CLERK_ISSUER: "https://clerk.proofs.test",
+    CLERK_OAUTH_CLIENT_ID: "proofs-cli-test",
+    CLERK_JWT_KEY: clerk.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    TEST_CLERK_SIGNING_KEY: clerk.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    SPONSOR_PRIVATE_KEY: sponsorKey,
+  };
+}
+
 export default defineConfig({
-  // Tests run inside workerd with the top-level (Galileo) bindings from wrangler.jsonc.
-  // The dev plugin starts its own server, which clashes with Vitest's, so only one loads.
+  // Tests run inside workerd with the top-level (Galileo) bindings from wrangler.jsonc,
+  // plus the test-only bindings above. The dev plugin starts its own server, which clashes
+  // with Vitest's, so only one loads.
   plugins: process.env.VITEST
-    ? [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })]
+    ? [
+        cloudflareTest({
+          wrangler: { configPath: "./wrangler.jsonc" },
+          miniflare: { bindings: testBindings() },
+        }),
+      ]
     : [cloudflare({ viteEnvironment: { name: "worker" } })],
   fmt: {
     ignorePatterns: generated,

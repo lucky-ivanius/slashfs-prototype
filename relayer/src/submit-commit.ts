@@ -1,0 +1,175 @@
+/**
+ * Pays for one Commit (SPEC §4.2, §5.5 step 3): charge the user's quota, send every Pack in
+ * one `batchSubmit` from the sponsor wallet, and read each Pack's sequence number from the
+ * receipt.
+ *
+ * The quota is charged before anything is sent and refunded if the transaction never
+ * reaches the chain or reverts. A transaction that was sent but not seen in time keeps its
+ * charge, because it may still land.
+ */
+
+import {
+  type Address,
+  BaseError,
+  type Hex,
+  type PublicClient,
+  type TransactionReceipt,
+  TransactionReceiptNotFoundError,
+} from "viem";
+
+import { flowAddress, publicClient, sponsorAccount } from "./chain.ts";
+import { type CommitRequest, chargedBytes, packSectors } from "./commit-request.ts";
+import { RelayerError } from "./errors.ts";
+import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "./flow.ts";
+import { QUOTA_BYTES } from "./user-quota.ts";
+
+/** Gas headroom over the node's estimate, in percent (the 0G SDKs use the same). */
+const GAS_BUFFER_PERCENT = 120n;
+
+/** How often to ask for the receipt. 0G makes a block about every 0.84 s (SPEC §7). */
+const RECEIPT_POLL_MS = 500;
+
+/** How long to wait for the receipt before giving the client the hash and an error. */
+const RECEIPT_TIMEOUT_MS = 60_000;
+
+/** The response to a landed Commit. */
+export type CommitResult = {
+  /** The Commit's Flow transaction. */
+  txHash: Hex;
+  /** Each Pack's sequence number, in request order. They are consecutive (ADR-0006). */
+  txSeqs: number[];
+  /** The user's uploaded bytes after this Commit. */
+  usedBytes: number;
+  /** The user's quota. */
+  quotaBytes: number;
+};
+
+const markets = new Map<Address, Promise<Address>>();
+
+export async function submitCommit(
+  env: CloudflareBindings,
+  userId: string,
+  request: CommitRequest,
+): Promise<CommitResult> {
+  const bytes = chargedBytes(request);
+  const quota = env.USER_QUOTA.getByName(userId);
+  const charge = await quota.charge(bytes);
+  if (!charge.ok) {
+    throw new RelayerError(
+      403,
+      "quota_exceeded",
+      `this Commit needs ${formatBytes(bytes)}, but only ${formatBytes(QUOTA_BYTES - charge.usedBytes)} ` +
+        `of your ${formatBytes(QUOTA_BYTES)} quota is left`,
+      quotaDetails(charge.usedBytes),
+    );
+  }
+
+  const client = publicClient(env);
+  const flow = flowAddress(env);
+  let hash: Hex;
+  try {
+    const sponsor = sponsorAccount(env).address;
+    const data = batchSubmitCalldata(request, sponsor);
+    const price = await pricePerSector(client, flow);
+    const sectors = request.packs.reduce((sum, pack) => sum + packSectors(pack), 0n);
+    const value = sectors * price;
+    const [estimate, gasPrice] = await Promise.all([
+      client.estimateGas({ account: sponsor, to: flow, data, value }),
+      client.getGasPrice(),
+    ]);
+    const gas = (estimate * GAS_BUFFER_PERCENT) / 100n;
+    const result = await env.SPONSOR_WALLET.getByName("sponsor").send({
+      data,
+      value,
+      gas,
+      gasPrice,
+    });
+    if (!result.sent) {
+      throw new Error(result.reason);
+    }
+    hash = result.hash;
+  } catch (error) {
+    await quota.refund(bytes);
+    throw submissionFailed("0G did not accept the Commit", error);
+  }
+
+  const receipt = await waitForReceipt(client, hash);
+  if (receipt.status !== "success") {
+    await quota.refund(bytes);
+    throw new RelayerError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
+      txHash: hash,
+    });
+  }
+
+  let indexes: bigint[];
+  try {
+    indexes = submissionIndexes(receipt.logs, flow, sponsorAccount(env).address, request);
+  } catch (error) {
+    throw submissionFailed(`the Commit's transaction ${hash} landed, but`, error, hash);
+  }
+  return {
+    txHash: hash,
+    txSeqs: indexes.map(Number),
+    ...quotaDetails(charge.usedBytes),
+  };
+}
+
+/** The Market contract's price per sector, with the Market's address cached per isolate. */
+async function pricePerSector(client: PublicClient, flow: Address): Promise<bigint> {
+  let market = markets.get(flow);
+  if (market === undefined) {
+    market = client.readContract({ address: flow, abi: flowAbi, functionName: "market" });
+    markets.set(flow, market);
+    market.catch(() => markets.delete(flow));
+  }
+  return client.readContract({
+    address: await market,
+    abi: marketAbi,
+    functionName: "pricePerSector",
+  });
+}
+
+async function waitForReceipt(client: PublicClient, hash: Hex): Promise<TransactionReceipt> {
+  const deadline = Date.now() + RECEIPT_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return await client.getTransactionReceipt({ hash });
+    } catch (error) {
+      if (!(error instanceof TransactionReceiptNotFoundError)) {
+        throw submissionFailed(`reading the receipt of ${hash} failed`, error, hash);
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new RelayerError(
+        504,
+        "not_confirmed",
+        `the Commit's transaction ${hash} was sent but not confirmed within ${RECEIPT_TIMEOUT_MS / 1000} s`,
+        { txHash: hash },
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, RECEIPT_POLL_MS));
+  }
+}
+
+function submissionFailed(what: string, error: unknown, txHash?: Hex): RelayerError {
+  if (error instanceof RelayerError) {
+    return error;
+  }
+  console.error(what, error);
+  const reason =
+    error instanceof BaseError
+      ? error.shortMessage
+      : error instanceof Error
+        ? error.message
+        : String(error);
+  return new RelayerError(502, "submission_failed", `${what}: ${reason}`, txHash ? { txHash } : {});
+}
+
+function quotaDetails(usedBytes: bigint): { usedBytes: number; quotaBytes: number } {
+  return { usedBytes: Number(usedBytes), quotaBytes: Number(QUOTA_BYTES) };
+}
+
+function formatBytes(bytes: bigint): string {
+  const gib = Number(bytes) / 1024 ** 3;
+  return gib >= 0.01 ? `${gib.toFixed(2)} GiB` : `${bytes} bytes`;
+}

@@ -59,14 +59,19 @@ Homebrew's `protoc` fails with a missing abseil library, download a standalone r
 `PROTOC` to its `bin/protoc`. Always build with `--locked`: the SDK pulls a yanked crate
 (`core2`) that Cargo resolves only from the committed `Cargo.lock`.
 
-Seed a folder to 0G Galileo and read a file back in a separate run. Until the Relayer pays for
-uploads, a dev wallet funded from the [Galileo faucet](https://faucet.0g.ai) does:
+Seed a folder to 0G Galileo and read a file back in a separate run. The Relayer pays for every
+Commit, so the Mac needs no wallet, only an invited account. `proofs login` opens the browser to
+sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
-export PROOFS_DEV_WALLET_KEY=<hex private key>   # only `seed` needs it
+cargo run -q --release -p proofs-cli -- login
 HEAD=$(cargo run -q --release -p proofs-cli -- seed ./some-folder)
 cargo run -q --release -p proofs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
 ```
+
+Until the dev Relayer and its Clerk app are set up in the build, point the client at them with
+`PROOFS_RELAYER_URL`, `PROOFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
+`PROOFS_CLERK_CLIENT_ID`. Reads need no sign-in.
 
 The Head holds the Drive Key, so keep it private. Pass `--network memory` to `seed` to try the
 engine offline; nothing it writes outlives the process.
@@ -86,6 +91,17 @@ Galileo and mainnet settings live in separate Cloudflare environments in
 `relayer/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
 ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `relayer/.dev.vars` locally (see
 `.dev.vars.example`) and `wrangler secret put` for deployed Workers.
+
+Before a Relayer can pay for Commits it needs:
+
+- `SPONSOR_PRIVATE_KEY` as a secret: the funded sponsor wallet that sends every 0G
+  transaction. It exists nowhere else.
+- A Clerk instance with restricted sign-up, so only invited people get accounts, and an OAuth
+  application for the CLI. The application must be a public client, require PKCE, issue JWT
+  access tokens, allow the `offline_access` scope, and redirect to
+  `http://127.0.0.1/callback`. Put the instance's Frontend API URL, the application's client ID
+  and the instance's public key (PEM) in `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID` and
+  `CLERK_JWT_KEY` in `wrangler.jsonc`, then rerun `vp run cf-typegen`.
 
 ## Documentation
 
