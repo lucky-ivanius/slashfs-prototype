@@ -114,10 +114,7 @@ fn a_node_turns_down_a_segment_whose_data_or_proof_was_changed() {
     let good = SegmentWithProof::new(&file, &tree, 1).unwrap();
     let rejected = |segment: SegmentWithProof| {
         assert!(
-            matches!(
-                segment.validate(),
-                Err(Error::InvalidSegment { index: _, .. })
-            ),
+            matches!(segment.validate(), Err(Error::InvalidSegment { .. })),
             "{:?}",
             segment.validate()
         );
