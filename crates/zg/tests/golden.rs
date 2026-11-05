@@ -60,7 +60,7 @@ fn sample(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn hex(hash: &Hash) -> String {
+fn hash_hex(hash: &Hash) -> String {
     format!("0x{}", hex::encode(hash))
 }
 
@@ -81,7 +81,7 @@ fn every_fixture_hashed_the_same_sample_bytes() {
 #[test]
 fn every_fixture_has_the_sdks_root() {
     for case in cases() {
-        assert_eq!(hex(&tree(&case).root()), case.root, "{}", case.name);
+        assert_eq!(hash_hex(&tree(&case).root()), case.root, "{}", case.name);
     }
 }
 
@@ -91,7 +91,7 @@ fn every_fixture_has_the_sdks_submission_nodes() {
         let ours: Vec<(String, u32)> = tree(&case)
             .submission_nodes()
             .iter()
-            .map(|n| (hex(&n.root), n.height))
+            .map(|n| (hash_hex(&n.root), n.height))
             .collect();
         let sdk: Vec<(String, u32)> = case
             .nodes
@@ -111,7 +111,7 @@ fn every_segment_has_the_sdks_proof() {
             let ours = tree
                 .proof(sdk.segment)
                 .unwrap_or_else(|e| panic!("{} segment {}: {e}", case.name, sdk.segment));
-            let lemma: Vec<String> = ours.lemma.iter().map(hex).collect();
+            let lemma: Vec<String> = ours.lemma.iter().map(hash_hex).collect();
             assert_eq!(lemma, sdk.lemma, "{} segment {}", case.name, sdk.segment);
             assert_eq!(ours.path, sdk.path, "{} segment {}", case.name, sdk.segment);
         }

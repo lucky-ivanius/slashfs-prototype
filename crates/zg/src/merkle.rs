@@ -125,14 +125,14 @@ impl MerkleTree {
         let mut lemma = Vec::with_capacity(self.levels.len() + 1);
         let mut path = Vec::with_capacity(self.levels.len() - 1);
         lemma.push(self.levels[0][index]);
-        let mut at = index;
+        let mut pos = index;
         for level in &self.levels[..self.levels.len() - 1] {
             // An odd last node has no sibling: it moved up unchanged.
-            if let Some(sibling) = level.get(at ^ 1) {
+            if let Some(sibling) = level.get(pos ^ 1) {
                 lemma.push(*sibling);
-                path.push(at.is_multiple_of(2));
+                path.push(pos.is_multiple_of(2));
             }
-            at /= 2;
+            pos /= 2;
         }
         lemma.push(self.root());
         Ok(Proof { lemma, path })
@@ -144,13 +144,15 @@ impl MerkleTree {
 /// root is the tree over those segments' roots; smaller ones all sit in the last segment.
 fn submission_nodes(data: &[u8], sectors: usize, segment_roots: &[Hash]) -> Vec<SubmissionNode> {
     let mut nodes = Vec::with_capacity(sectors.count_ones() as usize);
-    let mut first = 0;
+    let mut first: usize = 0;
     for height in (0..usize::BITS).rev() {
         let size = 1 << height;
         if sectors & size == 0 {
             continue;
         }
         let root = if size >= SECTORS_PER_SEGMENT {
+            // Subtrees come largest first, so every earlier one is a multiple of `size`.
+            debug_assert!(first.is_multiple_of(SECTORS_PER_SEGMENT));
             let covered = first / SECTORS_PER_SEGMENT..(first + size) / SECTORS_PER_SEGMENT;
             root_of(segment_roots[covered].to_vec())
         } else {
