@@ -1,6 +1,6 @@
 [package]
 name = "proofs-zg"
-description = "proofs' own minimal 0G Storage client (ADR-0007): the 0G Merkle tree, submission nodes and segment proofs."
+description = "proofs' own minimal 0G Storage client (ADR-0007): the 0G Merkle tree, shard configs, and JSON-RPC clients for storage nodes and the indexer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,9 +13,16 @@ publish.workspace = true
 sha3 = "0.10"
 # Error types (err-thiserror-lib).
 thiserror = "2"
-
-[dev-dependencies]
-# Reading the golden vectors written by tools/zg-golden.
+# JSON-RPC to storage nodes and the indexer. Async, on the caller's runtime (ADR-0007).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# The wire format of that JSON-RPC.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Hashes travel as 0x-prefixed hex, segment data as base64.
 hex = "0.4"
+base64 = "0.23"
+
+[dev-dependencies]
+# Fake storage nodes and indexers for the RPC tests.
+mockito = "1.7"
+tokio = { version = "1", features = ["macros", "rt"] }

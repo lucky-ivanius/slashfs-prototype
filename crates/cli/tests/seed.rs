@@ -1,6 +1,7 @@
 //! CLI tests for `proofs seed` and `proofs cat` (issue #5). They run without the network:
 //! `seed` goes to the in-memory store, and the 0G paths are only exercised up to the
-//! checks that fail before any network call.
+//! checks that fail before any network call. The real round-trip on Galileo is the
+//! ignored smoke test in `src/galileo_smoke.rs`.
 
 use std::fs;
 use std::process::Command;
@@ -124,40 +125,4 @@ fn cat_from_the_in_memory_store_explains_why_it_cannot_work() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("does not outlive"), "stderr: {stderr}");
-}
-
-/// The whole Relayer path on Galileo: `seed` with no wallet, paid for by the dev Relayer,
-/// then `cat` in a separate process. Needs a `proofs login` session for Galileo (and the
-/// PROOFS_* overrides while the built-in addresses are placeholders), so it runs by hand:
-///
-/// ```sh
-/// cargo test -p proofs-cli --test seed -- --ignored
-/// ```
-#[test]
-#[ignore = "needs `proofs login` for Galileo, a deployed dev Relayer, and the network"]
-fn seeding_to_galileo_through_the_relayer_reads_back_in_another_process() {
-    let tree = sample_tree();
-    let seeded = Command::new(env!("CARGO_BIN_EXE_proofs"))
-        .arg("seed")
-        .arg(tree.path())
-        .output()
-        .expect("run proofs seed");
-    assert!(
-        seeded.status.success(),
-        "seed failed: {}",
-        String::from_utf8_lossy(&seeded.stderr)
-    );
-    let head = String::from_utf8(seeded.stdout).unwrap();
-
-    let read = Command::new(env!("CARGO_BIN_EXE_proofs"))
-        .args(["cat", head.trim(), "sub/nested.dat"])
-        .output()
-        .expect("run proofs cat");
-
-    assert!(
-        read.status.success(),
-        "cat failed: {}",
-        String::from_utf8_lossy(&read.stderr)
-    );
-    assert_eq!(read.stdout, vec![42u8; 1500]);
 }

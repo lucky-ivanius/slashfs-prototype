@@ -28,6 +28,16 @@ pub struct SubmissionNode {
     pub height: u32,
 }
 
+impl From<&proofs_zg::SubmissionNode> for SubmissionNode {
+    /// A node of the Pack's tree as `proofs-zg` computes it, in the Relayer's terms.
+    fn from(node: &proofs_zg::SubmissionNode) -> Self {
+        Self {
+            root: node.root,
+            height: node.height,
+        }
+    }
+}
+
 /// What the Relayer needs to know about one Pack: its size and its Merkle `nodes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackSubmission {

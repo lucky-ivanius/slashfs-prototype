@@ -1,9 +1,10 @@
 //! The boundary between the engine and 0G Storage (SPEC §4.1).
 //!
 //! The engine never talks to 0G directly. It commits Packs and reads byte ranges from
-//! them through the [`Storage`] trait. The [`zero_g`] implementation wraps the 0G Rust
-//! SDK and the storage-node segment RPC; the [`fake`] implementation keeps Packs in RAM
-//! so the engine's tests run without the network (an issue #5 acceptance criterion).
+//! them through the [`Storage`] trait. The [`zero_g`] implementation talks to 0G through
+//! `proofs-zg`, proofs' own 0G client (ADR-0007); the [`fake`] implementation keeps Packs
+//! in RAM so the engine's tests run without the network (an issue #5 acceptance
+//! criterion).
 //!
 //! Reads are expressed as byte ranges within a Pack. Because 0G serves data in 256 KiB
 //! segments built from 256-byte sectors (SPEC §7), a range is planned into the segments
@@ -65,7 +66,7 @@ pub fn plan_segments(offset: u64, length: u64) -> Vec<SegmentRequest> {
 /// The 0G Storage backend the engine commits Packs to and reads ranges from.
 ///
 /// It is synchronous so the engine stays simple and can be mocked; the real 0G backend
-/// ([`zero_g`]) bridges to the async SDK internally.
+/// ([`zero_g`]) bridges to the async `proofs-zg` client internally.
 ///
 /// 0G assigns a Pack's transaction sequence number when the Commit's transaction lands,
 /// not before. Manifest nodes therefore point into their own Commit with Pack-relative

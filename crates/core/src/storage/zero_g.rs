@@ -15,42 +15,36 @@
 //!   goes to a node whose shard holds that segment (SPEC §5.4). The indexer gateway is not
 //!   used.
 //!
-//! The Merkle tree, segment proofs and storage-node RPC still come from the official Rust
-//! SDK, without its wallet-bound `Uploader`; ADR-0007 replaces the SDK with `proofs-zg`.
+//! The Merkle tree, segment proofs, shard configs and the storage-node and indexer RPC
+//! all come from `proofs-zg`, proofs' own 0G client (ADR-0007). This module only turns
+//! Packs into `proofs-zg` calls.
 //!
-//! The SDK is async; this type owns a Tokio runtime and blocks on it, so the [`Storage`]
-//! trait stays synchronous. Do not call it from inside another Tokio runtime.
+//! `proofs-zg` is async; this type owns a Tokio runtime and blocks on it, so the
+//! [`Storage`] trait stays synchronous. Do not call it from inside another Tokio runtime.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use ethers::types::Address;
 use futures::StreamExt;
 use futures::future::try_join_all;
-use zg_storage_client::common::shard::{ShardedNode, check_replica};
-use zg_storage_client::core::dataflow::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_SEGMENT_MAX_CHUNKS, DEFAULT_SEGMENT_SIZE, IterableData,
-    merkle_tree, read_at, segment_range,
+use proofs_zg::{
+    FileInfo, IndexerClient, MerkleTree, SegmentWithProof, ShardedNode, StorageNodeClient,
+    check_replica, data_segments, segment_range,
 };
-use zg_storage_client::core::flow::Flow;
-use zg_storage_client::core::in_mem::DataInMemory;
-use zg_storage_client::core::merkle::tree::Tree;
-use zg_storage_client::indexer::client::IndexerClient;
-use zg_storage_client::node::client_zgs::ZgsClient;
-use zg_storage_client::node::types::{FileInfo, SegmentWithProof};
 
 use crate::error::{Error, Result};
 use crate::pack::Pack;
-use crate::relayer::{PackSubmission, RelayerClient, SubmissionNode};
+use crate::relayer::{PackSubmission, RelayerClient};
 
 use super::{SECTOR_SIZE, SECTORS_PER_SEGMENT, SegmentRequest, Storage, TxSeq, plan_segments};
 
-/// Segments per storage-node upload call (the SDK default).
-const UPLOAD_TASK_SIZE: u64 = 10;
+/// Segments per storage-node upload call (the 0G SDK's default).
+const UPLOAD_TASK_SIZE: usize = 10;
 
-/// Packs of one Commit that upload at the same time (the SDK's default batch).
+/// Packs of one Commit that upload at the same time (the 0G SDK's default batch).
 const PACKS_IN_FLIGHT: usize = 10;
 
 /// How often to ask storage nodes whether a Pack has appeared or been finalized. The SDKs
@@ -69,6 +63,15 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(300);
 /// connection keeps a Chunk failing until the HTTP client's own timeout, well after the
 /// network is back.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How calls that may wait are retried: node discovery and every call of a Commit after
+/// the Relayer has paid. These are the 0G SDK's defaults (5 attempts, 5 s apart), so a
+/// brief outage does not waste a paid-for Commit. Reads are not retried; they try the
+/// next node instead, within [`READ_TIMEOUT`].
+const RPC_RETRY: Retry = Retry {
+    attempts: 5,
+    interval: Duration::from_secs(5),
+};
 
 /// Where a 0G network's services live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,7 @@ pub struct ZeroGStorage {
     relayer: Option<RelayerClient>,
     indexer: IndexerClient,
     /// The indexer's trusted storage nodes, the fallback for every read.
-    trusted: Vec<ZgsClient>,
+    trusted: Vec<StorageNodeClient>,
     /// Read routes keyed by Pack sequence number, filled on first read (or by `commit`).
     routes: Mutex<HashMap<u64, Arc<PackRoute>>>,
 }
@@ -114,49 +117,31 @@ struct PackRoute {
     /// The Pack's size in bytes.
     size: u64,
     /// Nodes to try, most likely holders first.
-    nodes: Vec<ZgsClient>,
+    nodes: Vec<StorageNodeClient>,
 }
 
-/// A Pack ready to Commit: its bytes as 0G data, its Merkle tree, and what the Relayer
-/// needs to submit it.
-struct PreparedPack {
-    data: Arc<DataInMemory>,
-    tree: Tree,
+/// A Pack ready to Commit: its bytes, its 0G Merkle tree, and what the Relayer needs to
+/// submit it.
+struct PreparedPack<'a> {
+    bytes: &'a [u8],
+    tree: MerkleTree,
     submission: PackSubmission,
 }
 
-impl PreparedPack {
+impl<'a> PreparedPack<'a> {
     /// Computes a Pack's 0G Merkle tree and submission `nodes`. Only the client can,
-    /// because the Relayer never sees Pack bytes (SPEC §4.2).
-    async fn new(bytes: &[u8]) -> anyhow::Result<Self> {
-        let data = Arc::new(DataInMemory::new(bytes.to_vec())?);
-        let tree = merkle_tree(Arc::clone(&data) as Arc<dyn IterableData>)
-            .await
-            .context("computing a Pack's Merkle tree")?;
-        // The Relayer sets the tags and the submitter, so neither is filled in here.
-        let submission = Flow::new(Arc::clone(&data) as Arc<dyn IterableData>, Vec::new())
-            .create_submission(Address::zero())
-            .await
-            .context("computing a Pack's submission nodes")?;
-        let nodes = submission
-            .data
-            .nodes
-            .iter()
-            .map(|node| {
-                Ok(SubmissionNode {
-                    root: node.root,
-                    height: u32::try_from(node.height.as_u64())
-                        .context("a submission node is impossibly tall")?,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
+    /// because the Relayer never sees Pack bytes (SPEC §4.2). The Relayer sets the tags
+    /// and the submitter.
+    fn new(bytes: &'a [u8]) -> anyhow::Result<Self> {
+        let tree = MerkleTree::new(bytes).context("computing a Pack's Merkle tree")?;
+        let submission = PackSubmission {
+            length: bytes.len() as u64,
+            nodes: tree.submission_nodes().iter().map(Into::into).collect(),
+        };
         Ok(Self {
-            data,
+            bytes,
             tree,
-            submission: PackSubmission {
-                length: bytes.len() as u64,
-                nodes,
-            },
+            submission,
         })
     }
 }
@@ -199,7 +184,10 @@ impl ZeroGStorage {
             .context("committing to 0G needs a Relayer sign-in")?;
         ensure!(!packs.is_empty(), "a Commit needs at least one Pack");
 
-        let prepared = try_join_all(packs.iter().map(|p| PreparedPack::new(p.bytes()))).await?;
+        let prepared = packs
+            .iter()
+            .map(|p| PreparedPack::new(p.bytes()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let submissions: Vec<PackSubmission> =
             prepared.iter().map(|p| p.submission.clone()).collect();
         let landed = relayer.submit_commit(drive_id, &submissions).await?;
@@ -211,12 +199,13 @@ impl ZeroGStorage {
         );
 
         // One node per shard, so every segment has somewhere to go.
-        let clients = self
-            .indexer
-            .select_nodes(1, &[])
+        let clients = with_retries(RPC_RETRY, || self.indexer.select_nodes(1, &[]))
             .await
             .context("selecting storage nodes for upload")?;
-        let shards: Vec<_> = clients.iter().map(|c| c.shard_config().clone()).collect();
+        let shards: Vec<_> = clients
+            .iter()
+            .map(StorageNodeClient::shard_config)
+            .collect();
         ensure!(
             !clients.is_empty() && check_replica(&shards, 1),
             "the 0G indexer offered no set of storage nodes that covers every shard"
@@ -300,10 +289,10 @@ impl ZeroGStorage {
         // does not know yet, every trusted node is still tried.
         let located = match self
             .indexer
-            .get_file_locations(info.tx.data_merkle_root)
+            .get_file_locations(&info.tx.data_merkle_root)
             .await
         {
-            Ok(Some(found)) => clients_for(found).await,
+            Ok(Some(found)) => clients_for(&self.indexer, &found),
             _ => Vec::new(),
         };
         let nodes = merge_nodes(&located, &self.trusted);
@@ -351,15 +340,13 @@ impl Storage for ZeroGStorage {
 }
 
 /// Connects to the indexer and builds clients for its trusted storage nodes.
-async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<ZgsClient>)> {
+async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<StorageNodeClient>)> {
     let indexer = IndexerClient::new(indexer_url)
-        .await
         .with_context(|| format!("connecting to the 0G indexer at {indexer_url}"))?;
-    let nodes = indexer
-        .get_shard_nodes()
+    let nodes = with_retries(RPC_RETRY, || indexer.get_shard_nodes())
         .await
-        .context("listing storage nodes")?;
-    let trusted = clients_for(nodes.trusted.unwrap_or_default()).await;
+        .with_context(|| format!("listing storage nodes from the 0G indexer at {indexer_url}"))?;
+    let trusted = clients_for(&indexer, &nodes.trusted);
     ensure!(
         !trusted.is_empty(),
         "the 0G indexer at {indexer_url} lists no usable storage nodes"
@@ -370,9 +357,9 @@ async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<ZgsCl
 /// Waits until every upload node has the log entry for Pack `seq`, and checks that it names
 /// the Pack we built. Returns each node's view of it, in `clients` order.
 async fn wait_for_log_entry(
-    clients: &[ZgsClient],
+    clients: &[StorageNodeClient],
     seq: TxSeq,
-    pack: &PreparedPack,
+    pack: &PreparedPack<'_>,
     tx_hash: &str,
 ) -> anyhow::Result<Vec<FileInfo>> {
     let root = pack.tree.root();
@@ -384,9 +371,10 @@ async fn wait_for_log_entry(
             for info in &infos {
                 ensure!(
                     info.tx.data_merkle_root == root,
-                    "Pack {} has Merkle root {:?}, expected {root:?}",
+                    "Pack {} has Merkle root 0x{}, expected 0x{}",
                     seq.0,
-                    info.tx.data_merkle_root
+                    hex::encode(info.tx.data_merkle_root),
+                    hex::encode(root)
                 );
                 ensure!(
                     info.tx.size == pack.submission.length,
@@ -406,7 +394,7 @@ async fn wait_for_log_entry(
 }
 
 /// Waits until every upload node has finalized Pack `seq`.
-async fn wait_until_finalized(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Result<()> {
+async fn wait_until_finalized(clients: &[StorageNodeClient], seq: TxSeq) -> anyhow::Result<()> {
     let deadline = Instant::now() + FINALIZE_TIMEOUT;
     loop {
         let infos = file_infos(clients, seq).await?;
@@ -425,11 +413,14 @@ async fn wait_until_finalized(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Resu
     }
 }
 
-async fn file_infos(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Result<Vec<Option<FileInfo>>> {
+async fn file_infos(
+    clients: &[StorageNodeClient],
+    seq: TxSeq,
+) -> anyhow::Result<Vec<Option<FileInfo>>> {
     try_join_all(clients.iter().map(|c| async move {
-        c.get_file_info_by_tx_seq(seq.0)
+        with_retries(RPC_RETRY, || c.get_file_info_by_tx_seq(seq.0))
             .await
-            .with_context(|| format!("asking {} about Pack {}", c.url, seq.0))
+            .with_context(|| format!("asking {} about Pack {}", c.url(), seq.0))
     }))
     .await
 }
@@ -438,12 +429,22 @@ async fn file_infos(clients: &[ZgsClient], seq: TxSeq) -> anyhow::Result<Vec<Opt
 /// is plain storage-node RPC and needs no wallet (SPEC §7). `infos` is each node's
 /// [`FileInfo`] for the Pack, in `clients` order.
 ///
-/// It follows the SDK's segment uploader: each node gets the segments of its shard, up to
-/// [`UPLOAD_TASK_SIZE`] per call, and nodes that already finalized the Pack get none.
+/// It follows the 0G SDK's segment uploader: each node gets the segments of its shard, up
+/// to [`UPLOAD_TASK_SIZE`] per call, and nodes that already finalized the Pack get none.
 async fn upload_segments(
-    clients: &[ZgsClient],
+    clients: &[StorageNodeClient],
     infos: &[FileInfo],
-    pack: &PreparedPack,
+    pack: &PreparedPack<'_>,
+) -> anyhow::Result<()> {
+    upload_segments_with(clients, infos, pack, RPC_RETRY).await
+}
+
+/// [`upload_segments`] with its retry policy given, so tests need not wait.
+async fn upload_segments_with(
+    clients: &[StorageNodeClient],
+    infos: &[FileInfo],
+    pack: &PreparedPack<'_>,
+    retry: Retry,
 ) -> anyhow::Result<()> {
     let mut tasks = Vec::new();
     for (client, info) in clients.iter().zip(infos) {
@@ -451,24 +452,28 @@ async fn upload_segments(
             continue;
         }
         let shard = client.shard_config();
-        let (first, last) =
-            segment_range(info.tx.start_entry_index as usize, info.tx.size as usize);
-        let (first, last) = (first as u64, last as u64);
+        let step =
+            usize::try_from(shard.num_shard).context("a storage node has too many shards")?;
         // Segment numbers are global for sharding, and Pack-relative in the upload.
-        let mut global = shard.next_segment_index(first);
-        while global <= last {
-            tasks.push((client, global - first, shard.num_shard));
-            global += shard.num_shard * UPLOAD_TASK_SIZE;
+        let global = segment_range(info.tx.start_entry_index, info.tx.size);
+        let mut segment = shard.next_segment_index(global.start);
+        while segment < global.end {
+            let first = usize::try_from(segment - global.start)
+                .context("a Pack segment index does not fit in memory")?;
+            tasks.push((client, first, step));
+            segment =
+                segment.saturating_add(shard.num_shard.saturating_mul(UPLOAD_TASK_SIZE as u64));
         }
     }
-    try_join_all(tasks.into_iter().map(|(client, start, step)| async move {
-        let segments = segment_batch(pack, start, step)?;
+    try_join_all(tasks.into_iter().map(|(client, first, step)| async move {
+        let segments = segment_batch(pack, first, step)?;
         if segments.is_empty() {
             return Ok(());
         }
-        match client.upload_segments(&segments).await {
-            Err(e) if !is_duplicate_error(&e.to_string()) => Err(anyhow::Error::new(e)
-                .context(format!("uploading segments of a Pack to {}", client.url))),
+        match with_retries(retry, || client.upload_segments(&segments)).await {
+            // A node that already has a segment turns the upload down; that is success.
+            Err(e) if !e.is_duplicate_upload() => Err(anyhow::Error::new(e)
+                .context(format!("uploading segments of a Pack to {}", client.url()))),
             _ => Ok(()),
         }
     }))
@@ -476,51 +481,22 @@ async fn upload_segments(
     Ok(())
 }
 
-/// Up to [`UPLOAD_TASK_SIZE`] segments of a Pack with their proofs: segment `start`, then
-/// every `step`th one after it. The last segment of the Pack is cut to its whole sectors.
+/// Up to [`UPLOAD_TASK_SIZE`] segments of a Pack with their proofs: segment `first`, then
+/// every `step`th one after it, stopping at the Pack's last data segment.
 fn segment_batch(
-    pack: &PreparedPack,
-    start: u64,
-    step: u64,
+    pack: &PreparedPack<'_>,
+    first: usize,
+    step: usize,
 ) -> anyhow::Result<Vec<SegmentWithProof>> {
-    let data = pack.data.as_ref();
-    let num_chunks = data.num_chunks() as usize;
-    let mut segments = Vec::new();
-    let mut index = start as usize;
-    for _ in 0..UPLOAD_TASK_SIZE {
-        let first_chunk = index * DEFAULT_SEGMENT_MAX_CHUNKS;
-        if first_chunk >= num_chunks {
-            break;
-        }
-        let mut bytes = read_at(
-            data,
-            DEFAULT_SEGMENT_SIZE,
-            (index * DEFAULT_SEGMENT_SIZE) as i64,
-            data.padded_size(),
-        )?;
-        let is_last = first_chunk + bytes.len() / DEFAULT_CHUNK_SIZE >= num_chunks;
-        if is_last {
-            bytes.truncate(DEFAULT_CHUNK_SIZE * (num_chunks - first_chunk));
-        }
-        segments.push(SegmentWithProof {
-            root: pack.tree.root(),
-            data: bytes,
-            index,
-            proof: pack.tree.proof_at(index),
-            file_size: data.size() as usize,
-        });
-        if is_last {
-            break;
-        }
-        index += step as usize;
-    }
-    Ok(segments)
-}
-
-/// Storage nodes answer a repeated segment upload with an error; it is not one.
-fn is_duplicate_error(message: &str) -> bool {
-    message.contains("already uploaded and finalized")
-        || message.contains("segment has already been uploaded or is being uploaded")
+    let segments = data_segments(pack.bytes.len());
+    (first..segments)
+        .step_by(step)
+        .take(UPLOAD_TASK_SIZE)
+        .map(|index| {
+            SegmentWithProof::new(pack.bytes, &pack.tree, index)
+                .with_context(|| format!("cutting segment {index} of a Pack"))
+        })
+        .collect()
 }
 
 /// Fetches one segment-bounded piece of a range from whichever node serves it.
@@ -542,9 +518,9 @@ async fn fetch_piece(
             .download_segment_by_tx_seq(tx_seq.0, start_entry, end_entry)
             .await
         {
-            Ok(Some(segment)) if segment.0.len() == want => {
+            Ok(Some(sectors)) if sectors.len() == want => {
                 let skip = (req.skip % SECTOR_SIZE) as usize;
-                return Ok(segment.0[skip..skip + req.take as usize].to_vec());
+                return Ok(sectors[skip..skip + req.take as usize].to_vec());
             }
             // A node that does not hold the segment answers null; try the next one.
             Ok(_) => {}
@@ -573,7 +549,7 @@ fn entry_range(req: SegmentRequest) -> (u64, u64) {
 }
 
 impl PackRoute {
-    fn new(start_entry_index: u64, size: u64, nodes: Vec<ZgsClient>) -> Self {
+    fn new(start_entry_index: u64, size: u64, nodes: Vec<StorageNodeClient>) -> Self {
         Self {
             start_segment: start_entry_index / SECTORS_PER_SEGMENT,
             size,
@@ -582,49 +558,84 @@ impl PackRoute {
     }
 }
 
-/// Builds clients from indexer node records, skipping any with a bad URL or shard config.
-async fn clients_for(nodes: Vec<ShardedNode>) -> Vec<ZgsClient> {
-    let built = futures::future::join_all(
-        nodes
-            .into_iter()
-            .filter(|n| n.config.is_valid())
-            .map(|n| async move { ZgsClient::new_with_shard_config(&n.url, n.config).await }),
-    )
-    .await;
-    built
-        .into_iter()
-        .filter_map(std::result::Result::ok)
+/// Builds clients from indexer node records, sharing the indexer's connection pool and
+/// skipping any record with a bad URL or shard config.
+fn clients_for(indexer: &IndexerClient, nodes: &[ShardedNode]) -> Vec<StorageNodeClient> {
+    nodes
+        .iter()
+        .filter_map(|n| indexer.storage_node(n).ok())
         .collect()
 }
 
-/// `first` then `rest`, without repeating a node.
-fn merge_nodes(first: &[ZgsClient], rest: &[ZgsClient]) -> Vec<ZgsClient> {
-    let mut out: Vec<ZgsClient> = Vec::with_capacity(first.len() + rest.len());
+/// `first` then `rest`, without repeating a node. Nodes are the same when their URLs, as
+/// the indexer lists them, are.
+fn merge_nodes(first: &[StorageNodeClient], rest: &[StorageNodeClient]) -> Vec<StorageNodeClient> {
+    let mut out: Vec<StorageNodeClient> = Vec::with_capacity(first.len() + rest.len());
     for node in first.iter().chain(rest) {
-        if !out.iter().any(|n| n.url == node.url) {
+        if !out.iter().any(|n| n.url() == node.url()) {
             out.push(node.clone());
         }
     }
     out
 }
 
+/// How often to try a call, and how long to wait between tries.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    attempts: u32,
+    interval: Duration,
+}
+
+/// Runs `call` until it succeeds, fails for a reason another try cannot fix, or has been
+/// tried `retry.attempts` times. `proofs-zg` never retries on its own.
+///
+/// Only transport failures are retried: no answer, or an HTTP error status from something
+/// in front of the node. A JSON-RPC error is the node's considered answer, such as a
+/// rejected proof or a duplicate upload, so it is returned at once.
+async fn with_retries<T, F, Fut>(retry: Retry, mut call: F) -> proofs_zg::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = proofs_zg::Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(e) if attempt < retry.attempts && is_transient(&e) => {
+                attempt += 1;
+                tokio::time::sleep(retry.interval).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+fn is_transient(err: &proofs_zg::Error) -> bool {
+    matches!(
+        err,
+        proofs_zg::Error::Http { .. } | proofs_zg::Error::HttpStatus { .. }
+    )
+}
+
 /// Turns a backend error into the engine's, keeping the whole cause chain as text.
 ///
-/// The SDK reports every failure as `anyhow::Error`, so this module uses `anyhow`
-/// internally to add context, and the public API still only exposes [`Error`].
+/// `proofs-zg` and the Relayer client return their own error types; this module wraps
+/// them in `anyhow` to add context, and the public API still only exposes [`Error`].
 fn storage_error(err: anyhow::Error) -> Error {
     Error::Storage(format!("{err:#}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use proofs_zg::{ShardConfig, Transaction};
+
     use super::*;
     use crate::storage::SEGMENT_SIZE;
 
     fn heights(pack_bytes: usize) -> Vec<u32> {
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let bytes: Vec<u8> = (0..pack_bytes).map(|i| (i * 7 + 3) as u8).collect();
-        let prepared = rt.block_on(PreparedPack::new(&bytes)).unwrap();
+        let prepared = PreparedPack::new(&bytes).unwrap();
         assert_eq!(prepared.submission.length, pack_bytes as u64);
         prepared.submission.nodes.iter().map(|n| n.height).collect()
     }
@@ -654,13 +665,41 @@ mod tests {
         assert_eq!(heights(SEGMENT_SIZE as usize + 1), vec![10, 7]);
     }
 
+    #[test]
+    fn an_empty_pack_cannot_be_prepared() {
+        assert!(PreparedPack::new(&[]).is_err());
+    }
+
+    #[test]
+    fn a_power_of_two_pack_is_one_node_whose_root_is_the_packs_merkle_root() {
+        let bytes = vec![9u8; 4 * SEGMENT_SIZE as usize];
+        let prepared = PreparedPack::new(&bytes).unwrap();
+
+        // Storage nodes only accept segments whose proofs match the root the Flow
+        // contract recorded, which it derives from these nodes.
+        assert_eq!(prepared.submission.nodes.len(), 1);
+        assert_eq!(prepared.submission.nodes[0].height, 12);
+        assert_eq!(prepared.submission.nodes[0].root, prepared.tree.root());
+    }
+
+    /// What a fake storage node answers to each `zgs_uploadSegments` call.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Accept,
+        /// The node's error for a segment it already holds.
+        Duplicate,
+        /// A JSON-RPC error that is not a duplicate.
+        Reject,
+    }
+
     /// A fake storage node that records every segment uploaded to it.
     async fn fake_storage_node(
         shard_id: u64,
         num_shard: u64,
+        answer: Answer,
     ) -> (
         mockito::ServerGuard,
-        ZgsClient,
+        StorageNodeClient,
         Arc<Mutex<Vec<SegmentWithProof>>>,
     ) {
         let mut server = mockito::Server::new_async().await;
@@ -676,49 +715,73 @@ mod tests {
                 let segments: Vec<SegmentWithProof> =
                     serde_json::from_value(call["params"][0].clone()).unwrap();
                 sink.lock().unwrap().extend(segments);
-                serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": null })
-                    .to_string()
-                    .into_bytes()
+                let outcome = match answer {
+                    Answer::Accept => serde_json::json!({ "result": null }),
+                    Answer::Duplicate => serde_json::json!({ "error": {
+                        "code": -32602,
+                        "message": "Invalid params: root",
+                        "data": "already uploaded and finalized",
+                    } }),
+                    Answer::Reject => serde_json::json!({ "error": {
+                        "code": -32602,
+                        "message": "Invalid params: proof",
+                        "data": "invalid merkle proof",
+                    } }),
+                };
+                let mut response = serde_json::json!({ "jsonrpc": "2.0", "id": call["id"] });
+                response
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(outcome.as_object().unwrap().clone());
+                response.to_string().into_bytes()
             })
             .expect_at_least(1)
             .create_async()
             .await;
-        let client = ZgsClient::new_with_shard_config(
+        let client = StorageNodeClient::new(
             &server.url(),
-            zg_storage_client::common::shard::ShardConfig {
+            ShardConfig {
                 shard_id,
                 num_shard,
             },
         )
-        .await
         .unwrap();
         (server, client, received)
     }
+
+    fn file_info(pack: &PreparedPack<'_>, start_segment: u64) -> FileInfo {
+        FileInfo {
+            tx: Transaction {
+                stream_ids: Vec::new(),
+                data: Vec::new(),
+                data_merkle_root: pack.tree.root(),
+                start_entry_index: start_segment * SECTORS_PER_SEGMENT,
+                size: pack.submission.length,
+                seq: 77,
+            },
+            finalized: false,
+            is_cached: false,
+            uploaded_seg_num: 0,
+        }
+    }
+
+    const NO_WAIT: Retry = Retry {
+        attempts: 3,
+        interval: Duration::ZERO,
+    };
 
     #[tokio::test]
     async fn every_segment_reaches_the_node_of_its_shard_once_with_a_proof_that_checks_out() {
         // 25 whole segments and 1000 bytes more: 26 segments, the last cut to 4 sectors.
         let size = 25 * SEGMENT_SIZE as usize + 1000;
         let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
-        let pack = PreparedPack::new(&bytes).await.unwrap();
+        let pack = PreparedPack::new(&bytes).unwrap();
         // The Pack starts at global segment 3, so shard 1 holds its even segments.
-        let info = FileInfo {
-            tx: zg_storage_client::node::types::Transaction {
-                stream_ids: Vec::new(),
-                data: Vec::new(),
-                data_merkle_root: pack.tree.root(),
-                start_entry_index: 3 * SECTORS_PER_SEGMENT,
-                size: size as u64,
-                seq: 77,
-            },
-            finalized: false,
-            is_cached: false,
-            uploaded_seg_num: 0,
-        };
-        let (_node0, shard0, got0) = fake_storage_node(0, 2).await;
-        let (_node1, shard1, got1) = fake_storage_node(1, 2).await;
+        let info = file_info(&pack, 3);
+        let (_node0, shard0, got0) = fake_storage_node(0, 2, Answer::Accept).await;
+        let (_node1, shard1, got1) = fake_storage_node(1, 2, Answer::Accept).await;
 
-        upload_segments(&[shard0, shard1], &[info.clone(), info], &pack)
+        upload_segments_with(&[shard0, shard1], &[info.clone(), info], &pack, NO_WAIT)
             .await
             .unwrap();
 
@@ -736,37 +799,275 @@ mod tests {
             expected.resize(expected.len().div_ceil(256) * 256, 0);
             assert_eq!(segment.data, expected, "segment {}", segment.index);
             assert_eq!(segment.file_size, size);
+            assert_eq!(segment.root, pack.tree.root());
             // What a storage node checks before it accepts a segment.
-            let (segment_root, segments) = zg_storage_client::core::dataflow::padded_segment_root(
-                segment.index as u64,
-                &segment.data,
-                size as u64,
-            );
             segment
-                .proof
-                .validate_hash(
-                    pack.tree.root(),
-                    segment_root,
-                    segment.index as u64,
-                    segments,
-                )
+                .validate()
                 .unwrap_or_else(|e| panic!("segment {}: {e}", segment.index));
         }
     }
 
-    #[test]
-    fn a_power_of_two_pack_is_one_node_whose_root_is_the_packs_merkle_root() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let bytes = vec![9u8; 4 * SEGMENT_SIZE as usize];
-        let prepared = rt.block_on(PreparedPack::new(&bytes)).unwrap();
+    #[tokio::test]
+    async fn each_upload_call_carries_at_most_the_task_size_in_segments() {
+        // One shard, so one node gets all 25 segments, in calls of up to 10.
+        let size = 25 * SEGMENT_SIZE as usize;
+        let bytes = vec![5u8; size];
+        let pack = PreparedPack::new(&bytes).unwrap();
+        let info = file_info(&pack, 0);
+        let mut server = mockito::Server::new_async().await;
+        let calls = server
+            .mock("POST", "/")
+            .with_body_from_request(|request| {
+                let call: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let segments = call["params"][0].as_array().unwrap().len();
+                assert!((1..=UPLOAD_TASK_SIZE).contains(&segments), "{segments}");
+                serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": null })
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(3)
+            .create_async()
+            .await;
+        let node = StorageNodeClient::new(&server.url(), ShardConfig::default()).unwrap();
 
-        // Storage nodes only accept segments whose proofs match the root the Flow
-        // contract recorded, which it derives from these nodes.
-        assert_eq!(prepared.submission.nodes.len(), 1);
-        assert_eq!(prepared.submission.nodes[0].height, 12);
-        assert_eq!(
-            prepared.submission.nodes[0].root,
-            prepared.tree.root().to_fixed_bytes()
+        upload_segments_with(&[node], &[info], &pack, NO_WAIT)
+            .await
+            .unwrap();
+
+        calls.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_node_that_already_holds_the_segments_counts_as_uploaded() {
+        let bytes = vec![1u8; 3 * SEGMENT_SIZE as usize];
+        let pack = PreparedPack::new(&bytes).unwrap();
+        let (_node, client, got) = fake_storage_node(0, 1, Answer::Duplicate).await;
+
+        upload_segments_with(&[client], &[file_info(&pack, 0)], &pack, NO_WAIT)
+            .await
+            .unwrap();
+
+        // A duplicate is not retried.
+        assert_eq!(got.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_upload_fails_without_a_retry() {
+        let bytes = vec![1u8; 300];
+        let pack = PreparedPack::new(&bytes).unwrap();
+        let (_node, client, got) = fake_storage_node(0, 1, Answer::Reject).await;
+
+        let err = upload_segments_with(&[client], &[file_info(&pack, 0)], &pack, NO_WAIT)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("invalid merkle proof"),
+            "{err:#}"
+        );
+        assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_finalized_node_gets_no_segments() {
+        let bytes = vec![1u8; 300];
+        let pack = PreparedPack::new(&bytes).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let calls = server.mock("POST", "/").expect(0).create_async().await;
+        let node = StorageNodeClient::new(&server.url(), ShardConfig::default()).unwrap();
+        let mut info = file_info(&pack, 0);
+        info.finalized = true;
+
+        upload_segments_with(&[node], &[info], &pack, NO_WAIT)
+            .await
+            .unwrap();
+
+        calls.assert_async().await;
+    }
+
+    fn http_status_error() -> proofs_zg::Error {
+        proofs_zg::Error::HttpStatus {
+            method: "zgs_getFileInfoByTxSeq",
+            url: "http://node".to_string(),
+            status: 502,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_is_retried_until_it_succeeds() {
+        let tries = AtomicU32::new(0);
+        let got = with_retries(NO_WAIT, || async {
+            if tries.fetch_add(1, Ordering::Relaxed) < 2 {
+                Err(http_status_error())
+            } else {
+                Ok(7)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, 7);
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_gives_up_after_the_last_attempt() {
+        let tries = AtomicU32::new(0);
+        let err = with_retries(NO_WAIT, || async {
+            tries.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(http_status_error())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, proofs_zg::Error::HttpStatus { .. }), "{err}");
+        assert_eq!(tries.load(Ordering::Relaxed), NO_WAIT.attempts);
+    }
+
+    #[tokio::test]
+    async fn a_json_rpc_error_is_not_retried() {
+        let tries = AtomicU32::new(0);
+        let err = with_retries(NO_WAIT, || async {
+            tries.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(proofs_zg::Error::Rpc {
+                method: "zgs_uploadSegments",
+                url: "http://node".to_string(),
+                code: -32602,
+                message: "Invalid params: root".to_string(),
+                data: None,
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, proofs_zg::Error::Rpc { .. }), "{err}");
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+    }
+
+    /// A fake storage node that serves sectors of `pack` (Flow transaction 77) if it
+    /// `holds` them, and answers null otherwise, as a node outside the Pack's shard does.
+    async fn fake_download_node(
+        pack: &Arc<Vec<u8>>,
+        holds: bool,
+        shard: ShardConfig,
+        expected_calls: usize,
+    ) -> (mockito::ServerGuard, mockito::Mock, StorageNodeClient) {
+        use base64::Engine as _;
+
+        let mut server = mockito::Server::new_async().await;
+        let pack = Arc::clone(pack);
+        let mock = server
+            .mock("POST", "/")
+            .with_body_from_request(move |request| {
+                let call: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                assert_eq!(call["method"], "zgs_downloadSegmentByTxSeq");
+                assert_eq!(call["params"][0], 77);
+                let start = call["params"][1].as_u64().unwrap() as usize * 256;
+                let end = call["params"][2].as_u64().unwrap() as usize * 256;
+                let result = if holds {
+                    let mut sectors = pack[start..end.min(pack.len())].to_vec();
+                    sectors.resize(end - start, 0);
+                    serde_json::json!(base64::engine::general_purpose::STANDARD.encode(sectors))
+                } else {
+                    serde_json::Value::Null
+                };
+                serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(expected_calls)
+            .create_async()
+            .await;
+        let client = StorageNodeClient::new(&server.url(), shard).unwrap();
+        (server, mock, client)
+    }
+
+    fn pack_bytes(size: usize) -> Arc<Vec<u8>> {
+        Arc::new((0..size).map(|i| (i * 13 + 1) as u8).collect())
+    }
+
+    #[tokio::test]
+    async fn a_read_asks_only_the_node_whose_shard_holds_the_segment() {
+        let bytes = pack_bytes(2 * SEGMENT_SIZE as usize);
+        // The Pack starts at global segment 5, so its segment 1 is global segment 6, which
+        // shard 0 of 2 holds.
+        let (_a, asked, shard0) = fake_download_node(
+            &bytes,
+            true,
+            ShardConfig {
+                shard_id: 0,
+                num_shard: 2,
+            },
+            1,
+        )
+        .await;
+        let (_b, skipped, shard1) = fake_download_node(
+            &bytes,
+            true,
+            ShardConfig {
+                shard_id: 1,
+                num_shard: 2,
+            },
+            0,
+        )
+        .await;
+        let route = PackRoute::new(
+            5 * SECTORS_PER_SEGMENT,
+            bytes.len() as u64,
+            vec![shard1, shard0],
+        );
+        let req = SegmentRequest {
+            segment: 1,
+            skip: 300,
+            take: 600,
+        };
+
+        let got = fetch_piece(&route, TxSeq(77), req).await.unwrap();
+
+        let start = SEGMENT_SIZE as usize + 300;
+        assert_eq!(got, bytes[start..start + 600]);
+        asked.assert_async().await;
+        skipped.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_falls_back_to_the_next_node_when_one_does_not_hold_the_segment() {
+        let bytes = pack_bytes(1000);
+        let (_a, empty_asked, empty) =
+            fake_download_node(&bytes, false, ShardConfig::default(), 1).await;
+        let (_b, full_asked, full) =
+            fake_download_node(&bytes, true, ShardConfig::default(), 1).await;
+        let route = PackRoute::new(0, bytes.len() as u64, vec![empty, full]);
+        let req = SegmentRequest {
+            segment: 0,
+            skip: 900,
+            take: 100,
+        };
+
+        let got = fetch_piece(&route, TxSeq(77), req).await.unwrap();
+
+        assert_eq!(got, bytes[900..1000]);
+        empty_asked.assert_async().await;
+        full_asked.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_that_no_node_holds_names_the_segment() {
+        let bytes = pack_bytes(1000);
+        let (_a, _asked, empty) =
+            fake_download_node(&bytes, false, ShardConfig::default(), 1).await;
+        let route = PackRoute::new(0, bytes.len() as u64, vec![empty]);
+        let req = SegmentRequest {
+            segment: 0,
+            skip: 0,
+            take: 10,
+        };
+
+        let err = fetch_piece(&route, TxSeq(77), req).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("no storage node holds segment 0 of Pack 77"),
+            "{err:#}"
         );
     }
 

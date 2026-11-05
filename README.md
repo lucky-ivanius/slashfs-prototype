@@ -54,10 +54,13 @@ cargo run -p proofs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
-The build needs `protoc`, because the 0G SDK's libp2p dependency compiles `.proto` files. If
-Homebrew's `protoc` fails with a missing abseil library, download a standalone release and set
-`PROTOC` to its `bin/protoc`. Always build with `--locked`: the SDK pulls a yanked crate
-(`core2`) that Cargo resolves only from the committed `Cargo.lock`.
+The Galileo smoke test seeds a small folder through the dev Relayer and reads it back. It is
+ignored by default and runs nightly in CI. To run it by hand, set `PROOFS_SMOKE_REFRESH_TOKEN`
+to the Clerk test account's refresh token (see `crates/cli/src/galileo_smoke.rs`):
+
+```sh
+cargo test -p proofs-cli -- --ignored
+```
 
 Seed a folder to 0G Galileo and read a file back in a separate run. The Relayer pays for every
 Commit, so the Mac needs no wallet, only an invited account. `proofs login` opens the browser to

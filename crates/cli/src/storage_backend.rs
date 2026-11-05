@@ -21,7 +21,7 @@ use proofs_core::storage::TxSeq;
 use proofs_core::storage::fake::FakeStorage;
 use proofs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
-use crate::sign_in::{self, ClerkApp, Keychain};
+use crate::sign_in::{self, ClerkApp, SessionStore};
 
 /// Overrides the network's Relayer URL.
 pub const RELAYER_URL_ENV: &str = "PROOFS_RELAYER_URL";
@@ -107,12 +107,13 @@ impl Services {
 }
 
 /// Whether the run will commit, and so needs a sign-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// Reads only.
+#[derive(Clone, Copy)]
+pub enum Access<'a> {
+    /// Reads only. No session is looked at.
     Read,
-    /// Commits, paid for by the Relayer.
-    Write,
+    /// Commits, paid for by the Relayer, signed in with the session kept in this store
+    /// ([`Keychain`](crate::sign_in::Keychain) outside tests).
+    Write(&'a dyn SessionStore),
 }
 
 /// The backend for one run.
@@ -129,7 +130,7 @@ pub enum Backend {
 ///
 /// Returns an error if `access` is [`Access::Write`] on a 0G network and the user is not
 /// signed in to it, or if the network cannot be reached.
-pub fn connect(network: Network, access: Access) -> Result<Backend> {
+pub fn connect(network: Network, access: Access<'_>) -> Result<Backend> {
     let config = match network {
         Network::Memory => return Ok(Backend::Memory(FakeStorage::new())),
         Network::Galileo => ZeroGConfig::galileo(),
@@ -137,9 +138,9 @@ pub fn connect(network: Network, access: Access) -> Result<Backend> {
     };
     let relayer = match access {
         Access::Read => None,
-        Access::Write => {
+        Access::Write(sessions) => {
             let services = Services::for_network(network)?;
-            let token = sign_in::access_token(&services.clerk, &Keychain)
+            let token = sign_in::access_token(&services.clerk, sessions)
                 .with_context(|| format!("committing to {}", network.label()))?;
             Some(RelayerClient::new(&services.relayer_url, token))
         }
