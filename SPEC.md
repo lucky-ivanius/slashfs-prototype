@@ -257,6 +257,11 @@ Checked against 0G source and mainnet in November 2026:
 - **"Zero bytes on disk"** covers proofs' own storage of Drive data. Pending data and the read
   cache are not locked in RAM, so macOS can swap them out. Apple Silicon always encrypts swap,
   with a key that is lost at reboot. Apps can still write their own temp files elsewhere.
+  Every file on a Drive reports 0 bytes used, so Finder shows "Zero bytes on disk". `du`
+  and `stat` still count blocks for the full file size: the macOS NFSv3 client passes the
+  server's figure only to the allocation size Finder reads, and the kernel derives
+  `st_blocks` from the file size. So tools that guess at sparse files from `st_blocks`
+  (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
   data, up to the Pending buffer cap. `proofs status` shows how much is at risk.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage

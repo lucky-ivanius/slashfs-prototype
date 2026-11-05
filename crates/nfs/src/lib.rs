@@ -97,7 +97,9 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             uid: self.uid,
             gid: self.gid,
             size,
-            used: size,
+            // Disk space used on this Mac: none, since Drive data lives only in RAM. Finder
+            // shows it as "on disk"; `stat`'s block count ignores it (SPEC §8).
+            used: 0,
             rdev: specdata3::default(),
             fsid: FSID,
             fileid: attr.id,

@@ -95,6 +95,21 @@ async fn a_file_can_be_looked_up_and_read() {
 }
 
 #[tokio::test]
+async fn files_and_folders_report_zero_bytes_used_on_disk() {
+    // Finder's "on disk" figure for an NFS file is the server's `used` value. A Drive
+    // stores nothing on the Mac's disk, so it is 0 whatever the file's size (SPEC §8).
+    let (_, fs) = drive();
+    let hello = fs.lookup(fs.root_dir(), &name("hello.txt")).await.unwrap();
+
+    let file = fs.getattr(hello).await.expect("file attr");
+    assert_eq!(file.size, HELLO.len() as u64);
+    assert_eq!(file.used, 0);
+
+    let listed = fs.readdir(fs.root_dir(), 0, 100).await.expect("readdir");
+    assert!(listed.entries.iter().all(|e| e.attr.used == 0));
+}
+
+#[tokio::test]
 async fn folders_are_read_only_directories() {
     let (_, fs) = drive();
     let root = fs.getattr(fs.root_dir()).await.expect("root attr");
