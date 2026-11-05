@@ -1,0 +1,22 @@
+[package]
+name = "zg-golden"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Writes golden vectors for proofs-zg's 0G Merkle tree from the pinned 0G Rust SDK (ADR-0007)."
+
+# Outside the proofs workspace on purpose: the workspace must not depend on the SDK.
+[workspace]
+
+[dependencies]
+# The SDK whose Merkle tree proofs-zg must match. The same commit the client used before
+# ADR-0007. Bump it deliberately and regenerate the fixtures when you do. It pulls a yanked
+# transitive crate (`core2`), which Cargo only resolves because `Cargo.lock` pins it: keep
+# the lockfile and run with `--locked`.
+zg-storage-client = { git = "https://github.com/0gfoundation/0g-storage-sdk-rust", rev = "660268e4" }
+# The SDK's hash and address types, at the version the SDK uses.
+ethers = "2.0.14"
+anyhow = "1"
+hex = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

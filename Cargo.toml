@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/nfs", "crates/cli"]
-# Phase 0 spikes are throwaway and build on their own.
-exclude = ["spikes"]
+members = ["crates/core", "crates/nfs", "crates/cli", "crates/zg"]
+# Phase 0 spikes are throwaway and build on their own. Tools under `tools/` (such as the
+# 0G golden-vector generator, which needs the 0G SDK) build on their own too.
+exclude = ["spikes", "tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,3 +14,4 @@ publish = false
 [workspace.dependencies]
 proofs-core = { path = "crates/core" }
 proofs-nfs = { path = "crates/nfs" }
+proofs-zg = { path = "crates/zg" }
