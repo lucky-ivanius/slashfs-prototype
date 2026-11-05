@@ -164,15 +164,17 @@ impl RelayerClient {
                 tx_seqs: landed.tx_seqs.into_iter().map(TxSeq).collect(),
             });
         }
-        let message = serde_json::from_str::<ErrorResponse>(&text)
-            .map(|e| e.message)
-            .unwrap_or_else(|_| status.to_string());
-        Err(match status.as_u16() {
-            401 => RelayerError::NotSignedIn(message),
-            403 => RelayerError::QuotaExceeded(message),
-            code => RelayerError::Refused {
-                status: code,
-                message,
+        // The Relayer names each refusal with a stable code; the status alone is ambiguous.
+        let refusal = serde_json::from_str::<ErrorResponse>(&text).unwrap_or(ErrorResponse {
+            error: String::new(),
+            message: status.to_string(),
+        });
+        Err(match refusal.error.as_str() {
+            "not_signed_in" => RelayerError::NotSignedIn(refusal.message),
+            "quota_exceeded" => RelayerError::QuotaExceeded(refusal.message),
+            _ => RelayerError::Refused {
+                status: status.as_u16(),
+                message: refusal.message,
             },
         })
     }
@@ -206,6 +208,7 @@ struct CommitResponse {
 
 #[derive(Deserialize)]
 struct ErrorResponse {
+    error: String,
     message: String,
 }
 

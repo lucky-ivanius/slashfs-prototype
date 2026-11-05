@@ -85,7 +85,7 @@ impl Services {
                 "REPLACE_ME",
             ),
         };
-        let pick = |env: &str, built_in: &str| -> Result<String> {
+        let setting = |env: &str, built_in: &str| -> Result<String> {
             let value = std::env::var(env).unwrap_or_else(|_| built_in.to_string());
             if value.contains(PLACEHOLDER) {
                 bail!(
@@ -97,10 +97,10 @@ impl Services {
             Ok(value)
         };
         Ok(Self {
-            relayer_url: pick(RELAYER_URL_ENV, relayer)?,
+            relayer_url: setting(RELAYER_URL_ENV, relayer)?,
             clerk: ClerkApp {
-                issuer: pick(CLERK_ISSUER_ENV, issuer)?,
-                client_id: pick(CLERK_CLIENT_ID_ENV, client_id)?,
+                issuer: setting(CLERK_ISSUER_ENV, issuer)?,
+                client_id: setting(CLERK_CLIENT_ID_ENV, client_id)?,
             },
         })
     }

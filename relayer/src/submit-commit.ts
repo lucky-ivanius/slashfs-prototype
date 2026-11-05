@@ -3,14 +3,13 @@
  * one `batchSubmit` from the sponsor wallet, and read each Pack's sequence number from the
  * receipt.
  *
- * The quota is charged before anything is sent and refunded if the transaction never
- * reaches the chain or reverts. A transaction that was sent but not seen in time keeps its
- * charge, because it may still land.
+ * The quota is charged before anything is sent and refunded if the node refuses the
+ * transaction or it reverts. A transaction whose send reply was lost, or that was not seen
+ * in time, keeps its charge, because it may still land.
  */
 
 import {
   type Address,
-  BaseError,
   type Hex,
   type PublicClient,
   type TransactionReceipt,
@@ -19,7 +18,7 @@ import {
 
 import { flowAddress, publicClient, sponsorAccount } from "./chain.ts";
 import { type CommitRequest, chargedBytes, packSectors } from "./commit-request.ts";
-import { RelayerError } from "./errors.ts";
+import { RelayerError, errorMessage } from "./errors.ts";
 import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "./flow.ts";
 import { QUOTA_BYTES } from "./user-quota.ts";
 
@@ -66,6 +65,7 @@ export async function submitCommit(
 
   const client = publicClient(env);
   const flow = flowAddress(env);
+  const wallet = env.SPONSOR_WALLET.getByName("sponsor");
   let hash: Hex;
   try {
     const sponsor = sponsorAccount(env).address;
@@ -78,22 +78,25 @@ export async function submitCommit(
       client.getGasPrice(),
     ]);
     const gas = (estimate * GAS_BUFFER_PERCENT) / 100n;
-    const result = await env.SPONSOR_WALLET.getByName("sponsor").send({
-      data,
-      value,
-      gas,
-      gasPrice,
-    });
-    if (!result.sent) {
+    const result = await wallet.send({ data, value, gas, gasPrice });
+    if (result.outcome === "refused") {
       throw new Error(result.reason);
     }
+    // A lost reply leaves the outcome to the chain: wait for the receipt as if it was sent.
     hash = result.hash;
   } catch (error) {
     await quota.refund(bytes);
     throw submissionFailed("0G did not accept the Commit", error);
   }
 
-  const receipt = await waitForReceipt(client, hash);
+  let receipt: TransactionReceipt;
+  try {
+    receipt = await waitForReceipt(client, hash);
+  } catch (error) {
+    // If the transaction was dropped, later Commits must not queue behind its nonce.
+    await wallet.forgetNonce();
+    throw error;
+  }
   if (receipt.status !== "success") {
     await quota.refund(bytes);
     throw new RelayerError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
@@ -156,13 +159,12 @@ function submissionFailed(what: string, error: unknown, txHash?: Hex): RelayerEr
     return error;
   }
   console.error(what, error);
-  const reason =
-    error instanceof BaseError
-      ? error.shortMessage
-      : error instanceof Error
-        ? error.message
-        : String(error);
-  return new RelayerError(502, "submission_failed", `${what}: ${reason}`, txHash ? { txHash } : {});
+  return new RelayerError(
+    502,
+    "submission_failed",
+    `${what}: ${errorMessage(error)}`,
+    txHash ? { txHash } : {},
+  );
 }
 
 function quotaDetails(usedBytes: bigint): { usedBytes: number; quotaBytes: number } {

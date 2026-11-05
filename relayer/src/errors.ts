@@ -1,4 +1,5 @@
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { BaseError } from "viem";
 
 /**
  * A refusal the client should see as-is: an HTTP status, a stable machine-readable code and
@@ -25,4 +26,12 @@ export class RelayerError extends Error {
   toJSON(): Record<string, unknown> {
     return { error: this.code, message: this.message, ...this.details };
   }
+}
+
+/** The shortest useful account of an error: the node's own words when viem kept them. */
+export function errorMessage(error: unknown): string {
+  if (error instanceof BaseError) {
+    return error.details || error.shortMessage;
+  }
+  return error instanceof Error ? error.message : String(error);
 }

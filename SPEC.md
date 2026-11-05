@@ -113,8 +113,9 @@ sees plaintext or unwrapped keys. It provides:
     wallet otherwise collide.
   - *Response:* the transaction hash, plus each Pack's sequence number, read from the
     transaction's `Submit` events.
-  - *Quota:* charged before the transaction is sent and refunded if it is never sent or
-    reverts. A refusal sends nothing.
+  - *Quota:* charged before the transaction is sent, and refunded if the node refuses it or
+    it reverts. If the send's reply is lost, the charge stays and the Relayer waits for the
+    receipt, because the transaction may land. A refusal sends nothing.
   - Until #8 records who owns a Drive, the Relayer trusts the client's Drive ID. Tags are
     public, and readers find Packs through the Manifest, so the worst case is noise in another
     Drive's tag stream at the sender's own quota. #8 adds the ownership check.

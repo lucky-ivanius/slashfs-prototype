@@ -148,6 +148,21 @@ describe("POST /v1/commits quota", () => {
     expect(await retried.json()).toMatchObject({ usedBytes: 1024 * 256 });
   });
 
+  it("keeps the charge and still answers when the node took the transaction but its reply was lost", async () => {
+    const user = await bearer(newUser());
+    chain.loseNextSendReply = true;
+
+    const response = await commit({ driveId: driveId(9), packs: [pack(1, [10])] }, user);
+
+    // The transaction landed, so the Commit did too, and it was paid for exactly once.
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { txHash: Hex; txSeqs: number[]; usedBytes: number };
+    expect(chain.sent).toHaveLength(1);
+    expect(body.txHash).toBe(chain.sent[0]!.hash);
+    expect(body.txSeqs).toHaveLength(1);
+    expect(body.usedBytes).toBe(1024 * 256);
+  });
+
   it("refunds the charge when the transaction reverts", async () => {
     const user = await bearer(newUser());
     chain.revert = true;

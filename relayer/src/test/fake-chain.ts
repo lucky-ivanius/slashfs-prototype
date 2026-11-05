@@ -65,6 +65,8 @@ export class FakeChain {
   readonly refused: string[] = [];
   /** The next `sendRawTransaction` fails with this message instead of being mined. */
   failNextSend: string | undefined;
+  /** The next `sendRawTransaction` is mined, but its reply is lost on the way back. */
+  loseNextSendReply = false;
   /** Mined transactions revert instead of succeeding. */
   revert = false;
 
@@ -94,6 +96,14 @@ export class FakeChain {
     const answer = Array.isArray(body)
       ? await Promise.all(body.map((r) => this.#answer(r)))
       : await this.#answer(body);
+    if (
+      !Array.isArray(body) &&
+      body.method === "eth_sendRawTransaction" &&
+      this.loseNextSendReply
+    ) {
+      this.loseNextSendReply = false;
+      throw new TypeError("Network connection lost.");
+    }
     return Response.json(answer);
   };
 
