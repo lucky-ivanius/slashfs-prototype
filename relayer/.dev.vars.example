@@ -4,6 +4,12 @@
 #   vp exec wrangler secret put <NAME>                    # dev (Galileo)
 #   vp exec wrangler secret put <NAME> --env production   # production (mainnet)
 #
-# No secrets are read yet. Expected later (SPEC §4.2):
-# CLERK_SECRET_KEY=
-# SPONSOR_PRIVATE_KEY=
+# Required (wrangler.jsonc `secrets.required`):
+
+# The hex private key of the sponsor wallet that pays for every 0G transaction
+# (SPEC §4.2). It exists only as a Cloudflare secret. Use a Galileo-only wallet here.
+SPONSOR_PRIVATE_KEY=
+
+# The Clerk development instance's secret key (Clerk Dashboard > Configure > API keys),
+# which lets the Relayer fetch the keys that sign sign-in tokens. Starts with sk_test_.
+CLERK_SECRET_KEY=

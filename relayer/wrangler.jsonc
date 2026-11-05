@@ -2,8 +2,15 @@
 //   - top level: the dev Worker, on the Galileo testnet. `vp dev` and `deploy:dev` use it.
 //   - "production": the alpha Worker, on 0G mainnet. Only `deploy:production` selects it,
 //     through CLOUDFLARE_ENV at build time (the Vite plugin applies environments then).
-// `vars` do not inherit, so each environment lists all of its 0G settings.
-// Secrets never go here: see .dev.vars.example.
+// `vars`, `durable_objects` and `secrets` do not inherit, so each environment lists all of
+// its own. Secrets never go here: see .dev.vars.example.
+//
+// Clerk (SPEC §4.2), one instance per environment. From the Clerk Dashboard:
+//   - CLERK_PUBLISHABLE_KEY: Configure > API keys. Public, so it lives here.
+//   - CLERK_SECRET_KEY: same page. A secret: see .dev.vars.example.
+//   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `proofs` CLI app >
+//     Client ID. The CLI signs in through that app; the Relayer refuses tokens from others.
+// Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "proofs-relayer-dev",
@@ -17,7 +24,25 @@
     "ZG_CHAIN_ID": "16602",
     "ZG_EVM_RPC": "https://evmrpc-testnet.0g.ai",
     "ZG_INDEXER_RPC": "https://indexer-storage-testnet-turbo.0g.ai",
+    // The Flow contract the storage nodes follow (their `zgs_getStatus` networkIdentity).
+    "ZG_FLOW_CONTRACT": "0x22e03a6a89b950f1c82ec5e74f8eca321a105296",
+    "CLERK_PUBLISHABLE_KEY": "pk_test_dWx0aW1hdGUtbGFjZXdpbmctNzQ4NS5jbGVyay5hY2NvdW50cy5kZXYk",
+    "CLERK_OAUTH_CLIENT_ID": "uUuvXGTAvTQrknxs",
   },
+  "secrets": {
+    // SPONSOR_PRIVATE_KEY: the sponsor wallet that pays for every 0G transaction.
+    // CLERK_SECRET_KEY: lets the Relayer fetch the Clerk instance's token-signing keys.
+    "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY"],
+  },
+  "durable_objects": {
+    "bindings": [
+      // One instance: hands out sponsor-wallet nonces one transaction at a time.
+      { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
+      // One instance per Clerk user: their uploaded bytes against the quota.
+      { "name": "USER_QUOTA", "class_name": "UserQuota" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SponsorWallet", "UserQuota"] }],
   "env": {
     "production": {
       "name": "proofs-relayer",
@@ -28,6 +53,18 @@
         "ZG_CHAIN_ID": "16661",
         "ZG_EVM_RPC": "https://evmrpc.0g.ai",
         "ZG_INDEXER_RPC": "https://indexer-storage-turbo.0g.ai",
+        "ZG_FLOW_CONTRACT": "0x62d4144db0f0a6fbbaeb6296c785c71b3d57c526",
+        "CLERK_PUBLISHABLE_KEY": "REPLACE_ME",
+        "CLERK_OAUTH_CLIENT_ID": "REPLACE_ME",
+      },
+      "secrets": {
+        "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY"],
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
+          { "name": "USER_QUOTA", "class_name": "UserQuota" },
+        ],
       },
     },
   },

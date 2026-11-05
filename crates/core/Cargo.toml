@@ -28,13 +28,22 @@ thiserror = "2"
 # (`core2`), which Cargo only resolves because `Cargo.lock` already pins it: keep the
 # lockfile and build with `--locked`.
 zg-storage-client = { git = "https://github.com/0gfoundation/0g-storage-sdk-rust", rev = "660268e4" }
-# The SDK's chain types (receipts, logs, hashes). Same version the SDK uses.
+# The SDK's hash and address types. Same version the SDK uses. Nothing here signs or talks
+# to an EVM node: the Relayer sends every transaction (SPEC §4.2). ADR-0007 drops it.
 ethers = "2.0.14"
 # The SDK is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
 # trait stays synchronous.
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 futures = "0.3"
 anyhow = "1"
+# The Relayer client (SPEC §4.2). 0.11 is the version the SDK already builds, so this adds
+# no second HTTP stack; ADR-0007's `proofs-zg` moves both to a current release.
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
+# A local fake Relayer for the Relayer client's tests.
+mockito = "1.7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

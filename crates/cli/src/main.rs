@@ -16,12 +16,18 @@
 //!   serves it until it is unmounted. Files stream from 0G as they are read.
 //! - `proofs unmount [mountpoint]` unmounts it.
 //!
+//! Issue #7 moves payment to the Relayer:
+//!
+//! - `proofs login` signs in with Clerk in the browser and keeps the session in the macOS
+//!   Keychain. `seed` then needs no wallet or private key; the Relayer pays (SPEC §4.2).
+//!
 //! Every command defaults to 0G Galileo, so `cat` and `mount` can read a Drive in a
 //! separate run from the `seed` that made it. See [`storage_backend`] for the networks and
-//! the dev wallet.
+//! the services each one uses.
 
 mod head_codec;
 mod mount_cmd;
+mod sign_in;
 mod source_walk;
 mod storage_backend;
 
@@ -43,13 +49,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Sign in with your invited account, so the Relayer pays for your Commits.
+    ///
+    /// Opens the sign-in page in your browser and waits for you to finish. The session is
+    /// kept in the macOS Keychain.
+    Login {
+        /// The network to sign in for. Each 0G network has its own Relayer.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
+    },
+
     /// Commit a local folder as one Drive, verify the round-trip, and print its Head.
     Seed {
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
 
-        /// Where to commit the Drive. 0G networks charge the dev wallet in
-        /// `PROOFS_DEV_WALLET_KEY`.
+        /// Where to commit the Drive. 0G networks need `proofs login` first; the Relayer
+        /// pays.
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
     },
@@ -99,6 +115,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         None => ExitCode::SUCCESS, // `proofs --version` / `--help` handled by clap.
+        Some(Command::Login { network }) => run(|| cmd_login(network)),
         Some(Command::Seed { dir, network }) => run(|| cmd_seed(&dir, network)),
         Some(Command::Cat {
             head,
@@ -137,6 +154,18 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_login(network: Network) -> anyhow::Result<()> {
+    let services = storage_backend::Services::for_network(network)?;
+    sign_in::login(&services.clerk, &sign_in::Keychain, |url| {
+        eprintln!(
+            "proofs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
+        );
+        sign_in::open_in_browser(url)
+    })?;
+    eprintln!("proofs: signed in for {}.", network.label());
+    Ok(())
 }
 
 fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {

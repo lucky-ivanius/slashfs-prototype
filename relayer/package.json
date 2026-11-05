@@ -12,12 +12,15 @@
     "deploy:production": "CLOUDFLARE_ENV=production vp build && wrangler deploy"
   },
   "dependencies": {
-    "hono": "^4.13.16"
+    "@clerk/hono": "^0.1.97",
+    "hono": "^4.13.16",
+    "viem": "^2.57.16"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^1.67.0",
     "@cloudflare/vitest-plugin": "~1.4.12",
     "@types/node": "^26.6.6",
+    "jose": "^6.2.15",
     "typescript": "~7.0.2",
     "vite": "catalog:",
     "vite-plus": "catalog:",
