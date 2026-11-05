@@ -16,7 +16,7 @@ Once the Relayer pays for Packs (#7), the client signs nothing, so it replaces t
 
 - If our Merkle root differs from 0G's in any padding rule, storage nodes reject every segment. Two checks guard this:
   - **Golden vectors** run in CI on every change. A generator under `tools/`, outside the Cargo workspace, runs the pinned SDK on sample sizes (1 byte, 256 bytes, one segment, one segment plus 1 byte, a multi-segment size that isn't a power of two) and writes the root, `nodes` and a few proofs as fixtures. The fixtures are generated before the SDK is removed, and the generator stays so they can be regenerated if 0G changes its tree.
-  - **A Galileo smoke test** does a real upload through the dev Relayer with a Clerk test session. It is `#[ignore]`d, run by hand, and run nightly, never on every PR.
+  - **A Galileo smoke test**, `scripts/galileo-smoke.sh`, does a real upload through the dev Relayer with the developer's own `proofs login` session. It is run by hand, never in CI. (It first ran nightly in CI as a Clerk test account, but Clerk can rotate a refresh token on use, which kept killing the stored Actions secret.)
 - The client holds no wallet and no private key, and needs no EVM RPC endpoint.
 - The `core2` workaround and the `protoc` build dependency go with the SDK.
 - Receipt parsing (`Submit` events) moves to the Relayer, which returns each Pack's sequence number.

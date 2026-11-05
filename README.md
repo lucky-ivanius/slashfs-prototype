@@ -54,12 +54,12 @@ cargo run -p proofs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
-The Galileo smoke test seeds a small folder through the dev Relayer and reads it back. It is
-ignored by default and runs nightly in CI. To run it by hand, set `PROOFS_SMOKE_REFRESH_TOKEN`
-to the Clerk test account's refresh token (see `crates/cli/src/galileo_smoke.rs`):
+The Galileo smoke test seeds a small folder through the dev Relayer and reads every file back
+in separate runs. It is a script you run by hand, not part of CI. It uses your own `proofs login`
+session, so sign in first:
 
 ```sh
-cargo test -p proofs-cli -- --ignored
+scripts/galileo-smoke.sh
 ```
 
 Seed a folder to 0G Galileo and read a file back in a separate run. The Relayer pays for every

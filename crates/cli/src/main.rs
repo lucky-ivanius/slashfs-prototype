@@ -25,8 +25,6 @@
 //! separate run from the `seed` that made it. See [`storage_backend`] for the networks and
 //! the services each one uses.
 
-#[cfg(test)]
-mod galileo_smoke;
 mod head_codec;
 mod mount_cmd;
 mod sign_in;

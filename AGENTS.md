@@ -17,6 +17,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 - `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `cli`, `zg`). It uses `cargo`, not `vp`.
   - `crates/zg` (`proofs-zg`) is the client's own minimal 0G client (ADR-0007). It knows only 0G concepts, and must not depend on the 0G SDK, `ethers` or another EVM library.
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `proofs-zg`'s golden-vector fixtures; see its README.
+- `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `proofs login` session.
 - `relayer/` is the Relayer, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `relayer/`. The repo root has no `package.json`.
 - `spikes/` holds throwaway Phase 0 experiments, outside the Cargo workspace. Don't build on them.
 

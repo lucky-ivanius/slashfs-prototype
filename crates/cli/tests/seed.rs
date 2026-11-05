@@ -1,7 +1,7 @@
 //! CLI tests for `proofs seed` and `proofs cat` (issue #5). They run without the network:
 //! `seed` goes to the in-memory store, and the 0G paths are only exercised up to the
 //! checks that fail before any network call. The real round-trip on Galileo is the
-//! ignored smoke test in `src/galileo_smoke.rs`.
+//! smoke test script `scripts/galileo-smoke.sh`.
 
 use std::fs;
 use std::process::Command;
