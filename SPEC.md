@@ -34,7 +34,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Uploads | Chunks and Manifest nodes travel in Packs, one 0G transaction per Commit | [ADR-0004](docs/adr/0004-chunks-uploaded-in-packs.md) |
 | Durability | Saved means encrypted in RAM; Commit follows within seconds | [ADR-0005](docs/adr/0005-saved-means-encrypted-in-ram.md) |
 | Manifest references | References into the same Commit count Packs back from the referring node | [ADR-0006](docs/adr/0006-pack-relative-manifest-references.md) |
-| 0G client | Own minimal client in `crates/zg`, no SDK or `ethers`, after #7 | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
+| 0G client | Own minimal client in `crates/zg`, no SDK or `ethers` | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
 | Concurrency | One Writer Lease per Drive; other Macs mount read-only | §5.6 |
@@ -82,11 +82,10 @@ One Cargo workspace:
 - `crates/cli`: the `proofs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
   `launchd` agent that keeps a Drive mounted.
 
-Until #7 lands, the 0G storage adapter uses the official Rust SDK
-([0g-storage-sdk-rust](https://github.com/0gfoundation/0g-storage-sdk-rust)) and a dev wallet.
-From #7 the client signs nothing and holds no wallet or private key; it still uses the SDK's
-Merkle tree and storage-node RPC. After #7, `crates/zg` replaces the SDK and `ethers`
-([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)).
+The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official
+Rust SDK and `ethers` ([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)). The client signs
+nothing, holds no wallet or private key, and needs no EVM RPC endpoint. The SDK is still used
+outside the workspace, by `tools/zg-golden`, to write `crates/zg`'s golden-vector fixtures.
 
 ### 4.2 Relayer (TypeScript on Cloudflare)
 

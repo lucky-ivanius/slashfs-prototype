@@ -10,6 +10,7 @@
 //! This follows the 0G Rust SDK's tree exactly; `tests/golden.rs` checks it against
 //! vectors the SDK wrote.
 
+use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
 use crate::error::{Error, Result};
@@ -47,14 +48,93 @@ pub struct SubmissionNode {
 
 /// The proof that a segment belongs to a file: the path from the segment's root up to the
 /// file's root, in the shape storage nodes check.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// On the wire it is `{"lemma": ["0x…", …], "path": [true, …]}`, the SDK's and the
+/// storage node's `Proof`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Proof {
     /// The segment's root, then the sibling at each level that has one, bottom up, then
     /// the file's root. A one-segment file's proof is just its root.
+    #[serde(with = "crate::encoding::hashes")]
     pub lemma: Vec<Hash>,
     /// For each sibling in `lemma`, whether the path runs through the left child there,
     /// so the sibling is on the right.
     pub path: Vec<bool>,
+}
+
+impl Proof {
+    /// Checks that this proves segment `index` of a file of `num_segments` segments
+    /// (padding included) with Merkle root `root`, whose own root is `segment_root`.
+    ///
+    /// This is the check a storage node runs before it accepts a segment (the 0G SDK's
+    /// `Proof::validate_hash`): the lemma has the right length, starts at `segment_root`
+    /// and ends at `root`, hashing up along `path` gives `root`, and `path` leads to
+    /// position `index`. Unlike the SDK, a one-segment proof must also name `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidSegment`] if any check fails.
+    pub fn validate(
+        &self,
+        root: &Hash,
+        segment_root: &Hash,
+        index: usize,
+        num_segments: usize,
+    ) -> Result<()> {
+        let invalid = |reason| Err(Error::InvalidSegment { index, reason });
+        let siblings = self.path.len();
+        let expected_lemma = if siblings == 0 { 1 } else { siblings + 2 };
+        if self.lemma.len() != expected_lemma {
+            return invalid("its proof's lemma does not match its path");
+        }
+        if self.lemma[0] != *segment_root {
+            return invalid("its proof starts at another segment root");
+        }
+        if self.lemma[self.lemma.len() - 1] != *root {
+            return invalid("its proof ends at another file root");
+        }
+        if self.position(num_segments) != Some(index) {
+            return invalid("its proof's path leads to another segment");
+        }
+        let mut hash = *segment_root;
+        for (sibling, &is_left) in self.lemma[1..].iter().zip(&self.path) {
+            let (left, right) = if is_left {
+                (&hash, sibling)
+            } else {
+                (sibling, &hash)
+            };
+            hash = Keccak256::new()
+                .chain_update(left)
+                .chain_update(right)
+                .finalize()
+                .into();
+        }
+        if hash != *root {
+            return invalid("hashing up its proof does not give the file root");
+        }
+        Ok(())
+    }
+
+    /// The segment `path` leads to in a tree over `num_segments` leaves, walking down
+    /// from the root, or `None` if it runs off the tree. At each level the left subtree
+    /// holds the largest power of two of leaves below the level's count.
+    fn position(&self, num_segments: usize) -> Option<usize> {
+        let mut leaves = num_segments;
+        let mut position = 0;
+        for &is_left in self.path.iter().rev() {
+            let left = leaves.next_power_of_two() / 2;
+            if left == 0 {
+                return None;
+            }
+            if is_left {
+                leaves = left;
+            } else {
+                position += left;
+                leaves -= left;
+            }
+        }
+        Some(position)
+    }
 }
 
 impl MerkleTree {
@@ -166,14 +246,14 @@ fn submission_nodes(data: &[u8], sectors: usize, segment_roots: &[Hash]) -> Vec<
 
 /// How many sectors 0G pads a file of `sectors` sectors to: a multiple of
 /// `nextPow2(sectors) / 16`, at least one.
-fn padded_sectors(sectors: usize) -> usize {
+pub(crate) fn padded_sectors(sectors: usize) -> usize {
     let unit = (sectors.next_power_of_two() / 16).max(1);
     sectors.div_ceil(unit) * unit
 }
 
 /// The root of the tree over `count` sectors of `data` from sector `first`. Sectors past
 /// the end of `data` are zeros, as is the rest of a partial last sector.
-fn sector_root(data: &[u8], first: usize, count: usize) -> Hash {
+pub(crate) fn sector_root(data: &[u8], first: usize, count: usize) -> Hash {
     let leaves = (first..first + count)
         .map(|sector| {
             let start = (sector * SECTOR_SIZE).min(data.len());

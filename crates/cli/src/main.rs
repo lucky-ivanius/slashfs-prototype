@@ -169,19 +169,7 @@ fn cmd_login(network: Network) -> anyhow::Result<()> {
 }
 
 fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {
-    let source = source_walk::read_dir(dir)?;
-    let files = source_walk::file_count(&source);
-
-    let store = storage_backend::connect(network, Access::Write)?;
-    eprintln!(
-        "proofs: committing {files} file(s) to {}...",
-        network.label()
-    );
-    let head = proofs_core::seed(&store, &source, None)?;
-
-    // Prove the first promise of the issue: every file reads back byte-identical.
-    eprintln!("proofs: reading every file back to verify...");
-    source_walk::verify_round_trip(&store, &head, &source)?;
+    let (head, files) = seed_dir(dir, network, &sign_in::Keychain)?;
 
     println!("{}", head_codec::encode(&head));
     let hint = match network {
@@ -201,7 +189,41 @@ fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `seed` does before it prints anything: reads `dir`, commits it as one Drive (signed
+/// in with the session in `sessions` on a 0G network), and reads every file back to check
+/// the round-trip. Returns the Drive's Head and how many files it holds.
+fn seed_dir(
+    dir: &std::path::Path,
+    network: Network,
+    sessions: &dyn sign_in::SessionStore,
+) -> anyhow::Result<(proofs_core::Head, usize)> {
+    let source = source_walk::read_dir(dir)?;
+    let files = source_walk::file_count(&source);
+
+    let store = storage_backend::connect(network, Access::Write(sessions))?;
+    eprintln!(
+        "proofs: committing {files} file(s) to {}...",
+        network.label()
+    );
+    let head = proofs_core::seed(&store, &source, None)?;
+
+    // Prove the first promise of the issue: every file reads back byte-identical.
+    eprintln!("proofs: reading every file back to verify...");
+    source_walk::verify_round_trip(&store, &head, &source)?;
+    Ok((head, files))
+}
+
 fn cmd_cat(head: &str, path: &str, network: Network) -> anyhow::Result<()> {
+    let bytes = cat_file(head, path, network)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// What `cat` does before it writes to stdout: reads the file at `path` from the Drive the
+/// encoded `head` names.
+fn cat_file(head: &str, path: &str, network: Network) -> anyhow::Result<Vec<u8>> {
     let head = head_codec::decode(head)?;
     anyhow::ensure!(
         network != Network::Memory,
@@ -209,9 +231,5 @@ fn cmd_cat(head: &str, path: &str, network: Network) -> anyhow::Result<()> {
          seed to a 0G network instead"
     );
     let store = storage_backend::connect(network, Access::Read)?;
-    let bytes = proofs_core::cat(&store, &head, path)?;
-    let mut out = std::io::stdout().lock();
-    out.write_all(&bytes)?;
-    out.flush()?;
-    Ok(())
+    Ok(proofs_core::cat(&store, &head, path)?)
 }

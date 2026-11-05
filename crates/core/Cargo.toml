@@ -23,27 +23,27 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 # Error types.
 thiserror = "2"
-# The official 0G Storage Rust SDK, for the persistent 0G backend (SPEC §4.1). Pinned to
-# the commit the Phase 0 Pack Commit spike measured. It pulls a yanked transitive crate
-# (`core2`), which Cargo only resolves because `Cargo.lock` already pins it: keep the
-# lockfile and build with `--locked`.
-zg-storage-client = { git = "https://github.com/0gfoundation/0g-storage-sdk-rust", rev = "660268e4" }
-# The SDK's hash and address types. Same version the SDK uses. Nothing here signs or talks
-# to an EVM node: the Relayer sends every transaction (SPEC §4.2). ADR-0007 drops it.
-ethers = "2.0.14"
-# The SDK is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
+# proofs' own 0G client (ADR-0007): the Merkle tree, segment proofs, shard configs and
+# storage-node and indexer RPC for the persistent 0G backend (SPEC §4.1). Nothing here
+# signs or talks to an EVM node: the Relayer sends every transaction (SPEC §4.2).
+proofs-zg.workspace = true
+# `proofs-zg` is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
 # trait stays synchronous.
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+# Bounded parallel Pack uploads and parallel segment reads.
 futures = "0.3"
+# Context on 0G errors inside the 0G backend; the public API exposes only `Error`.
 anyhow = "1"
-# The Relayer client (SPEC §4.2). 0.11 is the version the SDK already builds, so this adds
-# no second HTTP stack; ADR-0007's `proofs-zg` moves both to a current release.
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+# The Relayer client (SPEC §4.2). The same release and features as `proofs-zg`, so there
+# is one HTTP stack.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde_json = "1"
 hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
-# A local fake Relayer for the Relayer client's tests.
+# A local fake Relayer, and fake storage nodes, for the clients' tests.
 mockito = "1.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# Segment data in the fake storage nodes' answers, as storage nodes send it.
+base64 = "0.23"
