@@ -69,9 +69,10 @@ HEAD=$(cargo run -q --release -p proofs-cli -- seed ./some-folder)
 cargo run -q --release -p proofs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
 ```
 
-Until the dev Relayer and its Clerk app are set up in the build, point the client at them with
+The Galileo Relayer and its Clerk app are built in. To use another one, override them with
 `PROOFS_RELAYER_URL`, `PROOFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
-`PROOFS_CLERK_CLIENT_ID`. Reads need no sign-in.
+`PROOFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Relayer exists.
+Reads need no sign-in.
 
 The Head holds the Drive Key, so keep it private. Pass `--network memory` to `seed` to try the
 engine offline; nothing it writes outlives the process.

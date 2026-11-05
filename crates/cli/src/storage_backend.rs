@@ -8,9 +8,9 @@
 //! `memory` is the in-RAM fake 0G. Nothing outlives the process, so it is only useful for
 //! trying `seed` offline and for tests.
 //!
-//! Each 0G network has its own Relayer and Clerk app. Until they are deployed, the
-//! built-in addresses are placeholders; [`RELAYER_URL_ENV`], [`CLERK_ISSUER_ENV`] and
-//! [`CLERK_CLIENT_ID_ENV`] override them.
+//! Each 0G network has its own Relayer and Clerk app, built in. Galileo's are live; mainnet's
+//! are placeholders until the production Relayer and Clerk instance exist.
+//! [`RELAYER_URL_ENV`], [`CLERK_ISSUER_ENV`] and [`CLERK_CLIENT_ID_ENV`] override them.
 
 use anyhow::{Context, Result, bail};
 
@@ -75,9 +75,9 @@ impl Services {
         let (relayer, issuer, client_id) = match network {
             Network::Memory => bail!("the in-memory store needs no sign-in"),
             Network::Galileo => (
-                "https://proofs-relayer-dev.REPLACE-ME.workers.dev",
-                "https://REPLACE-ME.clerk.accounts.dev",
-                "REPLACE_ME",
+                "https://proofs-relayer-dev.luckzivanius.workers.dev",
+                "https://ultimate-lacewing-7485.clerk.accounts.dev",
+                "uUuvXGTAvTQrknxs",
             ),
             Network::Mainnet => (
                 "https://proofs-relayer.REPLACE-ME.workers.dev",
