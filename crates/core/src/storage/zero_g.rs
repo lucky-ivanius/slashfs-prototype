@@ -192,17 +192,8 @@ impl ZeroGStorage {
             .iter()
             .map(|p| PreparedPack::new(p.bytes()))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let submissions: Vec<PackSubmission> =
-            prepared.iter().map(|p| p.submission.clone()).collect();
-        let landed = relayer.submit_commit(drive_id, &submissions).await?;
-        ensure!(
-            landed.tx_seqs.len() == packs.len(),
-            "the Relayer returned {} sequence numbers for {} Packs",
-            landed.tx_seqs.len(),
-            packs.len()
-        );
-
-        // One node per shard, so every segment has somewhere to go.
+        // One node per shard, so every segment has somewhere to go. They are picked before
+        // the Relayer pays, as the 0G SDK does, so an unreachable indexer costs nothing.
         let clients = with_retries(RPC_RETRY, || self.indexer.select_nodes(1, &[]))
             .await
             .context("selecting storage nodes for upload")?;
@@ -216,6 +207,16 @@ impl ZeroGStorage {
         );
         // The nodes we upload to hold each Pack before the indexer knows about it.
         let nodes = merge_nodes(&clients, &self.trusted);
+
+        let submissions: Vec<PackSubmission> =
+            prepared.iter().map(|p| p.submission.clone()).collect();
+        let landed = relayer.submit_commit(drive_id, &submissions).await?;
+        ensure!(
+            landed.tx_seqs.len() == packs.len(),
+            "the Relayer returned {} sequence numbers for {} Packs",
+            landed.tx_seqs.len(),
+            packs.len()
+        );
         let tx_hash = landed.tx_hash.as_str();
 
         let mut uploads = futures::stream::iter(prepared.iter().zip(&landed.tx_seqs))
