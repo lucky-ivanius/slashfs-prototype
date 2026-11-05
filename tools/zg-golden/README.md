@@ -23,4 +23,4 @@ Keep `--locked`. The SDK depends on a yanked crate (`core2`) that Cargo resolves
 
 If the tests fail after you regenerate, `proofs-zg` no longer matches 0G. Fix the crate. Don't edit the fixtures by hand.
 
-The sample bytes come from SplitMix64: byte `i` is the low byte of SplitMix64(`i`). `golden.rs` generates the same bytes, so if you change the sample in one place, change it in the other too.
+The sample bytes come from SplitMix64: byte `i` is the low byte of SplitMix64(`i`). `golden.rs` generates the same bytes, so if you change the sample in one place, change it in the other too. Each case records its first 16 sample bytes as `sample_head`, so if the two copies drift apart, the test `every_fixture_hashed_the_same_sample_bytes` fails.

@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 const FIXTURES: &str = include_str!("fixtures/merkle.json");
 
+/// How many sample bytes each fixture records, to tell a sample mismatch from a tree one.
+const SAMPLE_HEAD: usize = 16;
+
 #[derive(Deserialize)]
 struct Fixtures {
     cases: Vec<Case>,
@@ -19,7 +22,9 @@ struct Case {
     name: String,
     size: usize,
     root: String,
-    nodes: Vec<Node>,
+    /// The first bytes of the sample the generator hashed.
+    sample_head: String,
+    nodes: Vec<FixtureNode>,
     segments: usize,
     proofs: Vec<FixtureProof>,
 }
@@ -32,7 +37,7 @@ struct FixtureProof {
 }
 
 #[derive(Deserialize)]
-struct Node {
+struct FixtureNode {
     root: String,
     height: u32,
 }
@@ -61,6 +66,16 @@ fn hex(hash: &Hash) -> String {
 
 fn tree(case: &Case) -> MerkleTree {
     MerkleTree::new(&sample(case.size)).unwrap_or_else(|e| panic!("{}: {e}", case.name))
+}
+
+/// If this fails, `sample` here and in `tools/zg-golden` have drifted apart, and the other
+/// failures are about the sample, not the tree.
+#[test]
+fn every_fixture_hashed_the_same_sample_bytes() {
+    for case in cases() {
+        let head = &sample(case.size)[..case.size.min(SAMPLE_HEAD)];
+        assert_eq!(hex::encode(head), case.sample_head, "{}", case.name);
+    }
 }
 
 #[test]

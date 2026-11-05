@@ -14,7 +14,7 @@ use sha3::{Digest, Keccak256};
 
 use crate::error::{Error, Result};
 
-/// Bytes per 0G sector, the leaf of the tree (0G calls it an entry or chunk).
+/// Bytes per 0G sector, the leaf of the tree (0G also calls it a flow entry).
 pub const SECTOR_SIZE: usize = 256;
 /// Sectors per 0G segment.
 pub const SECTORS_PER_SEGMENT: usize = 1024;

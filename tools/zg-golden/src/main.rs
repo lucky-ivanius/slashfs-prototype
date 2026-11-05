@@ -49,12 +49,19 @@ fn sample(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn hex32(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
+/// How many sample bytes each case records, so `golden.rs` can tell a sample that drifted
+/// from a tree that did.
+const SAMPLE_HEAD: usize = 16;
+
+/// A 32-byte hash as `0x`-prefixed hex.
+fn hash_hex(hash: &[u8; 32]) -> String {
+    format!("0x{}", hex::encode(hash))
 }
 
 async fn case(name: &str, size: usize) -> Result<Value> {
-    let data = Arc::new(DataInMemory::new(sample(size))?);
+    let bytes = sample(size);
+    let sample_head = hex::encode(&bytes[..size.min(SAMPLE_HEAD)]);
+    let data = Arc::new(DataInMemory::new(bytes)?);
     let tree = merkle_tree(Arc::clone(&data) as Arc<dyn IterableData>).await?;
     let submission = Flow::new(Arc::clone(&data) as Arc<dyn IterableData>, Vec::new())
         .create_submission(Address::zero())
@@ -64,7 +71,7 @@ async fn case(name: &str, size: usize) -> Result<Value> {
         .data
         .nodes
         .iter()
-        .map(|n| json!({ "root": hex32(&n.root), "height": n.height.as_u64() }))
+        .map(|n| json!({ "root": hash_hex(&n.root), "height": n.height.as_u64() }))
         .collect();
 
     let segments = tree.leaf_nodes.len();
@@ -78,7 +85,7 @@ async fn case(name: &str, size: usize) -> Result<Value> {
         }
         proofs.push(json!({
             "segment": index,
-            "lemma": proof.lemma.iter().map(|h| hex32(h.as_bytes())).collect::<Vec<_>>(),
+            "lemma": proof.lemma.iter().map(|h| hash_hex(h.as_fixed_bytes())).collect::<Vec<_>>(),
             "path": proof.path,
         }));
     }
@@ -86,7 +93,8 @@ async fn case(name: &str, size: usize) -> Result<Value> {
     Ok(json!({
         "name": name,
         "size": size,
-        "root": hex32(tree.root().as_bytes()),
+        "sample_head": sample_head,
+        "root": hash_hex(tree.root().as_fixed_bytes()),
         "segments": segments,
         "nodes": nodes,
         "proofs": proofs,
@@ -102,18 +110,16 @@ fn check_like_a_storage_node(
     proof: &zg_storage_client::core::merkle::proof::Proof,
 ) -> Result<()> {
     let size = data.size() as usize;
-    let mut bytes = read_at(
-        data,
-        SEGMENT,
-        (index * SEGMENT) as i64,
-        data.padded_size(),
-    )?;
+    let mut bytes = read_at(data, SEGMENT, (index * SEGMENT) as i64, data.padded_size())?;
     let sectors = size.div_ceil(DEFAULT_CHUNK_SIZE);
     let first = index * (SEGMENT / DEFAULT_CHUNK_SIZE);
     bytes.truncate(DEFAULT_CHUNK_SIZE * (sectors - first).min(SEGMENT / DEFAULT_CHUNK_SIZE));
     let (segment_root, segments) = padded_segment_root(index as u64, &bytes, size as u64);
     proof.validate_hash(root, segment_root, index as u64, segments)?;
-    ensure!(proof.lemma[0] == segment_root, "proof does not start at the segment root");
+    ensure!(
+        proof.lemma[0] == segment_root,
+        "proof does not start at the segment root"
+    );
     Ok(())
 }
 
