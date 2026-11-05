@@ -16,11 +16,11 @@ import {
   TransactionReceiptNotFoundError,
 } from "viem";
 
-import { flowAddress, publicClient, sponsorAccount } from "./chain.ts";
-import { type CommitRequest, chargedBytes, packSectors } from "./commit-request.ts";
-import { RelayerError, errorMessage } from "./errors.ts";
-import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "./flow.ts";
-import { QUOTA_BYTES } from "./user-quota.ts";
+import { QUOTA_BYTES } from "../durable-objects/user-quota.ts";
+import { flowAddress, publicClient, sponsorAccount } from "../lib/chain.ts";
+import { type CommitRequest, chargedBytes, packSectors } from "../lib/commit-request.ts";
+import { RelayerError, errorMessage } from "../lib/errors.ts";
+import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "../lib/flow.ts";
 
 /** Gas headroom over the node's estimate, in percent (the 0G SDKs use the same). */
 const GAS_BUFFER_PERCENT = 120n;

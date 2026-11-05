@@ -2,12 +2,16 @@
  * The Relayer Worker (SPEC §4.2). It checks sign-in and quota and pays for 0G transactions.
  * It never sees Drive content or unwrapped keys.
  *
- * `CloudflareBindings` is generated from wrangler.jsonc by `vp run cf-typegen`.
+ * Layout:
+ * - `routes/`: one Hono sub-app per resource, mounted here.
+ * - `middleware/`: request checks shared by routes (Clerk sign-in).
+ * - `services/`: what a route does once the request is checked.
+ * - `durable-objects/`: the Durable Object classes, exported below for wrangler.jsonc.
+ * - `lib/`: 0G chain access, request parsing and errors.
  *
  * Routes:
  * - `GET /health`: liveness and the configured 0G network.
- * - `POST /v1/commits`: pays for one Commit's Packs (see `commit-request.ts` for the body
- *   and `submit-commit.ts` for the response). Needs a Clerk sign-in token.
+ * - `POST /v1/commits`: pays for one Commit's Packs. Needs a Clerk sign-in token.
  *
  * Errors are JSON: `{ "error": "<code>", "message": "<sentence>", ...details }`.
  */
@@ -15,32 +19,20 @@
 import { Hono } from "hono";
 import { methodNotAllowed } from "hono/method-not-allowed";
 
-import { signedInUser } from "./auth.ts";
-import { parseCommitRequest } from "./commit-request.ts";
-import { RelayerError } from "./errors.ts";
-import { submitCommit } from "./submit-commit.ts";
+import { RelayerError } from "./lib/errors.ts";
+import { commits } from "./routes/commits.ts";
+import { health } from "./routes/health.ts";
+import type { AppEnv } from "./types.ts";
 
-export { SponsorWallet } from "./sponsor-wallet.ts";
-export { UserQuota } from "./user-quota.ts";
+export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
+export { UserQuota } from "./durable-objects/user-quota.ts";
 
-const app = new Hono<{ Bindings: CloudflareBindings }>();
+const app = new Hono<AppEnv>();
 
 app.use(methodNotAllowed({ app }));
 
-app.get("/health", (c) => c.json({ status: "ok", network: c.env.ZG_NETWORK }));
-
-app.post("/v1/commits", async (c) => {
-  // Sign-in comes first, so nobody learns anything about the API without it.
-  const userId = await signedInUser(c.req.header("authorization"), c.env);
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    throw new RelayerError(400, "bad_request", "the body must be JSON");
-  }
-  const request = parseCommitRequest(body);
-  return c.json(await submitCommit(c.env, userId, request));
-});
+app.route("/", health);
+app.route("/", commits);
 
 app.onError((error, c) => {
   if (error instanceof RelayerError) {

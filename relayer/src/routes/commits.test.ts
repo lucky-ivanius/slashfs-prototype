@@ -3,8 +3,8 @@ import { type Hex, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { FakeChain } from "./test/fake-chain.ts";
-import { bearer, foreignSigningKey } from "./test/sign-in.ts";
+import { FakeChain } from "../test/fake-chain.ts";
+import { bearer, foreignSigningKey, withClerkJwks } from "../test/sign-in.ts";
 
 const GIB = 1024 ** 3;
 const SPONSOR = privateKeyToAccount(env.SPONSOR_PRIVATE_KEY as Hex).address;
@@ -18,7 +18,7 @@ const chain = new FakeChain({
 });
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", chain.fetch);
+  vi.stubGlobal("fetch", withClerkJwks(chain.fetch));
   chain.sent.length = 0;
   chain.refused.length = 0;
   chain.revert = false;
@@ -74,7 +74,6 @@ describe("POST /v1/commits sign-in", () => {
   it.each([
     ["has expired", { expiresIn: -60 }],
     ["was issued to another OAuth application", { clientId: "someone-elses-app" }],
-    ["comes from another issuer", { issuer: "https://clerk.elsewhere.test" }],
   ])("refuses a token that %s, and sends nothing", async (_, options) => {
     const response = await commit(oneSmallPack, await bearer(newUser(), options));
 

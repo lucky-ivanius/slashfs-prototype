@@ -93,12 +93,14 @@ Merkle tree and storage-node RPC. After #7, `crates/zg` replaces the SDK and `et
 A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `relayer/`. It never
 sees plaintext or unwrapped keys. It provides:
 
-- **Sign-in check:** verifies the Clerk JWT on every call; only invited accounts pass. `proofs
-  login` signs in through Clerk's OAuth (authorization code with PKCE, a loopback redirect)
-  and keeps the session in the macOS Keychain. The Relayer checks the access token's
-  signature against the instance's public key, its issuer, its expiry, and that it was issued
-  to the proofs OAuth application. Clerk's restricted sign-up mode keeps the invite list:
-  only invited people can create an account, so every valid token belongs to one.
+- **Sign-in check:** verifies the Clerk access token on every call; only invited accounts
+  pass. `proofs login` signs in through Clerk's OAuth (authorization code with PKCE, a
+  loopback redirect) and keeps the session in the macOS Keychain. The Relayer verifies the
+  access token with Clerk's SDK (`@clerk/hono`): its signature against the instance's keys,
+  its type and its expiry. It then checks the token was issued to the proofs OAuth
+  application, because every OAuth application on the instance gets tokens signed with the
+  same keys. Clerk's restricted sign-up mode keeps the invite list: only invited people can
+  create an account, so every valid token belongs to one.
 - **Quota:** counts uploaded Pack bytes per user and rejects submissions over 100 GiB. It
   counts the sectors in each Pack's `nodes`, which is what the Flow contract charges for, and
   never trusts the `length` the client sends.

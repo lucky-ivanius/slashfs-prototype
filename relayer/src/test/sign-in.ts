@@ -1,6 +1,7 @@
 /**
  * Test sign-in tokens shaped like Clerk's OAuth access tokens (RFC 9068 JWTs), signed with
- * the per-run key pair that vite.config.ts puts in the test bindings.
+ * the per-run key pair that vite.config.ts puts in the test bindings, and a stand-in for
+ * the Clerk Backend API endpoint that serves the matching public key.
  */
 
 import { env } from "cloudflare:workers";
@@ -8,15 +9,35 @@ import { SignJWT, importPKCS8 } from "jose";
 
 type TokenOptions = {
   clientId?: string;
-  issuer?: string;
   /** Seconds from now until the token expires; negative for an expired token. */
   expiresIn?: number;
   /** Sign with a different PKCS#8 key than the one the Relayer trusts. */
   signingKey?: string;
 };
 
-export function testBinding(name: "TEST_CLERK_SIGNING_KEY"): string {
-  return (env as unknown as Record<string, string>)[name]!;
+type TestBinding = "TEST_CLERK_SIGNING_KEY" | "TEST_CLERK_JWKS";
+
+export function testBinding(name: TestBinding): string {
+  return (env as unknown as Record<TestBinding, string>)[name];
+}
+
+/** Where `@clerk/backend` fetches the instance's signing keys. */
+const CLERK_JWKS_URL = "https://api.clerk.com/v1/jwks";
+
+/**
+ * Wraps a `fetch` so that Clerk's JWKS endpoint answers with the test key, and every other
+ * request goes to `next`.
+ */
+export function withClerkJwks(next: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url === CLERK_JWKS_URL) {
+      return new Response(testBinding("TEST_CLERK_JWKS"), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return next(request);
+  };
 }
 
 export async function signInToken(userId: string, options: TokenOptions = {}): Promise<string> {
@@ -30,7 +51,7 @@ export async function signInToken(userId: string, options: TokenOptions = {}): P
     scope: "offline_access",
   })
     .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "ins_test" })
-    .setIssuer(options.issuer ?? env.CLERK_ISSUER)
+    .setIssuer("https://ultimate-lacewing-7485.clerk.accounts.dev")
     .setSubject(userId)
     .setIssuedAt(now)
     .setExpirationTime(now + (options.expiresIn ?? 3600))

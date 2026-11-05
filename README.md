@@ -96,12 +96,13 @@ Before a Relayer can pay for Commits it needs:
 
 - `SPONSOR_PRIVATE_KEY` as a secret: the funded sponsor wallet that sends every 0G
   transaction. It exists nowhere else.
-- A Clerk instance with restricted sign-up, so only invited people get accounts, and an OAuth
-  application for the CLI. The application must be a public client, require PKCE, issue JWT
-  access tokens, allow the `offline_access` scope, and redirect to
-  `http://127.0.0.1/callback`. Put the instance's Frontend API URL, the application's client ID
-  and the instance's public key (PEM) in `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID` and
-  `CLERK_JWT_KEY` in `wrangler.jsonc`, then rerun `vp run cf-typegen`.
+- A Clerk instance with restricted sign-up, so only invited people get accounts. Put its
+  publishable key in `CLERK_PUBLISHABLE_KEY` in `wrangler.jsonc`, and its secret key in the
+  `CLERK_SECRET_KEY` secret. Both are under **Configure > API keys** in the Clerk Dashboard.
+- An OAuth application for the CLI, under **Configure > OAuth applications**. It must be a
+  public client, require PKCE, allow the `offline_access` scope, and redirect to
+  `http://127.0.0.1/callback`. Put its client ID in `CLERK_OAUTH_CLIENT_ID` in
+  `wrangler.jsonc`, then rerun `vp run cf-typegen`. The CLI signs in with the same client ID.
 
 ## Documentation
 

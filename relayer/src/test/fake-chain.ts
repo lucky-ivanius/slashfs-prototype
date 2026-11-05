@@ -26,7 +26,7 @@ import {
   toFunctionSelector,
 } from "viem";
 
-import { flowAbi, marketAbi } from "../flow.ts";
+import { flowAbi, marketAbi } from "../lib/flow.ts";
 
 const MARKET: Address = "0x000000000000000000000000000000000000bEEF";
 const ZERO_HASH: Hex = `0x${"00".repeat(32)}`;

@@ -8,20 +8,24 @@ import { defineConfig } from "vite-plus";
 const generated = ["worker-configuration.d.ts"];
 
 /**
- * Test-only bindings. They replace the Clerk placeholders with a key pair made for this
- * run, so tests can sign their own sign-in tokens, and give the sponsor wallet a well-known
- * development key (Anvil's first account). Neither key ever holds real funds or users.
+ * Test-only bindings. They stand in a key pair made for this run for the Clerk instance's
+ * signing key, so tests can sign their own sign-in tokens and serve the matching JWKS in
+ * place of Clerk's Backend API, and give the sponsor wallet a well-known development key
+ * (Anvil's first account). Neither key ever holds real funds or users.
  */
 function testBindings(): Record<string, string> {
   const clerk = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const sponsorKey = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+  const clerkSecretKey = "sk_test_proofs-relayer-test";
   // Wrangler checks required secrets against process.env; this keeps it from warning.
   process.env.SPONSOR_PRIVATE_KEY ??= sponsorKey;
+  process.env.CLERK_SECRET_KEY ??= clerkSecretKey;
+  const jwk = { ...clerk.publicKey.export({ format: "jwk" }), kid: "ins_test", alg: "RS256" };
   return {
-    CLERK_ISSUER: "https://clerk.proofs.test",
+    CLERK_SECRET_KEY: clerkSecretKey,
     CLERK_OAUTH_CLIENT_ID: "proofs-cli-test",
-    CLERK_JWT_KEY: clerk.publicKey.export({ type: "spki", format: "pem" }).toString(),
     TEST_CLERK_SIGNING_KEY: clerk.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    TEST_CLERK_JWKS: JSON.stringify({ keys: [{ ...jwk, use: "sig" }] }),
     SPONSOR_PRIVATE_KEY: sponsorKey,
   };
 }

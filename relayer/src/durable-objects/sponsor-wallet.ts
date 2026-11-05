@@ -19,8 +19,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { BaseError, type Hex, RpcRequestError, createPublicClient, http, keccak256 } from "viem";
 
-import { chainOf, flowAddress, sponsorAccount } from "./chain.ts";
-import { errorMessage } from "./errors.ts";
+import { chainOf, flowAddress, sponsorAccount } from "../lib/chain.ts";
+import { errorMessage } from "../lib/errors.ts";
 
 /** How many times one transaction is re-signed after a nonce conflict. */
 const NONCE_RETRIES = 3;
