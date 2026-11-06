@@ -1,12 +1,10 @@
-//! The storage backend the CLI seeds into and reads from, and the services each network
+//! The 0G network a run reads from and commits to, and the slashfs services each network
 //! uses.
 //!
-//! `galileo` and `mainnet` use the persistent 0G backend, so a Drive seeded in one run can
-//! be read with `cat` in another. Commits are paid for by the Relayer (SPEC §4.2): `seed`
-//! needs a `slashfs login` session for the network, and no wallet. Reads need neither.
-//!
-//! `memory` is the in-RAM fake 0G. Nothing outlives the process, so it is only useful for
-//! trying `seed` offline and for tests.
+//! Drives live on 0G, and their state (the wrapped Drive Key and the Head) lives in the
+//! network's Relayer, so a Drive seeded in one run can be read or mounted in another.
+//! Commits are paid for by the Relayer (SPEC §4.2): every command needs a `slashfs login`
+//! session for the network, and no wallet. Reading 0G itself needs no sign-in.
 //!
 //! Each 0G network has its own Relayer and Clerk app, built in. Galileo's are live; mainnet's
 //! are placeholders until the production Relayer and Clerk instance exist.
@@ -14,11 +12,7 @@
 
 use anyhow::{Context, Result, bail};
 
-use slashfs_core::Storage;
-use slashfs_core::pack::Pack;
 use slashfs_core::relayer::RelayerClient;
-use slashfs_core::storage::TxSeq;
-use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
 use crate::sign_in::{self, ClerkApp, SessionStore};
@@ -40,8 +34,6 @@ pub enum Network {
     Galileo,
     /// 0G mainnet (alpha).
     Mainnet,
-    /// An in-RAM fake 0G that does not outlive the process.
-    Memory,
 }
 
 impl Network {
@@ -50,7 +42,6 @@ impl Network {
         match self {
             Self::Galileo => "0G Galileo",
             Self::Mainnet => "0G mainnet",
-            Self::Memory => "the in-memory store",
         }
     }
 }
@@ -58,7 +49,7 @@ impl Network {
 /// The slashfs services for one 0G network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Services {
-    /// The Relayer that pays for Commits.
+    /// The Relayer that pays for Commits and keeps each Drive's state.
     pub relayer_url: String,
     /// The Clerk app users sign in through.
     pub clerk: ClerkApp,
@@ -69,11 +60,9 @@ impl Services {
     ///
     /// # Errors
     ///
-    /// Returns an error for the in-memory store, which has none, and for a network whose
-    /// services are still placeholders.
+    /// Returns an error for a network whose services are still placeholders.
     pub fn for_network(network: Network) -> Result<Self> {
         let (relayer, issuer, client_id) = match network {
-            Network::Memory => bail!("the in-memory store needs no sign-in"),
             Network::Galileo => (
                 "https://slashfs-relayer-dev.luckzivanius.workers.dev",
                 "https://ultimate-lacewing-7485.clerk.accounts.dev",
@@ -106,7 +95,7 @@ impl Services {
     }
 }
 
-/// Whether the run will commit, and so needs a sign-in.
+/// Whether the run will commit, and so needs the Relayer to pay.
 #[derive(Clone, Copy)]
 pub enum Access<'a> {
     /// Reads only. No session is looked at.
@@ -116,23 +105,14 @@ pub enum Access<'a> {
     Write(&'a dyn SessionStore),
 }
 
-/// The backend for one run.
-pub enum Backend {
-    /// The in-RAM fake.
-    Memory(FakeStorage),
-    /// A real 0G network.
-    ZeroG(Box<ZeroGStorage>),
-}
-
-/// Creates the backend for a run.
+/// Connects to 0G for one run.
 ///
 /// # Errors
 ///
-/// Returns an error if `access` is [`Access::Write`] on a 0G network and the user is not
-/// signed in to it, or if the network cannot be reached.
-pub fn connect(network: Network, access: Access<'_>) -> Result<Backend> {
+/// Returns an error if `access` is [`Access::Write`] and the user is not signed in to
+/// `network`, or if the network cannot be reached.
+pub fn connect(network: Network, access: Access<'_>) -> Result<ZeroGStorage> {
     let config = match network {
-        Network::Memory => return Ok(Backend::Memory(FakeStorage::new())),
         Network::Galileo => ZeroGConfig::galileo(),
         Network::Mainnet => ZeroGConfig::mainnet(),
     };
@@ -145,23 +125,6 @@ pub fn connect(network: Network, access: Access<'_>) -> Result<Backend> {
             Some(RelayerClient::new(&services.relayer_url, token))
         }
     };
-    let store = ZeroGStorage::connect(config, relayer)
-        .with_context(|| format!("connecting to {}", network.label()))?;
-    Ok(Backend::ZeroG(Box::new(store)))
-}
-
-impl Storage for Backend {
-    fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> slashfs_core::Result<Vec<TxSeq>> {
-        match self {
-            Self::Memory(s) => s.commit(drive_id, packs),
-            Self::ZeroG(s) => s.commit(drive_id, packs),
-        }
-    }
-
-    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> slashfs_core::Result<Vec<u8>> {
-        match self {
-            Self::Memory(s) => s.read_range(tx_seq, offset, length),
-            Self::ZeroG(s) => s.read_range(tx_seq, offset, length),
-        }
-    }
+    ZeroGStorage::connect(config, relayer)
+        .with_context(|| format!("connecting to {}", network.label()))
 }

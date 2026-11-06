@@ -3,7 +3,7 @@
 
 use slashfs_core::manifest::{FileNode, FolderNode, Location};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use slashfs_core::{Error, SourceDir, cat, read, seed};
+use slashfs_core::{Drive, Error, Head, SourceDir, cat, read, seed};
 
 /// A deterministic pseudo-random byte stream, so files are incompressible and FastCDC
 /// finds several cut points, without pulling in a rng crate for the test.
@@ -52,10 +52,12 @@ fn seed_then_read_every_file_is_byte_identical() {
     let store = FakeStorage::new();
     let (dir, expected) = mixed_dir();
 
-    let head = seed(&store, &dir, None).expect("seed");
+    let drive = Drive::generate();
+
+    let head = seed(&store, &drive, &dir, None).expect("seed");
 
     for (path, want) in &expected {
-        let got = cat(&store, &head, path).expect("cat");
+        let got = cat(&store, &drive, head, path).expect("cat");
         assert_eq!(&got, want, "file {path} round-tripped wrong");
     }
 }
@@ -65,11 +67,13 @@ fn re_seeding_the_same_folder_uploads_no_new_chunks() {
     let store = FakeStorage::new();
     let (dir, _) = mixed_dir();
 
-    let head1 = seed(&store, &dir, None).expect("first seed");
+    let drive = Drive::generate();
+
+    let head1 = seed(&store, &drive, &dir, None).expect("first seed");
     let packs_after_first = store.pack_count();
 
     // Seed the identical folder again into the same Drive.
-    let head2 = seed(&store, &dir, Some(&head1)).expect("second seed");
+    let head2 = seed(&store, &drive, &dir, Some(head1)).expect("second seed");
     let packs_after_second = store.pack_count();
 
     // The second Commit still writes its Manifest Packs (the tree is rebuilt), but it
@@ -85,7 +89,7 @@ fn re_seeding_the_same_folder_uploads_no_new_chunks() {
     // And the re-seeded Drive still reads back correctly.
     let (_, expected) = mixed_dir();
     for (path, want) in &expected {
-        assert_eq!(&cat(&store, &head2, path).expect("cat"), want);
+        assert_eq!(&cat(&store, &drive, head2, path).expect("cat"), want);
     }
 }
 
@@ -95,11 +99,13 @@ fn reusing_chunks_points_the_new_manifest_at_the_old_pack() {
     let mut dir = SourceDir::new();
     dir.insert_file("a.bin", bytes(7, 5 * 1024 * 1024));
 
-    let head1 = seed(&store, &dir, None).expect("first seed");
-    let first_tx = first_chunk_location(&store, &head1, "a.bin").tx_seq;
+    let drive = Drive::generate();
 
-    let head2 = seed(&store, &dir, Some(&head1)).expect("second seed");
-    let second_tx = first_chunk_location(&store, &head2, "a.bin").tx_seq;
+    let head1 = seed(&store, &drive, &dir, None).expect("first seed");
+    let first_tx = first_chunk_location(&store, &drive, head1, "a.bin").tx_seq;
+
+    let head2 = seed(&store, &drive, &dir, Some(head1)).expect("second seed");
+    let second_tx = first_chunk_location(&store, &drive, head2, "a.bin").tx_seq;
 
     assert_eq!(
         first_tx, second_tx,
@@ -114,19 +120,21 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
     let mut dir = SourceDir::new();
     dir.insert_file("big.bin", big.clone());
 
-    let head = seed(&store, &dir, None).expect("seed");
+    let drive = Drive::generate();
+
+    let head = seed(&store, &drive, &dir, None).expect("seed");
 
     // Read 4 KiB from the middle of the file.
     let offset = (6 * 1024 * 1024) as u64;
     let length = 4096u64;
 
     store.reset_fetch_log();
-    let got = read(&store, &head, "big.bin", offset, length).expect("ranged read");
+    let got = read(&store, &drive, head, "big.bin", offset, length).expect("ranged read");
     assert_eq!(got, &big[offset as usize..(offset + length) as usize]);
 
     // The file has many Chunks; the read should have touched only the few segments that
     // cover the requested range, not the whole Pack.
-    let (file, _) = file_node(&store, &head, "big.bin");
+    let (file, _) = file_node(&store, &drive, head, "big.bin");
     let covering = file.chunks_for_range(offset, length).expect("hits").len();
     let fetched = store.fetched_segments().len();
     assert!(
@@ -175,8 +183,9 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
     dir.insert_file("secret.bin", bytes(9, 2 * 1024 * 1024));
 
     // Seeding reads nothing back, so it succeeds; the corruption bites on read.
-    let head = seed(&store, &dir, None).expect("seed");
-    let err = cat(&store, &head, "secret.bin").expect_err("corrupted read must fail");
+    let drive = Drive::generate();
+    let head = seed(&store, &drive, &dir, None).expect("seed");
+    let err = cat(&store, &drive, head, "secret.bin").expect_err("corrupted read must fail");
     assert!(matches!(err, Error::Decrypt), "got {err:?}");
 }
 
@@ -184,15 +193,16 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
 fn reading_a_missing_path_is_a_clear_error() {
     let store = FakeStorage::new();
     let (dir, _) = mixed_dir();
-    let head = seed(&store, &dir, None).expect("seed");
+    let drive = Drive::generate();
+    let head = seed(&store, &drive, &dir, None).expect("seed");
 
     assert!(matches!(
-        cat(&store, &head, "nope.txt"),
+        cat(&store, &drive, head, "nope.txt"),
         Err(Error::NotFound(_))
     ));
     // A folder is not a file.
     assert!(matches!(
-        cat(&store, &head, "sub"),
+        cat(&store, &drive, head, "sub"),
         Err(Error::WrongKind { .. })
     ));
 }
@@ -204,7 +214,9 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
     let mut dir = SourceDir::new();
     dir.insert_file("huge.bin", bytes(11, 150 * 1024 * 1024));
 
-    let head = seed(&store, &dir, None).expect("seed");
+    let drive = Drive::generate();
+
+    let head = seed(&store, &drive, &dir, None).expect("seed");
     assert!(
         store.pack_count() >= 3,
         "150 MiB should need at least three 64 MiB Packs, got {}",
@@ -212,7 +224,7 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
     );
 
     // The file still reads back whole and correct across Pack boundaries.
-    let got = cat(&store, &head, "huge.bin").expect("cat");
+    let got = cat(&store, &drive, head, "huge.bin").expect("cat");
     assert_eq!(got, bytes(11, 150 * 1024 * 1024));
 }
 
@@ -220,8 +232,8 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
 
 /// Reads back the file node for `path` by walking the Manifest, for white-box checks.
 /// Returns the node and the Pack it was read from, which its references count from.
-fn file_node(store: &impl Storage, head: &slashfs_core::Head, path: &str) -> (FileNode, TxSeq) {
-    let cipher = head.drive_key.cipher();
+fn file_node(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> (FileNode, TxSeq) {
+    let cipher = drive.key.cipher();
     let fetch = |at: Location| {
         let sealed = store
             .read_range(at.tx_seq, at.offset, at.length)
@@ -235,8 +247,8 @@ fn file_node(store: &impl Storage, head: &slashfs_core::Head, path: &str) -> (Fi
 }
 
 /// The absolute location of the first Chunk of the file at `path`.
-fn first_chunk_location(store: &impl Storage, head: &slashfs_core::Head, path: &str) -> Location {
-    let (file, holder) = file_node(store, head, path);
+fn first_chunk_location(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> Location {
+    let (file, holder) = file_node(store, drive, head, path);
     file.chunks
         .first()
         .expect("a chunk")

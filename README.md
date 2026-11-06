@@ -54,31 +54,35 @@ cargo run -p slashfs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
-The Galileo smoke test seeds a small folder through the dev Relayer and reads every file back
-in separate runs. It is a script you run by hand, not part of CI. It uses your own `slashfs login`
-session, so sign in first:
+The Galileo smoke test seeds a small folder into a Drive through the dev Relayer, reads every
+file back in separate runs, then seeds it again to move the Head on. It is a script you run by
+hand, not part of CI. It uses your own `slashfs login` session, so sign in first:
 
 ```sh
 scripts/galileo-smoke.sh
 ```
 
-Seed a folder to 0G Galileo and read a file back in a separate run. The Relayer pays for every
-Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the browser to
-sign in with Clerk and keeps the session in the macOS Keychain:
+Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Relayer pays for
+every Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the
+browser to sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
 cargo run -q --release -p slashfs-cli -- login
-HEAD=$(cargo run -q --release -p slashfs-cli -- seed ./some-folder)
-cargo run -q --release -p slashfs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
+cargo run -q --release -p slashfs-cli -- init Drive
+cargo run -q --release -p slashfs-cli -- seed Drive ./some-folder
+cargo run -q --release -p slashfs-cli -- cat Drive path/in/folder.txt > out.txt
+cargo run -q --release -p slashfs-cli -- mount Drive    # at ~/slashfs/Drive
 ```
+
+The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a
+24-word Recovery Phrase. Write it down. Each Drive's key goes to the Relayer wrapped under the
+Master Key, and each Drive's Head lives there too, so commands take just the Drive name. On
+another Mac, or if the Keychain item `com.slashfs.master-key` is deleted, run `slashfs recover`
+and enter the phrase.
 
 The Galileo Relayer and its Clerk app are built in. To use another one, override them with
 `SLASHFS_RELAYER_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
 `SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Relayer exists.
-Reads need no sign-in.
-
-The Head holds the Drive Key, so keep it private. Pass `--network memory` to `seed` to try the
-engine offline; nothing it writes outlives the process.
 
 Relayer (from `relayer/`):
 

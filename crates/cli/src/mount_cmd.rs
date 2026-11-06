@@ -4,6 +4,9 @@
 //! in the foreground until the Drive is unmounted, by `slashfs unmount`, `umount`, Finder's
 //! eject button, or Ctrl-C here. Drive data stays in RAM: nothing is written to disk
 //! except the empty mountpoint folder.
+//!
+//! The Drive is named: its Head comes from the Relayer and its Drive Key from the
+//! Keychain's Master Key (issue #8).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,13 +14,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use slashfs_core::Head;
+use slashfs_core::Drive;
 use slashfs_core::reader::{DriveReader, ReaderConfig, read_cache_capacity};
+use slashfs_core::storage::zero_g::ZeroGStorage;
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
-use crate::head_codec;
-use crate::storage_backend::{self, Access, Backend, Network};
+use crate::drives;
+use crate::storage_backend::{self, Access, Network};
 
 /// How often `mount` checks whether the Drive is still mounted.
 const MOUNT_POLL: Duration = Duration::from_millis(500);
@@ -27,26 +31,27 @@ const MOUNT_POLL: Duration = Duration::from_millis(500);
 /// succeeding.
 const UNMOUNT_PATIENCE: Duration = Duration::from_secs(3);
 
-/// Mounts the Drive at `head` and serves it until it is unmounted.
+/// Mounts the Drive called `name` as of its Head and serves it until it is unmounted.
+/// The Head comes from the Relayer and the Drive Key from the Keychain's Master Key.
 ///
 /// # Errors
 ///
-/// Returns an error if the Head is malformed, the network is the in-memory store, the
-/// mountpoint is not an empty folder or already has something mounted on it, 0G cannot
-/// be reached, `mount_nfs` fails, or the server stops while mounted.
-pub fn mount(head: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
-    let head = head_codec::decode(head)?;
-    ensure!(
-        network != Network::Memory,
-        "the in-memory store does not outlive `seed`, so there is nothing to mount; \
-         seed to a 0G network instead"
-    );
-    let tag = drive_tag(&head);
+/// Returns an error if the name is not valid, the mountpoint is not an empty folder or
+/// already has something mounted on it, the user is not signed in, has no such Drive or
+/// none of its content yet, 0G cannot be reached, `mount_nfs` fails, or the server stops
+/// while mounted.
+pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
+    drives::check_name(name)?;
+    // Check the mountpoint first: it needs nothing from the network.
     let mountpoint = match mountpoint {
         Some(path) => path,
-        None => default_mountpoint(&tag)?,
+        None => default_mountpoint(name)?,
     };
     let mountpoint = prepare_mountpoint(&mountpoint)?;
+
+    let target = drives::open_signed_in(network, name)?;
+    let head = drives::seeded_head(&target)?;
+    let tag = drive_tag(&target.drive);
 
     raise_open_file_limit();
     let store = storage_backend::connect(network, Access::Read)?;
@@ -54,13 +59,18 @@ pub fn mount(head: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         cache_bytes: read_cache_capacity(total_ram()?),
         ..ReaderConfig::default()
     };
-    let reader = Arc::new(DriveReader::new(Arc::new(store), &head, config));
+    let reader = Arc::new(DriveReader::new(
+        Arc::new(store),
+        &target.drive,
+        head,
+        config,
+    ));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the NFS server runtime")?;
-    let served = runtime.block_on(serve(Arc::clone(&reader), &tag, &mountpoint));
+    let served = runtime.block_on(serve(Arc::clone(&reader), name, &tag, &mountpoint));
     // Shut the server down before the reader goes: the 0G backend owns a runtime of its
     // own, which must not be dropped from inside this one.
     drop(runtime);
@@ -68,8 +78,14 @@ pub fn mount(head: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
     served
 }
 
-/// Serves the Drive, mounts it, and waits until it is unmounted.
-async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) -> Result<()> {
+/// Serves the Drive, mounts it, and waits until it is unmounted. `tag` names its NFS
+/// export.
+async fn serve(
+    reader: Arc<DriveReader<ZeroGStorage>>,
+    name: &str,
+    tag: &str,
+    mountpoint: &Path,
+) -> Result<()> {
     let export = mount::export_name(tag);
     let source = mount::source(&export);
     // Loopback only: nothing off this Mac can reach the server, and the firewall does
@@ -86,7 +102,7 @@ async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) 
         return Err(e).with_context(|| format!("mounting the Drive at {}", mountpoint.display()));
     }
     eprintln!(
-        "slashfs: mounted Drive {tag} read-only at {}. Unmount with `slashfs unmount` or Ctrl-C.",
+        "slashfs: mounted Drive {name:?} read-only at {}. Unmount with `slashfs unmount` or Ctrl-C.",
         mountpoint.display()
     );
 
@@ -100,7 +116,7 @@ async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) 
             _ = poll.tick() => {
                 let still = mount::mounted_at(mountpoint).context("reading the mount table")?;
                 if still.is_none_or(|m| m.source != source) {
-                    eprintln!("slashfs: Drive {tag} unmounted from {}", mountpoint.display());
+                    eprintln!("slashfs: Drive {name:?} unmounted from {}", mountpoint.display());
                     return Ok(());
                 }
             }
@@ -179,19 +195,17 @@ fn unmount_patiently(mountpoint: &Path, force: bool) -> std::io::Result<()> {
     }
 }
 
-/// A short, non-secret name for a Drive: the first 4 bytes of its Drive ID, in hex. The
-/// Drive ID is already public in every Pack's 0G tag (SPEC §8).
-fn drive_tag(head: &Head) -> String {
-    head.drive_id[..4]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// A short, non-secret name for a Drive's NFS export: the first 4 bytes of its Drive ID,
+/// in hex. The Drive ID is already public in every Pack's 0G tag (SPEC §8), while its name
+/// is not.
+fn drive_tag(drive: &Drive) -> String {
+    drive.id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `~/slashfs/<tag>`; `/Volumes` would need root (SPEC §10).
-fn default_mountpoint(tag: &str) -> Result<PathBuf> {
+/// `~/slashfs/<Drive name>`; `/Volumes` would need root (SPEC §10).
+fn default_mountpoint(name: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set; pass a mountpoint")?;
-    Ok(PathBuf::from(home).join("slashfs").join(tag))
+    Ok(PathBuf::from(home).join("slashfs").join(name))
 }
 
 /// Creates the mountpoint if needed and checks it is an empty folder with nothing
@@ -295,7 +309,7 @@ mod tests {
     #[test]
     fn a_missing_mountpoint_is_created() {
         let parent = tempfile::tempdir().unwrap();
-        let wanted = parent.path().join("slashfs").join("ab12cd34");
+        let wanted = parent.path().join("slashfs").join("Drive");
 
         let prepared = prepare_mountpoint(&wanted).expect("prepare");
 
@@ -305,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_mountpoint_holding_only_a_finder_ds_store_counts_as_empty() {
-        // Finder leaves one in ~/slashfs/<tag> if it shows the folder while nothing is
+        // Finder leaves one in ~/slashfs/<name> if it shows the folder while nothing is
         // mounted; that must not block the next mount.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".DS_Store"), b"finder").unwrap();

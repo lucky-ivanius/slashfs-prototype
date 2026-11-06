@@ -12,9 +12,14 @@ pub enum Error {
     Encrypt,
 
     /// A Chunk or Manifest node failed to decrypt: it was truncated or a byte changed
-    /// (ADR-0002). This is the clear error the acceptance criteria require.
+    /// (ADR-0002). This is the clear error the acceptance criteria require. A wrapped
+    /// Drive Key fails the same way when the Master Key is the wrong one.
     #[error("decryption failed: ciphertext was truncated or tampered with")]
     Decrypt,
+
+    /// Text the user entered as a Recovery Phrase does not spell a Master Key.
+    #[error("that is not a valid Recovery Phrase: {0}")]
+    RecoveryPhrase(String),
 
     /// A Manifest node could not be (de)serialized.
     #[error("manifest node is malformed")]

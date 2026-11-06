@@ -1,0 +1,253 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { call, createDrive, driveId, head, wrappedKey } from "../test/drives.ts";
+import { bearer, withClerkJwks } from "../test/sign-in.ts";
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "fetch",
+    withClerkJwks(() => Promise.reject(new Error("the Drive routes call nothing else"))),
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+let users = 0;
+/** A Clerk user no other test has used, so each test starts with no Drives. */
+async function newUser(): Promise<string> {
+  users += 1;
+  return bearer(`user_drives${users}`);
+}
+
+describe("POST /v1/drives", () => {
+  it("creates a Drive with no Head, which then lists for its owner", async () => {
+    const alice = await newUser();
+
+    const created = await call("POST", "/v1/drives", {
+      authorization: alice,
+      body: { driveId: driveId(1), wrappedKey: wrappedKey(1) },
+    });
+
+    expect(created.status).toBe(201);
+    expect(await created.json()).toEqual({
+      driveId: driveId(1),
+      wrappedKey: wrappedKey(1),
+      head: null,
+    });
+    const listed = await call("GET", "/v1/drives", { authorization: alice });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({
+      userId: `user_drives${users}`,
+      drives: [{ driveId: driveId(1), wrappedKey: wrappedKey(1), head: null }],
+    });
+  });
+
+  it("treats a retry with the same body as done, and keeps one Drive", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(2), wrappedKey(2));
+
+    const retried = await call("POST", "/v1/drives", {
+      authorization: alice,
+      body: { driveId: driveId(2), wrappedKey: wrappedKey(2) },
+    });
+
+    expect(retried.status).toBe(200);
+    const listed = (await (await call("GET", "/v1/drives", { authorization: alice })).json()) as {
+      drives: unknown[];
+    };
+    expect(listed.drives).toHaveLength(1);
+  });
+
+  it("refuses an ID that is already taken, and leaves that Drive as it was", async () => {
+    const alice = await newUser();
+    const bob = await newUser();
+    await createDrive(alice, driveId(3), wrappedKey(3));
+
+    const response = await call("POST", "/v1/drives", {
+      authorization: bob,
+      body: { driveId: driveId(3), wrappedKey: wrappedKey(4) },
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "drive_exists" });
+    expect(await (await call("GET", "/v1/drives", { authorization: bob })).json()).toMatchObject({
+      drives: [],
+    });
+    expect(
+      await (await call("GET", `/v1/drives/${driveId(3)}`, { authorization: alice })).json(),
+    ).toMatchObject({ wrappedKey: wrappedKey(3) });
+  });
+
+  it("refuses the owner's own ID with another key, and still lists their Drive", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(4), wrappedKey(4));
+
+    const response = await call("POST", "/v1/drives", {
+      authorization: alice,
+      body: { driveId: driveId(4), wrappedKey: wrappedKey(5) },
+    });
+
+    expect(response.status).toBe(409);
+    const listed = (await (await call("GET", "/v1/drives", { authorization: alice })).json()) as {
+      drives: unknown[];
+    };
+    expect(listed.drives).toEqual([{ driveId: driveId(4), wrappedKey: wrappedKey(4), head: null }]);
+  });
+
+  it("lists each user's Drives apart", async () => {
+    const alice = await newUser();
+    const bob = await newUser();
+    await createDrive(alice, driveId(5));
+    await createDrive(alice, driveId(6));
+    await createDrive(bob, driveId(7));
+
+    const listed = (await (await call("GET", "/v1/drives", { authorization: alice })).json()) as {
+      drives: { driveId: string }[];
+    };
+
+    expect(listed.drives.map((d) => d.driveId)).toEqual([driveId(5), driveId(6)]);
+  });
+
+  it.each([
+    ["no driveId", { wrappedKey: wrappedKey(1) }],
+    ["a short driveId", { driveId: "0x1234", wrappedKey: wrappedKey(1) }],
+    ["no wrappedKey", { driveId: driveId(8) }],
+    [
+      "a wrappedKey too short to hold a key",
+      { driveId: driveId(8), wrappedKey: `0x${"ab".repeat(71)}` },
+    ],
+    ["a wrappedKey over 512 bytes", { driveId: driveId(8), wrappedKey: `0x${"ab".repeat(513)}` }],
+    ["a wrappedKey that is not hex", { driveId: driveId(8), wrappedKey: `0x${"zz".repeat(96)}` }],
+  ])("refuses a body with %s", async (_, body) => {
+    const response = await call("POST", "/v1/drives", { authorization: await newUser(), body });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "bad_request" });
+  });
+});
+
+describe("PUT /v1/drives/:driveId/head", () => {
+  function moveHead(authorization: string, id: string, body: unknown): Promise<Response> {
+    return call("PUT", `/v1/drives/${id}/head`, { authorization, body });
+  }
+
+  it("moves the Head from none to the first Commit, then on from there", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(10));
+
+    const first = await moveHead(alice, driveId(10), { expected: null, head: head(41) });
+    const second = await moveHead(alice, driveId(10), { expected: head(41), head: head(42) });
+
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ head: head(41) });
+    expect(second.status).toBe(200);
+    const drive = await call("GET", `/v1/drives/${driveId(10)}`, { authorization: alice });
+    expect(await drive.json()).toEqual({
+      driveId: driveId(10),
+      wrappedKey: wrappedKey(1),
+      head: head(42),
+    });
+  });
+
+  it("rejects an update based on an outdated Head, names the current one, and changes nothing", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(11));
+    await moveHead(alice, driveId(11), { expected: null, head: head(50) });
+    await moveHead(alice, driveId(11), { expected: head(50), head: head(51) });
+
+    // A writer that started from Head 50 lost the race to the Commit that made Head 51.
+    const stale = await moveHead(alice, driveId(11), { expected: head(50), head: head(52) });
+
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: "head_moved", head: head(51) });
+    const drive = await call("GET", `/v1/drives/${driveId(11)}`, { authorization: alice });
+    expect(await drive.json()).toMatchObject({ head: head(51) });
+  });
+
+  it("rejects a first Commit when another already moved the Head", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(12));
+    await moveHead(alice, driveId(12), { expected: null, head: head(60) });
+
+    const stale = await moveHead(alice, driveId(12), { expected: null, head: head(61) });
+
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: "head_moved", head: head(60) });
+  });
+
+  it("lets only one of two Commits from the same Head through", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(13));
+
+    const racing = await Promise.all(
+      [70, 71].map((txSeq) => moveHead(alice, driveId(13), { expected: null, head: head(txSeq) })),
+    );
+
+    expect(racing.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 409]);
+  });
+
+  it.each([
+    ["no expected Head", { head: head(1) }],
+    ["no new Head", { expected: null }],
+    ["a negative txSeq", { expected: null, head: head(-1) }],
+    ["a zero length", { expected: null, head: head(1, 0, 0) }],
+    ["a fractional offset", { expected: null, head: head(1, 0.5) }],
+  ])("refuses a body with %s", async (_, body) => {
+    const alice = await newUser();
+    const id = driveId(1000 + users);
+    await createDrive(alice, id);
+
+    const response = await moveHead(alice, id, body);
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "bad_request" });
+  });
+});
+
+describe("a Drive another user owns", () => {
+  it("can't be read or have its Head moved, and answers like a Drive that doesn't exist", async () => {
+    const alice = await newUser();
+    const bob = await newUser();
+    await createDrive(alice, driveId(20));
+    await call("PUT", `/v1/drives/${driveId(20)}/head`, {
+      authorization: alice,
+      body: { expected: null, head: head(80) },
+    });
+
+    const read = await call("GET", `/v1/drives/${driveId(20)}`, { authorization: bob });
+    const moved = await call("PUT", `/v1/drives/${driveId(20)}/head`, {
+      authorization: bob,
+      body: { expected: head(80), head: head(81) },
+    });
+    const missing = await call("GET", `/v1/drives/${driveId(21)}`, { authorization: bob });
+
+    expect(read.status).toBe(404);
+    expect(moved.status).toBe(404);
+    const refusal = await read.json();
+    // Word for word what a Drive that doesn't exist gets, but for its ID.
+    const absent = (await missing.json()) as { message: string };
+    expect(refusal).toEqual({
+      error: "drive_not_found",
+      message: absent.message.replace(driveId(21), driveId(20)),
+    });
+    expect(await moved.json()).not.toHaveProperty("head");
+    const own = await call("GET", `/v1/drives/${driveId(20)}`, { authorization: alice });
+    expect(await own.json()).toMatchObject({ head: head(80) });
+  });
+});
+
+describe("the Drive routes without a sign-in", () => {
+  it.each([
+    ["POST", "/v1/drives"],
+    ["GET", "/v1/drives"],
+    ["GET", `/v1/drives/${driveId(30)}`],
+    ["PUT", `/v1/drives/${driveId(30)}/head`],
+  ])("%s %s refuses the call", async (method, path) => {
+    const response = await call(method, path, { body: method === "GET" ? undefined : {} });
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: "not_signed_in" });
+  });
+});

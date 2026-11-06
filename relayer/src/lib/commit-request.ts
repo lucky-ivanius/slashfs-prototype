@@ -11,9 +11,10 @@
  * ```
  */
 
-import { type Hex, isHex } from "viem";
+import type { Hex } from "viem";
 
-import { RelayerError } from "./errors.ts";
+import { parseDriveId } from "./drive-request.ts";
+import { badRequest, isBytes32, isObject } from "./validate.ts";
 
 /** Bytes per 0G sector, the unit the Flow contract charges for (SPEC §7). */
 export const SECTOR_BYTES = 256n;
@@ -51,16 +52,13 @@ export function parseCommitRequest(body: unknown): CommitRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
   }
-  const driveId = body.driveId;
-  if (!isBytes32(driveId)) {
-    throw badRequest("driveId must be 32 bytes of 0x-prefixed hex");
-  }
+  const driveId = parseDriveId(body.driveId);
   const packs = body.packs;
   if (!Array.isArray(packs) || packs.length === 0 || packs.length > MAX_PACKS_PER_COMMIT) {
     throw badRequest(`packs must list 1 to ${MAX_PACKS_PER_COMMIT} Packs`);
   }
   return {
-    driveId: driveId.toLowerCase() as Hex,
+    driveId,
     packs: packs.map((pack, i) => parsePack(pack, i)),
   };
 }
@@ -112,16 +110,4 @@ export function packSectors(pack: PackSubmission): bigint {
  */
 export function chargedBytes(request: CommitRequest): bigint {
   return request.packs.reduce((sum, pack) => sum + packSectors(pack) * SECTOR_BYTES, 0n);
-}
-
-function badRequest(message: string): RelayerError {
-  return new RelayerError(400, "bad_request", message);
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isBytes32(value: unknown): value is Hex {
-  return typeof value === "string" && value.length === 66 && isHex(value, { strict: true });
 }
