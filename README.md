@@ -1,5 +1,5 @@
 <div align="center">
-  <img height="120x" src="assets/wordmark.svg" />
+  <img height="120x" src="assets/logo.svg" />
 
   <p>
     <a href="https://slashfs.com"><img alt="Website" src="https://img.shields.io/badge/website-slashfs.com-blue" /></a>
