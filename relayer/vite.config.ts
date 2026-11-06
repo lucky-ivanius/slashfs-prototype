@@ -53,5 +53,8 @@ export default defineConfig({
   },
   test: {
     include: ["src/**/*.test.ts"],
+    // Each test file's first request loads the whole Worker bundle. On CI, with the files
+    // running in parallel, that alone took 3 to 5 s, past Vitest's 5 s default.
+    testTimeout: 20_000,
   },
 });
