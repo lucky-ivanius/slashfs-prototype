@@ -1,43 +1,44 @@
 //! The `slashfs` command-line client (SPEC §4.1).
 //!
-//! Issue #5 adds the first end-to-end path through the engine, with no mount yet:
-//!
-//! - `slashfs seed <dir>` chunks, encrypts, Packs and commits a local folder as one Drive,
-//!   then reads every file back to prove the round-trip, and prints the Drive's Head.
-//! - `slashfs cat <head> <path>` reads a file back from the Drive and writes it to stdout.
-//!
-//! The Head lives in a local dev setting (it is printed, then passed back in) until the
-//! Relayer stores it (a later issue). Drive *content* never touches local disk (SPEC §1):
-//! the source directory is only ever read, and `cat` output goes to stdout.
-//!
-//! Issue #6 adds the read-only mount:
-//!
-//! - `slashfs mount <head> [mountpoint]` mounts the Drive read-only over loopback NFS and
-//!   serves it until it is unmounted. Files stream from 0G as they are read.
-//! - `slashfs unmount [mountpoint]` unmounts it.
-//!
-//! Issue #7 moves payment to the Relayer:
-//!
 //! - `slashfs login` signs in with Clerk in the browser and keeps the session in the macOS
-//!   Keychain. `seed` then needs no wallet or private key; the Relayer pays (SPEC §4.2).
+//!   Keychain. Every other command except `unmount` needs it (SPEC §4.2).
+//! - `slashfs init [name]` sets slashfs up on this Mac and makes a Drive. The first time,
+//!   it creates the Master Key, keeps it in the Keychain, and shows it once as a 24-word
+//!   Recovery Phrase. The Drive's Key, wrapped under the Master Key, goes to the Drive's
+//!   Durable Object on the Relayer.
+//! - `slashfs recover` puts the Master Key back on a Mac from the Recovery Phrase.
+//! - `slashfs seed <drive> <dir>` commits a local folder as the whole content of a Drive,
+//!   reads every file back to prove the round-trip, and moves the Drive's Head.
+//! - `slashfs cat <drive> <path>` reads a file back from a Drive and writes it to stdout.
+//! - `slashfs mount <drive> [mountpoint]` mounts a Drive read-only over loopback NFS and
+//!   serves it until it is unmounted. `slashfs unmount [mountpoint]` unmounts it.
 //!
-//! Every command defaults to 0G Galileo, so `cat` and `mount` can read a Drive in a
-//! separate run from the `seed` that made it. See [`storage_backend`] for the networks and
-//! the services each one uses.
+//! Drives are named: the Head comes from the Relayer and the keys from the Keychain
+//! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
+//! ever read, and `cat` output goes to stdout.
+//!
+//! Every command defaults to 0G Galileo. See [`storage_backend`] for the networks and the
+//! services each one uses.
 
-mod head_codec;
+mod drives;
+mod keys;
 mod mount_cmd;
 mod sign_in;
 mod source_walk;
 mod storage_backend;
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
+use slashfs_core::relayer::RelayerError;
+use slashfs_core::{Head, SourceDir, Storage};
 
-use storage_backend::{Access, Network};
+use drives::DriveDirectory;
+use keys::MasterKeyStore;
+use storage_backend::{Access, Network, Services};
 
 /// slashfs: a zero-disk virtual drive backed by 0G Storage.
 #[derive(Parser)]
@@ -59,26 +60,53 @@ enum Command {
         network: Network,
     },
 
-    /// Commit a local folder as one Drive, verify the round-trip, and print its Head.
+    /// Set slashfs up on this Mac, and make a Drive.
+    ///
+    /// The first time, this creates your Master Key, keeps it in the macOS Keychain, and
+    /// shows it once as a 24-word Recovery Phrase. Later runs make more Drives with the
+    /// same Master Key.
+    Init {
+        /// The new Drive's name. It is only ever stored encrypted.
+        #[arg(default_value = drives::DEFAULT_DRIVE_NAME)]
+        name: String,
+
+        /// The network to make the Drive on.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
+    },
+
+    /// Put your Master Key on this Mac from your Recovery Phrase.
+    ///
+    /// Use it on a new Mac, or if this Mac's Keychain lost the Master Key. The phrase is
+    /// read from the terminal without being shown, or from stdin if that is not a terminal.
+    Recover {
+        /// The network your Drives are on.
+        #[arg(long, value_enum, default_value_t = Network::Galileo)]
+        network: Network,
+    },
+
+    /// Commit a local folder as the whole content of a Drive, and verify the round-trip.
     Seed {
+        /// The Drive's name.
+        drive: String,
+
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
 
-        /// Where to commit the Drive. 0G networks need `slashfs login` first; the Relayer
-        /// pays.
+        /// The network the Drive is on. The Relayer pays.
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
     },
 
     /// Read a file back from a Drive and write it to stdout.
     Cat {
-        /// The Head printed by `seed`.
-        head: String,
+        /// The Drive's name.
+        drive: String,
 
         /// Slash-separated path of the file within the Drive.
         path: String,
 
-        /// The network the Drive was seeded to.
+        /// The network the Drive is on.
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
     },
@@ -88,14 +116,14 @@ enum Command {
     /// Runs in the foreground. Unmount with `slashfs unmount` from another terminal, by
     /// ejecting the Drive in Finder, or with Ctrl-C here.
     Mount {
-        /// The Head printed by `seed`.
-        head: String,
+        /// The Drive's name.
+        drive: String,
 
         /// An empty folder to mount the Drive on. Created if missing. Defaults to
-        /// `~/slashfs/<first 8 hex digits of the Drive ID>`.
+        /// `~/slashfs/<Drive name>`.
         mountpoint: Option<PathBuf>,
 
-        /// The network the Drive was seeded to.
+        /// The network the Drive is on.
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
     },
@@ -116,19 +144,25 @@ fn main() -> ExitCode {
     match cli.command {
         None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
         Some(Command::Login { network }) => run(|| cmd_login(network)),
-        Some(Command::Seed { dir, network }) => run(|| cmd_seed(&dir, network)),
+        Some(Command::Init { name, network }) => run(|| cmd_init(&name, network)),
+        Some(Command::Recover { network }) => run(|| cmd_recover(network)),
+        Some(Command::Seed {
+            drive,
+            dir,
+            network,
+        }) => run(|| cmd_seed(&drive, &dir, network)),
         Some(Command::Cat {
-            head,
+            drive,
             path,
             network,
-        }) => run(|| cmd_cat(&head, &path, network)),
+        }) => run(|| cmd_cat(&drive, &path, network)),
         Some(Command::Mount {
-            head,
+            drive,
             mountpoint,
             network,
         }) => run(|| {
             init_logging();
-            mount_cmd::mount(&head, mountpoint, network)
+            mount_cmd::mount(&drive, mountpoint, network)
         }),
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
@@ -157,7 +191,7 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
 }
 
 fn cmd_login(network: Network) -> anyhow::Result<()> {
-    let services = storage_backend::Services::for_network(network)?;
+    let services = Services::for_network(network)?;
     sign_in::login(&services.clerk, &sign_in::Keychain, |url| {
         eprintln!(
             "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
@@ -168,68 +202,282 @@ fn cmd_login(network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {
-    let (head, files) = seed_dir(dir, network, &sign_in::Keychain)?;
-
-    println!("{}", head_codec::encode(&head));
-    let hint = match network {
-        Network::Memory => {
-            "The in-memory store is gone once this process exits, so this Head cannot be \
-             read from another run."
-        }
-        Network::Galileo | Network::Mainnet => {
-            "Read a file back with `slashfs cat <head> <path>`. The Head holds the Drive Key, \
-             so keep it private."
-        }
-    };
+fn cmd_init(name: &str, network: Network) -> anyhow::Result<()> {
+    drives::check_name(name)?;
+    let (directory, keys) = drives::signed_in(network)?;
+    let made = drives::init(&directory, &keys, name)?;
+    if let Some(phrase) = &made.recovery_phrase {
+        show_recovery_phrase(phrase);
+    }
+    let name = &made.drive.name;
     eprintln!(
-        "slashfs: seeded and verified {files} file(s) on {}. {hint}",
-        network.label()
+        "slashfs: made Drive {name:?} on {}. Fill it with `slashfs seed {} <folder>`.",
+        network.label(),
+        drives::shell_word(name)
     );
     Ok(())
 }
 
-/// What `seed` does before it prints anything: reads `dir`, commits it as one Drive (signed
-/// in with the session in `sessions` on a 0G network), and reads every file back to check
-/// the round-trip. Returns the Drive's Head and how many files it holds.
-fn seed_dir(
-    dir: &std::path::Path,
-    network: Network,
-    sessions: &dyn sign_in::SessionStore,
-) -> anyhow::Result<(slashfs_core::Head, usize)> {
-    let source = source_walk::read_dir(dir)?;
-    let files = source_walk::file_count(&source);
-
-    let store = storage_backend::connect(network, Access::Write(sessions))?;
+/// Shows the Recovery Phrase, numbered, on stdout, and what it is for on stderr.
+fn show_recovery_phrase(phrase: &str) {
     eprintln!(
-        "slashfs: committing {files} file(s) to {}...",
-        network.label()
+        "slashfs: this is your Recovery Phrase. Write it down and keep it somewhere safe. It is \
+         the only way to open your Drives on another Mac, or on this one if its Keychain loses \
+         your Master Key. slashfs will not show it again.\n"
     );
-    let head = slashfs_core::seed(&store, &source, None)?;
-
-    // Prove the first promise of the issue: every file reads back byte-identical.
-    eprintln!("slashfs: reading every file back to verify...");
-    source_walk::verify_round_trip(&store, &head, &source)?;
-    Ok((head, files))
+    let words: Vec<&str> = phrase.split(' ').collect();
+    let mut out = std::io::stdout().lock();
+    for row in words.chunks(4).enumerate() {
+        let (r, chunk) = row;
+        let line: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, word)| format!("{:>2}. {word:<10}", r * 4 + i + 1))
+            .collect();
+        // A closed stdout only loses the copy the user was about to see; nothing to undo.
+        let _ = writeln!(out, "  {}", line.join(" ").trim_end());
+    }
+    let _ = writeln!(out);
 }
 
-fn cmd_cat(head: &str, path: &str, network: Network) -> anyhow::Result<()> {
-    let bytes = cat_file(head, path, network)?;
+fn cmd_recover(network: Network) -> anyhow::Result<()> {
+    let (directory, keys) = drives::signed_in(network)?;
+    let phrase = read_recovery_phrase()?;
+    let names = drives::recover(&directory, &keys, &phrase)?;
+    let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+    eprintln!(
+        "slashfs: your Master Key is on this Mac now. It opens {}.",
+        names.join(", ")
+    );
+    Ok(())
+}
+
+/// Reads the Recovery Phrase without echoing it, or from stdin if it is not a terminal.
+fn read_recovery_phrase() -> anyhow::Result<String> {
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password("Recovery Phrase (24 words, not shown as you type): ")
+            .context("reading the Recovery Phrase");
+    }
+    let mut phrase = String::new();
+    std::io::stdin()
+        .read_to_string(&mut phrase)
+        .context("reading the Recovery Phrase from stdin")?;
+    Ok(phrase)
+}
+
+fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
+    drives::check_name(name)?;
+    let source = source_walk::read_dir(dir)?;
+    let (directory, keys) = drives::signed_in(network)?;
+    let store = storage_backend::connect(network, Access::Write(&sign_in::Keychain))?;
+
+    seed_into(&store, &directory, &keys, name, &source)?;
+
+    eprintln!(
+        "slashfs: seeded and verified {} file(s) in Drive {name:?} on {}. Mount it with \
+         `slashfs mount {}`.",
+        source_walk::file_count(&source),
+        network.label(),
+        drives::shell_word(name)
+    );
+    Ok(())
+}
+
+/// What `seed` does once it is connected: commits `source` as the whole content of the
+/// Drive called `name`, reads every file back to check the round-trip, then moves the
+/// Drive's Head from the Head it started from. Returns the new Head.
+fn seed_into<S: Storage>(
+    store: &S,
+    directory: &dyn DriveDirectory,
+    keys: &dyn MasterKeyStore,
+    name: &str,
+    source: &SourceDir,
+) -> anyhow::Result<Head> {
+    let target = drives::open(directory, keys, name)?;
+    eprintln!(
+        "slashfs: committing {} file(s) to Drive {name:?}...",
+        source_walk::file_count(source)
+    );
+    let head = slashfs_core::seed(store, &target.drive, source, target.head)?;
+
+    // Every file reads back byte-identical before the Commit becomes the Drive's Head.
+    eprintln!("slashfs: reading every file back to verify...");
+    source_walk::verify_round_trip(store, &target.drive, head, source)?;
+
+    directory
+        .move_head(&target.drive.id, target.head, head)
+        .map_err(|e| match e.downcast_ref::<RelayerError>() {
+            Some(RelayerError::HeadMoved { .. }) => anyhow!(
+                "Drive {name:?} changed while this seed ran: another Commit moved its Head \
+                 first, so this one is not part of the Drive. Run `slashfs seed` again."
+            ),
+            _ => e.context(format!("moving the Head of Drive {name:?}")),
+        })?;
+    Ok(head)
+}
+
+fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
+    let target = drives::open_signed_in(network, name)?;
+    let head = drives::seeded_head(&target)?;
+    let store = storage_backend::connect(network, Access::Read)?;
+    let bytes = slashfs_core::cat(&store, &target.drive, head, path)?;
+
     let mut out = std::io::stdout().lock();
     out.write_all(&bytes)?;
     out.flush()?;
     Ok(())
 }
 
-/// What `cat` does before it writes to stdout: reads the file at `path` from the Drive the
-/// encoded `head` names.
-fn cat_file(head: &str, path: &str, network: Network) -> anyhow::Result<Vec<u8>> {
-    let head = head_codec::decode(head)?;
-    anyhow::ensure!(
-        network != Network::Memory,
-        "the in-memory store does not outlive `seed`, so there is nothing to read; \
-         seed to a 0G network instead"
-    );
-    let store = storage_backend::connect(network, Access::Read)?;
-    Ok(slashfs_core::cat(&store, &head, path)?)
+#[cfg(test)]
+mod tests {
+    use slashfs_core::manifest::Location;
+    use slashfs_core::storage::TxSeq;
+    use slashfs_core::storage::fake::FakeStorage;
+
+    use super::*;
+    use crate::drives::testing::{FakeDirectory, MemoryKeys};
+
+    fn folder(files: &[(&str, &[u8])]) -> SourceDir {
+        let mut dir = SourceDir::new();
+        for (name, bytes) in files {
+            dir.insert_file(*name, bytes.to_vec());
+        }
+        dir
+    }
+
+    #[test]
+    fn after_init_and_seed_the_drive_opens_by_name_alone() {
+        let (store, directory, keys) = (
+            FakeStorage::new(),
+            FakeDirectory::default(),
+            MemoryKeys::default(),
+        );
+        drives::init(&directory, &keys, "Drive").unwrap();
+
+        let head = seed_into(
+            &store,
+            &directory,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"hello")]),
+        )
+        .unwrap();
+
+        // What `mount` and `cat` do: the Head from the Relayer, the keys from the Keychain.
+        let opened = drives::open(&directory, &keys, "Drive").unwrap();
+        assert_eq!(opened.head, Some(head));
+        let read = slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap();
+        assert_eq!(read, b"hello");
+    }
+
+    #[test]
+    fn a_second_seed_moves_the_head_on_from_the_first() {
+        let (store, directory, keys) = (
+            FakeStorage::new(),
+            FakeDirectory::default(),
+            MemoryKeys::default(),
+        );
+        drives::init(&directory, &keys, "Drive").unwrap();
+        let first = seed_into(
+            &store,
+            &directory,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"one")]),
+        )
+        .unwrap();
+
+        let second = seed_into(
+            &store,
+            &directory,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"two")]),
+        )
+        .unwrap();
+
+        assert_ne!(second, first);
+        let opened = drives::open(&directory, &keys, "Drive").unwrap();
+        assert_eq!(opened.head, Some(second));
+        assert_eq!(
+            slashfs_core::cat(&store, &opened.drive, second, "a.txt").unwrap(),
+            b"two"
+        );
+    }
+
+    /// The Relayer as a seed sees it when another Commit moves the Head to `winner` right
+    /// after the seed reads it.
+    struct RacedDirectory<'a> {
+        inner: &'a FakeDirectory,
+        winner: Head,
+    }
+
+    impl DriveDirectory for RacedDirectory<'_> {
+        fn list(&self) -> anyhow::Result<slashfs_core::relayer::DriveListing> {
+            let listed = self.inner.list()?;
+            for drive in &listed.drives {
+                self.inner
+                    .move_behind_the_clients_back(&drive.drive_id, self.winner);
+            }
+            Ok(listed)
+        }
+
+        fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> anyhow::Result<()> {
+            self.inner.create(drive_id, wrapped_key)
+        }
+
+        fn move_head(
+            &self,
+            drive_id: &[u8; 32],
+            expected: Option<Head>,
+            head: Head,
+        ) -> anyhow::Result<()> {
+            self.inner.move_head(drive_id, expected, head)
+        }
+    }
+
+    #[test]
+    fn a_seed_that_another_commit_beat_to_the_head_is_refused_and_leaves_the_winner() {
+        let (store, directory, keys) = (
+            FakeStorage::new(),
+            FakeDirectory::default(),
+            MemoryKeys::default(),
+        );
+        drives::init(&directory, &keys, "Drive").unwrap();
+        seed_into(
+            &store,
+            &directory,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"one")]),
+        )
+        .unwrap();
+        let winner = Head {
+            root: Location {
+                tx_seq: TxSeq(999),
+                offset: 0,
+                length: 120,
+            },
+        };
+        let raced = RacedDirectory {
+            inner: &directory,
+            winner,
+        };
+
+        let err = seed_into(
+            &store,
+            &raced,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"two")]),
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("another Commit moved its Head"),
+            "{err:#}"
+        );
+        let opened = drives::open(&directory, &keys, "Drive").unwrap();
+        assert_eq!(opened.head, Some(winner));
+    }
 }

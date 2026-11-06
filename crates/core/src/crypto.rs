@@ -11,8 +11,12 @@
 //! ID within a Drive and dedup within the Drive works (ADR-0002). Encryption is
 //! XChaCha20-Poly1305 with a fresh random 24-byte nonce, which is authenticated: a
 //! single flipped byte makes decryption fail rather than return garbage.
+//!
+//! Above the Drive Keys sits the user's [`MasterKey`], shown once as a 24-word BIP39
+//! Recovery Phrase. It wraps each Drive Key, together with the Drive's name, for the
+//! Drive's Durable Object (SPEC §5.1, ADR-0009).
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand::RngCore;
@@ -37,10 +41,147 @@ const INFO_CHUNK_ID: &[u8] = b"slashfs/v1/chunk-id";
 const INFO_CHUNK_ENC: &[u8] = b"slashfs/v1/chunk-encryption";
 const INFO_MANIFEST_ENC: &[u8] = b"slashfs/v1/manifest-encryption";
 
+/// HKDF `info` for the key, derived from the Master Key, that wraps Drive Keys.
+const INFO_DRIVE_KEY_WRAP: &[u8] = b"slashfs/v1/drive-key-wrap";
+
+/// How many words a Recovery Phrase has: BIP39 for 256 bits (SPEC §5.1).
+pub const RECOVERY_PHRASE_WORDS: usize = 24;
+
+/// The user's 256-bit Master Key, which wraps every one of their Drive Keys (SPEC §5.1).
+///
+/// It never leaves the user's Macs. It is shown to the user once as a Recovery Phrase and
+/// kept in the macOS Keychain. Its `Debug` output leaves the key out.
+pub struct MasterKey([u8; 32]);
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey(..)")
+    }
+}
+
+/// What a wrapped Drive Key holds: the Drive Key, and the Drive's name, which is sealed
+/// with it so it never reaches the Relayer in plaintext (SPEC §10, ADR-0009).
+pub struct UnwrappedDriveKey {
+    /// The Drive Key.
+    pub key: DriveKey,
+    /// The name the user gave the Drive.
+    pub name: String,
+}
+
+impl MasterKey {
+    /// Generates a fresh random Master Key.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Builds a Master Key from raw bytes, as kept in the Keychain.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw key bytes, for the Keychain.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    /// The key as its 24-word BIP39 Recovery Phrase, words separated by single spaces.
+    #[must_use]
+    pub fn recovery_phrase(&self) -> String {
+        bip39::Mnemonic::from_entropy(&self.0)
+            .expect("32 bytes is valid BIP39 entropy")
+            .to_string()
+    }
+
+    /// The Master Key a Recovery Phrase spells. Case and spacing do not matter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RecoveryPhrase`] if the phrase is not 24 BIP39 English words, or
+    /// its checksum does not match, which catches most typos.
+    pub fn from_recovery_phrase(phrase: &str) -> Result<Self> {
+        let words: Vec<String> = phrase.split_whitespace().map(str::to_lowercase).collect();
+        if words.len() != RECOVERY_PHRASE_WORDS {
+            return Err(Error::RecoveryPhrase(format!(
+                "it has {} words, but a Recovery Phrase has {RECOVERY_PHRASE_WORDS}",
+                words.len()
+            )));
+        }
+        let mnemonic =
+            bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &words.join(" "))
+                .map_err(|e| {
+                    Error::RecoveryPhrase(match e {
+                        bip39::Error::UnknownWord(i) => {
+                            format!(
+                                "word {} ({:?}) is not a Recovery Phrase word",
+                                i + 1,
+                                words[i]
+                            )
+                        }
+                        bip39::Error::InvalidChecksum => {
+                            "its words do not fit together; check each one for a typo".to_string()
+                        }
+                        other => other.to_string(),
+                    })
+                })?;
+        let (entropy, len) = mnemonic.to_entropy_array();
+        let bytes: [u8; 32] = entropy[..len]
+            .try_into()
+            .expect("24 words always hold 32 bytes");
+        Ok(Self(bytes))
+    }
+
+    /// Wraps a Drive Key, and the Drive's name, for the Drive's Durable Object.
+    ///
+    /// The result is bound to `drive_id`, so it only unwraps for that Drive: whoever holds
+    /// it can't pass one Drive's key off as another's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encrypt`] if the AEAD backend rejects the input.
+    pub fn wrap(&self, drive_id: &[u8; 32], key: &DriveKey, name: &str) -> Result<Vec<u8>> {
+        let mut plain = Vec::with_capacity(32 + name.len());
+        plain.extend_from_slice(&key.0);
+        plain.extend_from_slice(name.as_bytes());
+        seal_bound(&self.wrapping_key(), drive_id, &plain)
+    }
+
+    /// Unwraps what [`wrap`](Self::wrap) made for `drive_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decrypt`] if `wrapped` was made under another Master Key, for
+    /// another Drive, or has been changed.
+    pub fn unwrap(&self, drive_id: &[u8; 32], wrapped: &[u8]) -> Result<UnwrappedDriveKey> {
+        let plain = open_bound(&self.wrapping_key(), drive_id, wrapped)?;
+        let (key, name) = plain.split_at_checked(32).ok_or(Error::Decrypt)?;
+        Ok(UnwrappedDriveKey {
+            key: DriveKey(key.try_into().expect("split at 32")),
+            name: String::from_utf8(name.to_vec()).map_err(|_| Error::Decrypt)?,
+        })
+    }
+
+    fn wrapping_key(&self) -> Key {
+        Key::clone_from_slice(&derive(&self.0, INFO_DRIVE_KEY_WRAP))
+    }
+}
+
+/// HKDF-SHA256 of `secret`, expanded for one purpose.
+fn derive(secret: &[u8; 32], info: &[u8]) -> [u8; 32] {
+    let hkdf = Hkdf::<Sha256>::new(None, secret);
+    let mut out = [0u8; 32];
+    hkdf.expand(info, &mut out)
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    out
+}
+
 /// A Drive's 256-bit root key. Every other key is derived from it (SPEC §5.1).
 ///
-/// In the full product this is wrapped under the Master Key and stored in the Drive's
-/// Durable Object; for issue #5 it lives in the dev Head alongside the root reference.
+/// It is kept wrapped under the user's [`MasterKey`] in the Drive's Durable Object.
 #[derive(Clone)]
 pub struct DriveKey([u8; 32]);
 
@@ -53,24 +194,20 @@ impl DriveKey {
         Self(bytes)
     }
 
-    /// Builds a Drive Key from raw bytes (used when reloading a dev Head).
+    /// Builds a Drive Key from raw bytes.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Returns the raw key bytes, so the dev Head can carry them.
+    /// Returns the raw key bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
 
     fn derive(&self, info: &[u8]) -> [u8; 32] {
-        let hkdf = Hkdf::<Sha256>::new(None, &self.0);
-        let mut out = [0u8; 32];
-        hkdf.expand(info, &mut out)
-            .expect("32 bytes is a valid HKDF-SHA256 output length");
-        out
+        derive(&self.0, info)
     }
 
     /// Derives the cipher suite (Chunk IDs + encryption) for this Drive.
@@ -166,12 +303,27 @@ impl Cipher {
 
 /// Seals `plaintext` as `nonce || ciphertext_with_tag`.
 fn seal(key: &Key, plaintext: &[u8]) -> Result<Vec<u8>> {
+    seal_bound(key, &[], plaintext)
+}
+
+/// Opens a `nonce || ciphertext_with_tag` buffer.
+fn open(key: &Key, sealed: &[u8]) -> Result<Vec<u8>> {
+    open_bound(key, &[], sealed)
+}
+
+/// Seals `plaintext` like [`seal`], bound to `aad`: it only opens with the same `aad`.
+fn seal_bound(key: &Key, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key);
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| Error::Encrypt)?;
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce_bytes);
@@ -179,21 +331,25 @@ fn seal(key: &Key, plaintext: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Opens a `nonce || ciphertext_with_tag` buffer.
-fn open(key: &Key, sealed: &[u8]) -> Result<Vec<u8>> {
+/// Opens what [`seal_bound`] sealed with the same `aad`.
+fn open_bound(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
     if sealed.len() < NONCE_LEN {
         return Err(Error::Decrypt);
     }
     let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
-    let cipher = XChaCha20Poly1305::new(key);
-    let nonce = XNonce::from_slice(nonce_bytes);
-    cipher
-        .decrypt(nonce, ciphertext)
+    XChaCha20Poly1305::new(key)
+        .decrypt(
+            XNonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| Error::Decrypt)
 }
 
 /// Formats the first four bytes of a hash as hex, for `Debug` output.
-fn hex_prefix(bytes: &[u8]) -> String {
+pub(crate) fn hex_prefix(bytes: &[u8]) -> String {
     bytes
         .iter()
         .take(4)
@@ -272,6 +428,104 @@ mod tests {
         let sealed = cipher.seal_chunk(b"data").expect("seal");
         // Opening a Chunk with the Manifest key must fail: the subkeys differ.
         assert!(cipher.open_manifest(&sealed).is_err());
+    }
+
+    #[test]
+    fn a_master_key_is_shown_as_its_bip39_recovery_phrase() {
+        // The BIP39 reference vector for 256 bits of zeros.
+        let key = MasterKey::from_bytes([0; 32]);
+        let expected = format!("{}art", "abandon ".repeat(23));
+        assert_eq!(key.recovery_phrase(), expected);
+    }
+
+    #[test]
+    fn the_recovery_phrase_gives_back_the_same_master_key() {
+        let key = MasterKey::generate();
+        let phrase = key.recovery_phrase();
+
+        assert_eq!(phrase.split(' ').count(), 24);
+        let back = MasterKey::from_recovery_phrase(&phrase).expect("phrase");
+        assert_eq!(back.to_bytes(), key.to_bytes());
+    }
+
+    #[test]
+    fn a_recovery_phrase_may_be_typed_in_any_case_and_spacing() {
+        let typed = format!("  {}ART\n", "Abandon  ".repeat(23));
+        let key = MasterKey::from_recovery_phrase(&typed).expect("phrase");
+        assert_eq!(key.to_bytes(), [0; 32]);
+    }
+
+    #[test]
+    fn a_mistyped_recovery_phrase_is_refused() {
+        // The last word carries the checksum: "abandon" there does not match.
+        let typo = "abandon ".repeat(24);
+        assert!(matches!(
+            MasterKey::from_recovery_phrase(&typo),
+            Err(Error::RecoveryPhrase(_))
+        ));
+        let unknown = format!("{}notaword", "abandon ".repeat(23));
+        assert!(matches!(
+            MasterKey::from_recovery_phrase(&unknown),
+            Err(Error::RecoveryPhrase(_))
+        ));
+    }
+
+    #[test]
+    fn a_12_word_phrase_is_refused_because_master_keys_are_256_bits() {
+        let short = format!("{}about", "abandon ".repeat(11));
+        let err = MasterKey::from_recovery_phrase(&short)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("24"), "{err}");
+    }
+
+    #[test]
+    fn a_wrapped_drive_key_unwraps_to_the_key_and_the_drive_name() {
+        let master = MasterKey::generate();
+        let key = DriveKey::generate();
+
+        let wrapped = master.wrap(&[7; 32], &key, "Photos").expect("wrap");
+        let unwrapped = master.unwrap(&[7; 32], &wrapped).expect("unwrap");
+
+        assert_eq!(unwrapped.key.to_bytes(), key.to_bytes());
+        assert_eq!(unwrapped.name, "Photos");
+    }
+
+    #[test]
+    fn a_wrapped_drive_key_holds_neither_the_key_nor_the_name_in_plaintext() {
+        let master = MasterKey::generate();
+        let key = DriveKey::generate();
+
+        let wrapped = master.wrap(&[7; 32], &key, "Tax returns").expect("wrap");
+
+        let contains = |needle: &[u8]| wrapped.windows(needle.len()).any(|w| w == needle);
+        assert!(!contains(&key.to_bytes()));
+        assert!(!contains(b"Tax returns"));
+    }
+
+    #[test]
+    fn another_master_key_cannot_unwrap_a_drive_key() {
+        let wrapped = MasterKey::generate()
+            .wrap(&[7; 32], &DriveKey::generate(), "Drive")
+            .expect("wrap");
+
+        let other = MasterKey::generate().unwrap(&[7; 32], &wrapped);
+
+        assert!(matches!(other, Err(Error::Decrypt)));
+    }
+
+    #[test]
+    fn a_wrapped_drive_key_only_unwraps_for_its_own_drive() {
+        // So the Relayer can't hand one Drive's key out as another's.
+        let master = MasterKey::generate();
+        let wrapped = master
+            .wrap(&[7; 32], &DriveKey::generate(), "Drive")
+            .expect("wrap");
+
+        assert!(matches!(
+            master.unwrap(&[8; 32], &wrapped),
+            Err(Error::Decrypt)
+        ));
     }
 
     #[test]

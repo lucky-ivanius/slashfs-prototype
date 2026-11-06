@@ -30,53 +30,78 @@ use crate::pack::{Pack, PackSet, PackSlot};
 use crate::source::{SourceDir, SourceEntry};
 use crate::storage::{Storage, TxSeq};
 
-/// A Drive's Head: everything needed to read it back (SPEC §5.3).
+/// A Drive as a client holds it: its ID and its Drive Key (SPEC §5.1).
 ///
-/// In the full product the root location and Writer Lease live in the Drive's Durable
-/// Object and the Drive Key is wrapped under the Master Key (SPEC §4.2). For issue #5 the
-/// Head lives in a local dev setting and carries the Drive Key directly, so a seeded
-/// Drive can be read back without the Relayer.
+/// The Drive Key reaches the client wrapped under the Master Key, from the Drive's
+/// Durable Object; this is it once unwrapped. Its `Debug` output leaves the key out.
 #[derive(Clone)]
+pub struct Drive {
+    /// The random 32-byte Drive ID carried in every Pack's 0G tag (SPEC §5.2).
+    pub id: [u8; 32],
+    /// The Drive Key.
+    pub key: DriveKey,
+}
+
+impl Drive {
+    /// A new Drive with a random Drive ID and Drive Key.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self {
+            id: random_drive_id(),
+            key: DriveKey::generate(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Drive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Drive")
+            .field("id", &crate::crypto::hex_prefix(&self.id))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A Drive's Head: where the root folder node of its latest Manifest lives (SPEC §5.3).
+///
+/// It lives in the Drive's Durable Object and moves only by compare-and-swap. It holds no
+/// secret: the node it points at is sealed under the Drive Key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
-    /// The random 32-byte Drive ID carried in every Pack's 0G tag (SPEC §5.3).
-    pub drive_id: [u8; 32],
-    /// The Drive Key (dev-only placement; see the type docs).
-    pub drive_key: DriveKey,
     /// Where the root folder node lives.
     pub root: Location,
 }
 
-/// Seeds `dir` into `storage` as one Drive and returns its new [`Head`].
+/// Commits `dir` to `storage` as the whole content of `drive`, and returns its new
+/// [`Head`].
 ///
-/// Pass the Drive's previous `head` to commit a new version of an existing Drive; Chunks
-/// it already holds are recognised and not re-uploaded (ADR-0002). Pass `None` to create a
-/// fresh Drive with a new random Drive ID and Drive Key.
+/// Pass the Drive's current Head as `prior` to commit a new version of it; Chunks it
+/// already holds are recognised and not re-uploaded (ADR-0002). Pass `None` for a Drive's
+/// first Commit. Moving the Head to the result is the caller's job.
 ///
 /// # Errors
 ///
 /// Returns an [`Error`] if encryption, Pack layout or the Commit fails, or
 /// [`Error::Storage`] if the backend does not return one consecutive sequence number per
 /// Pack.
-pub fn seed<S: Storage>(storage: &S, dir: &SourceDir, head: Option<&Head>) -> Result<Head> {
-    let (drive_id, drive_key) = match head {
-        Some(h) => (h.drive_id, h.drive_key.clone()),
-        None => (random_drive_id(), DriveKey::generate()),
-    };
-    let cipher = drive_key.cipher();
+pub fn seed<S: Storage>(
+    storage: &S,
+    drive: &Drive,
+    dir: &SourceDir,
+    prior: Option<Head>,
+) -> Result<Head> {
+    let cipher = drive.key.cipher();
 
     // Chunks already in the Drive, from the previous Head, so they are not re-uploaded.
-    let known = match head {
+    let known = match prior {
         Some(h) => read_known_chunks(storage, &cipher, h.root)?,
         None => HashMap::new(),
     };
 
     let built = build_commit(&cipher, dir, known)?;
-    let seqs = storage.commit(&drive_id, &built.packs)?;
+    let seqs = storage.commit(&drive.id, &built.packs)?;
     check_consecutive(&seqs, built.packs.len())?;
 
     Ok(Head {
-        drive_id,
-        drive_key,
         root: Location {
             tx_seq: seqs[built.root.pack_index],
             offset: built.root.offset,
@@ -85,7 +110,8 @@ pub fn seed<S: Storage>(storage: &S, dir: &SourceDir, head: Option<&Head>) -> Re
     })
 }
 
-/// Reads the byte range `[offset, offset + length)` of the file at `path` under `head`.
+/// Reads the byte range `[offset, offset + length)` of the file at `path` in `drive` as of
+/// `head`.
 ///
 /// Only the Chunks that cover the range are fetched and decrypted (SPEC §5.4). `path` is
 /// slash-separated and relative to the Drive root.
@@ -97,23 +123,24 @@ pub fn seed<S: Storage>(storage: &S, dir: &SourceDir, head: Option<&Head>) -> Re
 /// Chunk fails its integrity check.
 pub fn read<S: Storage>(
     storage: &S,
-    head: &Head,
+    drive: &Drive,
+    head: Head,
     path: &str,
     offset: u64,
     length: u64,
 ) -> Result<Vec<u8>> {
-    let cipher = head.drive_key.cipher();
+    let cipher = drive.key.cipher();
     let (file, holder) = resolve_file(storage, &cipher, head.root, path)?;
     read_file_range(storage, &cipher, &file, holder, offset, length)
 }
 
-/// Reads a whole file at `path` under `head`.
+/// Reads a whole file at `path` in `drive` as of `head`.
 ///
 /// # Errors
 ///
 /// Same as [`read`].
-pub fn cat<S: Storage>(storage: &S, head: &Head, path: &str) -> Result<Vec<u8>> {
-    let cipher = head.drive_key.cipher();
+pub fn cat<S: Storage>(storage: &S, drive: &Drive, head: Head, path: &str) -> Result<Vec<u8>> {
+    let cipher = drive.key.cipher();
     let (file, holder) = resolve_file(storage, &cipher, head.root, path)?;
     read_file_range(storage, &cipher, &file, holder, 0, file.size)
 }

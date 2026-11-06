@@ -3,6 +3,7 @@ import { type Hex, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { createDrive, driveId } from "../test/drives.ts";
 import { FakeChain } from "../test/fake-chain.ts";
 import { bearer, foreignSigningKey, withClerkJwks } from "../test/sign-in.ts";
 
@@ -35,8 +36,13 @@ function newUser(): string {
   return `user_test${users}`;
 }
 
-function driveId(n: number): Hex {
-  return `0x${n.toString(16).padStart(64, "0")}`;
+/** A new user's sign-in, and a Drive they own that no other test uses. */
+async function newOwner(): Promise<{ user: string; drive: Hex }> {
+  const userId = newUser();
+  const drive = driveId(0x1000 + users);
+  const user = await bearer(userId);
+  await createDrive(user, drive);
+  return { user, drive };
 }
 
 function root(n: number): Hex {
@@ -92,13 +98,40 @@ describe("POST /v1/commits sign-in", () => {
   });
 });
 
-describe("POST /v1/commits quota", () => {
-  it("charges the sectors in nodes, even when length understates them", async () => {
-    // One byte of claimed length, but a node covering 2^20 sectors (256 MiB).
+describe("POST /v1/commits ownership", () => {
+  it("refuses a Commit to another user's Drive, and sends and charges nothing", async () => {
+    const alice = await newOwner();
+    const bob = await bearer(newUser());
+
+    const response = await commit({ driveId: alice.drive, packs: [pack(1, [10])] }, bob);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: "drive_not_found" });
+    expect(chain.sent).toEqual([]);
+    // Bob's quota is untouched: his first Commit to his own Drive is charged from zero.
+    const own = driveId(0x5000 + users);
+    await createDrive(bob, own);
+    const charged = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);
+    expect(await charged.json()).toMatchObject({ usedBytes: 1024 * 256 });
+  });
+
+  it("refuses a Commit to a Drive that doesn't exist, and sends nothing", async () => {
     const response = await commit(
-      { driveId: driveId(2), packs: [pack(1, [20])] },
+      { driveId: driveId(0xdead), packs: [pack(1, [10])] },
       await bearer(newUser()),
     );
+
+    expect(response.status).toBe(404);
+    expect(chain.sent).toEqual([]);
+  });
+});
+
+describe("POST /v1/commits quota", () => {
+  it("charges the sectors in nodes, even when length understates them", async () => {
+    const { user, drive } = await newOwner();
+
+    // One byte of claimed length, but a node covering 2^20 sectors (256 MiB).
+    const response = await commit({ driveId: drive, packs: [pack(1, [20])] }, user);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -108,13 +141,13 @@ describe("POST /v1/commits quota", () => {
   });
 
   it("refuses a Commit that would go over 100 GiB, and sends nothing", async () => {
-    const user = await bearer(newUser());
+    const { user, drive } = await newOwner();
     // 2^28 sectors is 64 GiB.
-    const first = await commit({ driveId: driveId(3), packs: [pack(1, [28])] }, user);
+    const first = await commit({ driveId: drive, packs: [pack(1, [28])] }, user);
     expect(first.status).toBe(200);
     chain.sent.length = 0;
 
-    const second = await commit({ driveId: driveId(3), packs: [pack(1, [28])] }, user);
+    const second = await commit({ driveId: drive, packs: [pack(1, [28])] }, user);
 
     expect(second.status).toBe(403);
     expect(await second.json()).toMatchObject({
@@ -126,32 +159,34 @@ describe("POST /v1/commits quota", () => {
   });
 
   it("charges each user separately", async () => {
-    const big = { driveId: driveId(4), packs: [pack(1, [28])] };
-    expect((await commit(big, await bearer(newUser()))).status).toBe(200);
+    const alice = await newOwner();
+    const bob = await newOwner();
+    const big = [pack(1, [28])];
+    expect((await commit({ driveId: alice.drive, packs: big }, alice.user)).status).toBe(200);
 
-    const response = await commit(big, await bearer(newUser()));
+    const response = await commit({ driveId: bob.drive, packs: big }, bob.user);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ usedBytes: 64 * GIB });
   });
 
   it("refunds the charge when 0G refuses the transaction", async () => {
-    const user = await bearer(newUser());
+    const { user, drive } = await newOwner();
     chain.failNextSend = "insufficient funds for gas * price + value";
 
-    const failed = await commit({ driveId: driveId(5), packs: [pack(1, [10])] }, user);
+    const failed = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
 
     expect(failed.status).toBe(502);
     expect(await failed.json()).toMatchObject({ error: "submission_failed" });
-    const retried = await commit({ driveId: driveId(5), packs: [pack(1, [10])] }, user);
+    const retried = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
     expect(await retried.json()).toMatchObject({ usedBytes: 1024 * 256 });
   });
 
   it("keeps the charge and still answers when the node took the transaction but its reply was lost", async () => {
-    const user = await bearer(newUser());
+    const { user, drive } = await newOwner();
     chain.loseNextSendReply = true;
 
-    const response = await commit({ driveId: driveId(9), packs: [pack(1, [10])] }, user);
+    const response = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
 
     // The transaction landed, so the Commit did too, and it was paid for exactly once.
     expect(response.status).toBe(200);
@@ -163,25 +198,24 @@ describe("POST /v1/commits quota", () => {
   });
 
   it("refunds the charge when the transaction reverts", async () => {
-    const user = await bearer(newUser());
+    const { user, drive } = await newOwner();
     chain.revert = true;
 
-    const failed = await commit({ driveId: driveId(6), packs: [pack(1, [10])] }, user);
+    const failed = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
 
     expect(failed.status).toBe(502);
     expect(await failed.json()).toMatchObject({ error: "reverted" });
     chain.revert = false;
-    const retried = await commit({ driveId: driveId(6), packs: [pack(1, [10])] }, user);
+    const retried = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
     expect(await retried.json()).toMatchObject({ usedBytes: 1024 * 256 });
   });
 });
 
 describe("POST /v1/commits concurrency", () => {
   it("lands ten Commits sent at once by ten users, each with its own nonce", async () => {
+    const owners = await Promise.all(Array.from({ length: 10 }, () => newOwner()));
     const requests = await Promise.all(
-      Array.from({ length: 10 }, async (_, i) =>
-        commit({ driveId: driveId(100 + i), packs: [pack(4096, [4])] }, await bearer(newUser())),
-      ),
+      owners.map(({ user, drive }) => commit({ driveId: drive, packs: [pack(4096, [4])] }, user)),
     );
 
     const responses = await Promise.all(
@@ -200,13 +234,13 @@ describe("POST /v1/commits concurrency", () => {
   });
 
   it("recovers when something else used the sponsor wallet's next nonce", async () => {
-    const user = await bearer(newUser());
+    const { user, drive } = await newOwner();
     // Make sure the Relayer has a nonce in hand, then spend it behind its back.
-    expect((await commit({ driveId: driveId(8), packs: [pack(1, [3])] }, user)).status).toBe(200);
+    expect((await commit({ driveId: drive, packs: [pack(1, [3])] }, user)).status).toBe(200);
     chain.useNonceElsewhere(SPONSOR);
     chain.sent.length = 0;
 
-    const response = await commit({ driveId: driveId(8), packs: [pack(1, [3])] }, user);
+    const response = await commit({ driveId: drive, packs: [pack(1, [3])] }, user);
 
     expect(response.status).toBe(200);
     expect(chain.refused).toEqual([expect.stringMatching(/^nonce too low/)]);
@@ -234,10 +268,10 @@ describe("POST /v1/commits request checks", () => {
 
 describe("POST /v1/commits for a signed-in user", () => {
   it("sends every Pack in one batchSubmit and returns the hash and each Pack's sequence number", async () => {
-    const drive = driveId(7);
+    const { user, drive } = await newOwner();
     const packs = [pack(64 * 1024 * 1024, [18]), pack(3 * 256, [1, 0])];
 
-    const response = await commit({ driveId: drive, packs }, await bearer(newUser()));
+    const response = await commit({ driveId: drive, packs }, user);
 
     expect(response.status).toBe(200);
     const body = (await response.json()) as { txHash: Hex; txSeqs: number[] };

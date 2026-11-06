@@ -1,7 +1,7 @@
 //! The read-only view of a Drive that a mount serves (SPEC §5.4, issue #6).
 //!
-//! [`DriveReader`] turns a [`Head`] into a tree of numbered nodes that a mount adapter can
-//! look up, list and read by node number. It knows nothing about NFS.
+//! [`DriveReader`] turns a [`Drive`] at one [`Head`] into a tree of numbered nodes that a
+//! mount adapter can look up, list and read by node number. It knows nothing about NFS.
 //!
 //! - **Lazy Manifest.** A folder's node is fetched the first time the folder is looked
 //!   into, never before. Listing a folder also fetches the Chunk-list nodes of the files
@@ -29,7 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::crypto::{ChunkId, Cipher};
-use crate::engine::Head;
+use crate::engine::{Drive, Head};
 use crate::error::{Error, Result};
 use crate::manifest::{ChunkRef, FileNode, FolderNode, Kind, Location};
 use crate::storage::{Storage, TxSeq};
@@ -167,9 +167,9 @@ struct Node {
 }
 
 impl<S: Storage + Send + Sync + 'static> DriveReader<S> {
-    /// A reader for the Drive at `head`. It fetches nothing until it is asked.
+    /// A reader for `drive` as of `head`. It fetches nothing until it is asked.
     #[must_use]
-    pub fn new(storage: Arc<S>, head: &Head, config: ReaderConfig) -> Self {
+    pub fn new(storage: Arc<S>, drive: &Drive, head: Head, config: ReaderConfig) -> Self {
         let root = Node {
             parent: ROOT,
             name: String::new(),
@@ -184,7 +184,7 @@ impl<S: Storage + Send + Sync + 'static> DriveReader<S> {
         Self {
             shared: Arc::new(Shared {
                 storage,
-                cipher: head.drive_key.cipher(),
+                cipher: drive.key.cipher(),
                 config,
                 tree: Mutex::new(Tree { nodes: vec![root] }),
                 manifest: Mutex::new(HashMap::new()),

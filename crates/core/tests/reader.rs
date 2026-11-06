@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use slashfs_core::manifest::{FileNode, FolderNode, Kind, Location};
 use slashfs_core::reader::{DriveReader, FETCH_WORKERS, NodeKind, ReaderConfig};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use slashfs_core::{Error, Head, SourceDir, seed};
+use slashfs_core::{Drive, Error, Head, SourceDir, seed};
 
 /// A deterministic pseudo-random byte stream, so FastCDC finds several cut points.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -94,6 +94,7 @@ impl Storage for Recording {
 /// A Drive with a large file, a small file, an empty file and a sub-folder.
 struct Fixture {
     store: Arc<Recording>,
+    drive: Drive,
     head: Head,
     big: Vec<u8>,
     small: Vec<u8>,
@@ -111,10 +112,12 @@ fn fixture() -> Fixture {
     root.insert_dir("sub", sub);
 
     let store = Arc::new(Recording::default());
-    let head = seed(store.as_ref(), &root, None).expect("seed");
+    let drive = Drive::generate();
+    let head = seed(store.as_ref(), &drive, &root, None).expect("seed");
     store.clear();
     Fixture {
         store,
+        drive,
         head,
         big,
         small,
@@ -122,7 +125,7 @@ fn fixture() -> Fixture {
 }
 
 fn reader(f: &Fixture, config: ReaderConfig) -> DriveReader<Recording> {
-    DriveReader::new(Arc::clone(&f.store), &f.head, config)
+    DriveReader::new(Arc::clone(&f.store), &f.drive, f.head, config)
 }
 
 /// Every Chunk location in the Drive, in file order per file, read straight from storage.
@@ -134,7 +137,7 @@ struct Layout {
 }
 
 fn layout(f: &Fixture) -> Layout {
-    let cipher = f.head.drive_key.cipher();
+    let cipher = f.drive.key.cipher();
     let mut out = Layout {
         files: Vec::new(),
         folders: Vec::new(),
@@ -474,8 +477,9 @@ fn listing_a_folder_of_many_files_keeps_the_number_of_fetches_in_flight_bounded(
         root.insert_file(format!("img-{i:04}.jpg"), bytes(i, 64));
     }
     let store = Arc::new(Recording::default());
-    let head = seed(store.as_ref(), &root, None).expect("seed");
-    let r = DriveReader::new(Arc::clone(&store), &head, ReaderConfig::default());
+    let drive = Drive::generate();
+    let head = seed(store.as_ref(), &drive, &root, None).expect("seed");
+    let r = DriveReader::new(Arc::clone(&store), &drive, head, ReaderConfig::default());
 
     let listed = r.list(r.root()).expect("list");
 

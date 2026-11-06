@@ -3,11 +3,11 @@
 //!
 //! This crate has no knowledge of NFS or any other mount mechanism.
 //!
-//! The entry points are [`seed`], which commits a folder to a [`Storage`] as one Drive
-//! and returns its [`Head`], and [`cat`]/[`read`], which read a file (or a byte range of
-//! one) back. [`storage::zero_g::ZeroGStorage`] stores Drives on a real 0G network. Tests
-//! exercise the engine against the in-RAM [`storage::fake::FakeStorage`] so they run
-//! without the network (issue #5).
+//! The entry points are [`seed`], which commits a folder to a [`Storage`] as the content
+//! of a [`Drive`] and returns its new [`Head`], and [`cat`]/[`read`], which read a file (or
+//! a byte range of one) back. [`storage::zero_g::ZeroGStorage`] stores Drives on a real 0G
+//! network. Tests exercise the engine against the in-RAM [`storage::fake::FakeStorage`] so
+//! they run without the network (issue #5).
 
 pub mod chunk;
 pub mod crypto;
@@ -20,7 +20,7 @@ pub mod relayer;
 pub mod source;
 pub mod storage;
 
-pub use engine::{Head, cat, read, seed};
+pub use engine::{Drive, Head, cat, read, seed};
 pub use error::{Error, Result};
 pub use source::{SourceDir, SourceEntry};
 pub use storage::Storage;

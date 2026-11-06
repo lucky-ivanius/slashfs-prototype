@@ -9,7 +9,7 @@ use nfsserve::nfs::{ftype3, nfsstat3, sattr3};
 use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
 use slashfs_core::reader::{DriveReader, ReaderConfig};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use slashfs_core::{SourceDir, seed};
+use slashfs_core::{Drive, SourceDir, seed};
 use slashfs_nfs::DriveFs;
 
 /// The fake 0G, with a switch that makes every read hang for longer than the deadline.
@@ -48,12 +48,13 @@ fn drive() -> (Arc<Store>, DriveFs<Store>) {
         root.insert_file(format!("file-{i}.txt"), vec![b'x'; i]);
     }
     let store = Arc::new(Store::default());
-    let head = seed(store.as_ref(), &root, None).expect("seed");
+    let drive = Drive::generate();
+    let head = seed(store.as_ref(), &drive, &root, None).expect("seed");
     let config = ReaderConfig {
         fetch_timeout: Duration::from_millis(200),
         ..ReaderConfig::default()
     };
-    let reader = DriveReader::new(Arc::clone(&store), &head, config);
+    let reader = DriveReader::new(Arc::clone(&store), &drive, head, config);
     (store, DriveFs::new(Arc::new(reader)))
 }
 

@@ -1,7 +1,8 @@
 /**
- * Pays for one Commit (SPEC §4.2, §5.5 step 3): charge the user's quota, send every Pack in
- * one `batchSubmit` from the sponsor wallet, and read each Pack's sequence number from the
- * receipt.
+ * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user owns the Drive, charge their
+ * quota, send every Pack in one `batchSubmit` from the sponsor wallet, and read each Pack's
+ * sequence number from the receipt. Moving the Head is a separate call, once the Packs are
+ * finalized.
  *
  * The quota is charged before anything is sent and refunded if the node refuses the
  * transaction or it reverts. A transaction whose send reply was lost, or that was not seen
@@ -21,6 +22,7 @@ import { flowAddress, publicClient, sponsorAccount } from "../lib/chain.ts";
 import { type CommitRequest, chargedBytes, packSectors } from "../lib/commit-request.ts";
 import { RelayerError, errorMessage } from "../lib/errors.ts";
 import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "../lib/flow.ts";
+import { getDrive } from "./drives.ts";
 
 /** Gas headroom over the node's estimate, in percent (the 0G SDKs use the same). */
 const GAS_BUFFER_PERCENT = 120n;
@@ -50,6 +52,9 @@ export async function submitCommit(
   userId: string,
   request: CommitRequest,
 ): Promise<CommitResult> {
+  // Only a Drive's owner may add to it, so nobody else's Packs carry its tag.
+  await getDrive(env, userId, request.driveId);
+
   const bytes = chargedBytes(request);
   const quota = env.USER_QUOTA.getByName(userId);
   const charge = await quota.charge(bytes);

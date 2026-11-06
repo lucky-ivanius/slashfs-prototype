@@ -35,6 +35,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Durability | Saved means encrypted in RAM; Commit follows within seconds | [ADR-0005](docs/adr/0005-saved-means-encrypted-in-ram.md) |
 | Manifest references | References into the same Commit count Packs back from the referring node | [ADR-0006](docs/adr/0006-pack-relative-manifest-references.md) |
 | 0G client | Own minimal client in `crates/zg`, no SDK or `ethers` | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
+| Drive names | Sealed with the wrapped Drive Key; ownership in the Drive's Durable Object | [ADR-0009](docs/adr/0009-drive-names-sealed-with-the-wrapped-drive-key.md) |
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
 | Concurrency | One Writer Lease per Drive; other Macs mount read-only | §5.6 |
@@ -79,8 +80,10 @@ One Cargo workspace:
   async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
   Packs, Drives or the Relayer.
 - `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
-- `crates/cli`: the `slashfs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
-  `launchd` agent that keeps a Drive mounted.
+- `crates/cli`: the `slashfs` binary (`login`, `init`, `recover`, `mount`, `unmount`,
+  `status`, and the development commands `seed` and `cat`) and the `launchd` agent that keeps
+  a Drive mounted. Commands name a Drive; the Head comes from the Relayer and the keys from the
+  Keychain.
 
 The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official
 Rust SDK and `ethers` ([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)). The client signs
@@ -117,11 +120,20 @@ sees plaintext or unwrapped keys. It provides:
   - *Quota:* charged before the transaction is sent, and refunded if the node refuses it or
     it reverts. If the send's reply is lost, the charge stays and the Relayer waits for the
     receipt, because the transaction may land. A refusal sends nothing.
-  - Until #8 records who owns a Drive, the Relayer trusts the client's Drive ID. Tags are
-    public, and readers find Packs through the Manifest, so the worst case is noise in another
-    Drive's tag stream at the sender's own quota. #8 adds the ownership check.
-- **Drive state** (one Durable Object per Drive): the Head, the Writer Lease, and the Drive Key
-  wrapped under the Master Key. The Head moves only by compare-and-swap.
+  - *Ownership:* the Relayer refuses a Commit to a Drive the caller does not own, before it
+    charges or sends anything, so only the owner's Packs carry a Drive's tag.
+- **Drive state** (one Durable Object per Drive): the account that owns it, the Head, the
+  Writer Lease, and the Drive Key wrapped under the Master Key. It acts only for the owner; a
+  Drive another account owns answers like one that doesn't exist. A per-user Durable Object
+  lists the user's Drive IDs, at most 100 (ADR-0009).
+  - `POST /v1/drives` creates a Drive from its ID and wrapped key, with no Head. A retry with
+    the same body changes nothing; an ID in use is refused.
+  - `GET /v1/drives` lists the caller's Drives, each with its wrapped key and Head.
+    `GET /v1/drives/:driveId` reads one.
+  - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the
+    Head the Commit started from (`null` before the first Commit) and the new Head. If the
+    Head has moved on, the Relayer refuses with `head_moved` and the current Head, and changes
+    nothing.
 
 ## 5. Data model and flows
 
@@ -130,7 +142,12 @@ sees plaintext or unwrapped keys. It provides:
 - The **Master Key** is 256 random bits created on the first Mac. It is shown once as a 24-word
   BIP39 **Recovery Phrase** and stored in the macOS Keychain.
 - Each **Drive Key** is 256 random bits, wrapped (encrypted) under the Master Key with
-  XChaCha20-Poly1305 and stored in the Drive's Durable Object.
+  XChaCha20-Poly1305 and stored in the Drive's Durable Object. The wrapping key is derived
+  from the Master Key with HKDF. The wrapped key also seals the Drive's name, and is bound to
+  the Drive ID, so it only unwraps for its own Drive (ADR-0009).
+- **First setup:** `slashfs init` creates the Master Key, keeps it in the Keychain, makes the
+  first Drive, and shows the Recovery Phrase. `slashfs recover` puts the Master Key back from
+  the Recovery Phrase, once it is shown to open one of the account's Drives.
 - Keys for Chunk encryption, Chunk IDs and Manifest encryption are derived from the Drive Key
   with HKDF, one key per purpose.
 - No key rotation in the MVP.
@@ -218,8 +235,9 @@ files only.
 - Any other Mac mounts read-only and sees the Drive as of the Head it read at mount.
 - `slashfs mount --take-over` moves the lease. The old holder Commits what is Pending and
   switches to read-only before the new holder gets the lease.
-- **New Mac setup:** sign in with Clerk, enter the Recovery Phrase. The Master Key is stored in
-  that Mac's Keychain, and the wrapped Drive Key comes from the Durable Object.
+- **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase with `slashfs recover`.
+  The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
+  Durable Object.
 
 ## 6. Defaults
 
@@ -306,7 +324,8 @@ These were not decided explicitly; change them here if they are wrong.
 - Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
 - The alpha ships as a signed, notarized binary through a Homebrew tap, using an Apple
   Developer ID.
-- Drive names and file names are only stored inside encrypted Manifest nodes.
+- Drive names are only stored sealed with the wrapped Drive Key, and file names only inside
+  encrypted Manifest nodes.
 - Logs never contain file names or content.
 
 ## 11. After the MVP

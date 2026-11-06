@@ -7,17 +7,30 @@
 //! and answers with the transaction hash and each Pack's sequence number, read from the
 //! transaction's `Submit` events. The client never parses a receipt.
 //!
+//! The Relayer also keeps each Drive's state in its Durable Object (SPEC §4.2): the Drive
+//! Key wrapped under the owner's Master Key, and the Head. [`RelayerClient::list_drives`]
+//! reads the user's Drives, [`RelayerClient::create_drive`] makes one, and
+//! [`RelayerClient::move_head`] moves a Head by compare-and-swap. Only the owner's account
+//! can see or change a Drive.
+//!
 //! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
 //! token. This module only uses the token; getting and refreshing it is the caller's job.
 
 use std::time::Duration;
 
+use reqwest::Method;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::Head;
+use crate::manifest::Location;
 use crate::storage::TxSeq;
 
 /// How long one Commit call may take. The Relayer waits up to 60 s for the receipt.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a call about a Drive's state may take. Each is a few Durable Object reads.
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One subtree root of a Pack's 0G Merkle tree, covering 2^`height` sectors (SPEC §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +69,27 @@ pub struct CommitReceipt {
     pub tx_seqs: Vec<TxSeq>,
 }
 
-/// Why the Relayer did not pay for a Commit.
+/// A Drive as the Relayer keeps it for its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveRecord {
+    /// The Drive ID.
+    pub drive_id: [u8; 32],
+    /// The Drive Key wrapped under the owner's Master Key, as the owner's Mac sealed it.
+    pub wrapped_key: Vec<u8>,
+    /// The Head, or `None` before the Drive's first Commit.
+    pub head: Option<Head>,
+}
+
+/// The signed-in user's Drives, as the Relayer lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveListing {
+    /// The user's Clerk user ID, which names their account.
+    pub user_id: String,
+    /// Every Drive they own.
+    pub drives: Vec<DriveRecord>,
+}
+
+/// Why the Relayer refused or failed a call.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RelayerError {
@@ -69,8 +102,24 @@ pub enum RelayerError {
     #[error("over quota: {0}")]
     QuotaExceeded(String),
 
-    /// The Relayer refused or failed the Commit for another reason.
-    #[error("the Relayer could not submit the Commit (HTTP {status}): {message}")]
+    /// The user's account has no Drive with this ID. A Drive another account owns looks
+    /// the same.
+    #[error("{0}")]
+    DriveNotFound(String),
+
+    /// A new Drive's ID is already in use.
+    #[error("{0}")]
+    DriveExists(String),
+
+    /// The Head is no longer the one the Commit started from, so it was not moved.
+    #[error("the Drive's Head moved since this Commit started")]
+    HeadMoved {
+        /// Where the Head is now.
+        current: Option<Head>,
+    },
+
+    /// The Relayer refused or failed the call for another reason.
+    #[error("the Relayer refused the call (HTTP {status}): {message}")]
     Refused {
         /// The HTTP status.
         status: u16,
@@ -97,7 +146,7 @@ pub enum RelayerError {
 #[derive(Clone)]
 pub struct RelayerClient {
     http: reqwest::Client,
-    commits_url: String,
+    base_url: String,
     access_token: String,
 }
 
@@ -105,7 +154,7 @@ impl std::fmt::Debug for RelayerClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the token.
         f.debug_struct("RelayerClient")
-            .field("commits_url", &self.commits_url)
+            .field("base_url", &self.base_url)
             .finish_non_exhaustive()
     }
 }
@@ -116,7 +165,7 @@ impl RelayerClient {
     pub fn new(base_url: &str, access_token: String) -> Self {
         Self {
             http: reqwest::Client::new(),
-            commits_url: format!("{}/v1/commits", base_url.trim_end_matches('/')),
+            base_url: base_url.trim_end_matches('/').to_string(),
             access_token,
         }
     }
@@ -126,8 +175,8 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns a [`RelayerError`] if the user is not signed in, is over quota, the Relayer
-    /// cannot be reached, or the submission fails.
+    /// Returns a [`RelayerError`] if the user is not signed in, does not own the Drive, is
+    /// over quota, the Relayer cannot be reached, or the submission fails.
     pub async fn submit_commit(
         &self,
         drive_id: &[u8; 32],
@@ -150,43 +199,135 @@ impl RelayerClient {
                 })
                 .collect(),
         };
+        let landed: CommitResponse = self
+            .call(Method::POST, "/v1/commits", Some(&body), COMMIT_TIMEOUT)
+            .await?;
+        Ok(CommitReceipt {
+            tx_hash: landed.tx_hash,
+            tx_seqs: landed.tx_seqs.into_iter().map(TxSeq).collect(),
+        })
+    }
+
+    /// Every Drive the user owns, and which account they are signed in as.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RelayerError`] if the user is not signed in, the Relayer cannot be
+    /// reached, or its answer is malformed.
+    pub async fn list_drives(&self) -> Result<DriveListing, RelayerError> {
+        let listed: DriveList = self
+            .call(Method::GET, "/v1/drives", None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        Ok(DriveListing {
+            user_id: listed.user_id,
+            drives: listed
+                .drives
+                .into_iter()
+                .map(DriveBody::parse)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Creates a Drive owned by the user, with its Drive Key wrapped under their Master
+    /// Key. It has no Head until its first Commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelayerError::DriveExists`] if the ID is taken, or another
+    /// [`RelayerError`] if the call fails.
+    pub async fn create_drive(
+        &self,
+        drive_id: &[u8; 32],
+        wrapped_key: &[u8],
+    ) -> Result<DriveRecord, RelayerError> {
+        let body = NewDrive {
+            drive_id: hex_bytes(drive_id),
+            wrapped_key: hex_bytes(wrapped_key),
+        };
+        let created: DriveBody = self
+            .call(Method::POST, "/v1/drives", Some(&body), DRIVE_TIMEOUT)
+            .await?;
+        created.parse()
+    }
+
+    /// Moves the Drive's Head to `head`, if it is still `expected`, the Head the Commit
+    /// started from (`None` before the Drive's first Commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelayerError::HeadMoved`], with the current Head, if the Head moved in
+    /// the meantime; [`RelayerError::DriveNotFound`] if the user owns no such Drive; or
+    /// another [`RelayerError`] if the call fails.
+    pub async fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+    ) -> Result<(), RelayerError> {
+        let body = MoveHead {
+            expected: expected.map(HeadBody::from),
+            head: HeadBody::from(head),
+        };
+        let path = format!("/v1/drives/{}/head", hex_bytes(drive_id));
+        let _: MovedHead = self
+            .call(Method::PUT, &path, Some(&body), DRIVE_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Calls the Relayer and reads its JSON answer, turning a refusal into a
+    /// [`RelayerError`].
+    async fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, RelayerError> {
+        let url = format!("{}{path}", self.base_url);
         let unreachable = |source| RelayerError::Unreachable {
-            url: self.commits_url.clone(),
+            url: url.clone(),
             source,
         };
-        let response = self
+        let mut request = self
             .http
-            .post(&self.commits_url)
+            .request(method, &url)
             .bearer_auth(&self.access_token)
-            .timeout(COMMIT_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .map_err(unreachable)?;
-
+            .timeout(timeout);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(unreachable)?;
         let status = response.status();
         let text = response.text().await.map_err(unreachable)?;
         if status.is_success() {
-            let landed: CommitResponse = serde_json::from_str(&text)
-                .map_err(|e| RelayerError::BadResponse(e.to_string()))?;
-            return Ok(CommitReceipt {
-                tx_hash: landed.tx_hash,
-                tx_seqs: landed.tx_seqs.into_iter().map(TxSeq).collect(),
-            });
+            return serde_json::from_str(&text)
+                .map_err(|e| RelayerError::BadResponse(e.to_string()));
         }
-        // The Relayer names each refusal with a stable code; the status alone is ambiguous.
-        let refusal = serde_json::from_str::<ErrorResponse>(&text).unwrap_or(ErrorResponse {
-            error: String::new(),
-            message: status.to_string(),
-        });
-        Err(match refusal.error.as_str() {
-            "not_signed_in" => RelayerError::NotSignedIn(refusal.message),
-            "quota_exceeded" => RelayerError::QuotaExceeded(refusal.message),
-            _ => RelayerError::Refused {
-                status: status.as_u16(),
-                message: refusal.message,
-            },
-        })
+        Err(refusal(status, &text))
+    }
+}
+
+/// The error for a Relayer answer that is not a success.
+fn refusal(status: reqwest::StatusCode, text: &str) -> RelayerError {
+    // The Relayer names each refusal with a stable code; the status alone is ambiguous.
+    let refusal = serde_json::from_str::<ErrorResponse>(text).unwrap_or(ErrorResponse {
+        error: String::new(),
+        message: status.to_string(),
+        head: None,
+    });
+    match refusal.error.as_str() {
+        "not_signed_in" => RelayerError::NotSignedIn(refusal.message),
+        "quota_exceeded" => RelayerError::QuotaExceeded(refusal.message),
+        "drive_not_found" => RelayerError::DriveNotFound(refusal.message),
+        "drive_exists" => RelayerError::DriveExists(refusal.message),
+        "head_moved" => RelayerError::HeadMoved {
+            current: refusal.head.map(Head::from),
+        },
+        _ => RelayerError::Refused {
+            status: status.as_u16(),
+            message: refusal.message,
+        },
     }
 }
 
@@ -220,10 +361,97 @@ struct CommitResponse {
 struct ErrorResponse {
     error: String,
     message: String,
+    /// The current Head, on a `head_moved` refusal.
+    #[serde(default)]
+    head: Option<HeadBody>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewDrive {
+    drive_id: String,
+    wrapped_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveList {
+    user_id: String,
+    drives: Vec<DriveBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveBody {
+    drive_id: String,
+    wrapped_key: String,
+    head: Option<HeadBody>,
+}
+
+impl DriveBody {
+    fn parse(self) -> Result<DriveRecord, RelayerError> {
+        let drive_id = from_hex(&self.drive_id)?.try_into().map_err(|_| {
+            RelayerError::BadResponse(format!("{} is not a Drive ID", self.drive_id))
+        })?;
+        Ok(DriveRecord {
+            drive_id,
+            wrapped_key: from_hex(&self.wrapped_key)?,
+            head: self.head.map(Head::from),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct MoveHead {
+    expected: Option<HeadBody>,
+    head: HeadBody,
+}
+
+#[derive(Deserialize)]
+struct MovedHead {
+    #[allow(dead_code, reason = "the answer is read only to check its shape")]
+    head: HeadBody,
+}
+
+/// A Head on the wire: `{ "txSeq": 42, "offset": 0, "length": 120 }`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadBody {
+    tx_seq: u64,
+    offset: u64,
+    length: u64,
+}
+
+impl From<Head> for HeadBody {
+    fn from(head: Head) -> Self {
+        Self {
+            tx_seq: head.root.tx_seq.0,
+            offset: head.root.offset,
+            length: head.root.length,
+        }
+    }
+}
+
+impl From<HeadBody> for Head {
+    fn from(body: HeadBody) -> Self {
+        Self {
+            root: Location {
+                tx_seq: TxSeq(body.tx_seq),
+                offset: body.offset,
+                length: body.length,
+            },
+        }
+    }
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
+}
+
+fn from_hex(text: &str) -> Result<Vec<u8>, RelayerError> {
+    text.strip_prefix("0x")
+        .and_then(|digits| hex::decode(digits).ok())
+        .ok_or_else(|| RelayerError::BadResponse(format!("{text} is not 0x-prefixed hex")))
 }
 
 #[cfg(test)]
@@ -340,6 +568,190 @@ mod tests {
 
         assert!(matches!(err, RelayerError::QuotaExceeded(_)), "{err:?}");
         assert!(err.to_string().contains(explanation), "{err}");
+    }
+
+    fn head(tx_seq: u64) -> Head {
+        Head {
+            root: Location {
+                tx_seq: TxSeq(tx_seq),
+                offset: 4096,
+                length: 120,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn creating_a_drive_sends_its_id_and_wrapped_key() {
+        let mut relayer = mockito::Server::new_async().await;
+        let drive_id = format!("0xab{}01", "00".repeat(30));
+        let call = relayer
+            .mock("POST", "/v1/drives")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .match_body(Matcher::Json(
+                json!({ "driveId": drive_id, "wrappedKey": "0x0102ff" }),
+            ))
+            .with_status(201)
+            .with_body(
+                json!({ "driveId": drive_id, "wrappedKey": "0x0102ff", "head": null }).to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        client.create_drive(&drive(), &[1, 2, 255]).await.unwrap();
+
+        call.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_taken_drive_id_is_its_own_error() {
+        let mut relayer = mockito::Server::new_async().await;
+        relayer
+            .mock("POST", "/v1/drives")
+            .with_status(409)
+            .with_body(
+                json!({ "error": "drive_exists", "message": "a Drive with ID 0xab exists" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let err = client.create_drive(&drive(), &[1]).await.unwrap_err();
+
+        assert!(matches!(err, RelayerError::DriveExists(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn listing_drives_reads_each_wrapped_key_and_head() {
+        let mut relayer = mockito::Server::new_async().await;
+        relayer
+            .mock("GET", "/v1/drives")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .with_body(
+                json!({ "userId": "user_alice", "drives": [
+                    { "driveId": format!("0xab{}01", "00".repeat(30)), "wrappedKey": "0xaabb", "head": null },
+                    { "driveId": format!("0x{}", "cd".repeat(32)), "wrappedKey": "0x01",
+                      "head": { "txSeq": 42, "offset": 4096, "length": 120 } },
+                ] })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let listed = client.list_drives().await.unwrap();
+
+        assert_eq!(listed.user_id, "user_alice");
+        assert_eq!(
+            listed.drives,
+            vec![
+                DriveRecord {
+                    drive_id: drive(),
+                    wrapped_key: vec![0xaa, 0xbb],
+                    head: None,
+                },
+                DriveRecord {
+                    drive_id: [0xcd; 32],
+                    wrapped_key: vec![1],
+                    head: Some(head(42)),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_drive_with_a_malformed_id_is_a_bad_response() {
+        let mut relayer = mockito::Server::new_async().await;
+        relayer
+            .mock("GET", "/v1/drives")
+            .with_body(
+                json!({ "userId": "user_alice", "drives": [{ "driveId": "0x1234", "wrappedKey": "0x01", "head": null }] })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let err = client.list_drives().await.unwrap_err();
+
+        assert!(matches!(err, RelayerError::BadResponse(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn moving_the_head_names_the_head_it_expects_and_the_new_one() {
+        let mut relayer = mockito::Server::new_async().await;
+        let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
+        let call = relayer
+            .mock("PUT", path.as_str())
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .match_body(Matcher::Json(json!({
+                "expected": null,
+                "head": { "txSeq": 42, "offset": 4096, "length": 120 },
+            })))
+            .with_body(
+                json!({ "head": { "txSeq": 42, "offset": 4096, "length": 120 } }).to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        client.move_head(&drive(), None, head(42)).await.unwrap();
+
+        call.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_head_that_moved_on_comes_back_with_the_current_head() {
+        let mut relayer = mockito::Server::new_async().await;
+        let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
+        relayer
+            .mock("PUT", path.as_str())
+            .match_body(Matcher::PartialJson(json!({
+                "expected": { "txSeq": 41, "offset": 4096, "length": 120 },
+            })))
+            .with_status(409)
+            .with_body(
+                json!({
+                    "error": "head_moved",
+                    "message": "the Drive's Head moved since this Commit started; nothing was changed",
+                    "head": { "txSeq": 43, "offset": 4096, "length": 120 },
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let err = client
+            .move_head(&drive(), Some(head(41)), head(42))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, RelayerError::HeadMoved { current: Some(h) } if h == head(43)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drive_the_account_does_not_own_is_not_found() {
+        let mut relayer = mockito::Server::new_async().await;
+        let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
+        relayer
+            .mock("PUT", path.as_str())
+            .with_status(404)
+            .with_body(
+                json!({ "error": "drive_not_found", "message": "your account has no Drive with ID 0xab" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let err = client.move_head(&drive(), None, head(1)).await.unwrap_err();
+
+        assert!(matches!(err, RelayerError::DriveNotFound(_)), "{err:?}");
     }
 
     #[tokio::test]

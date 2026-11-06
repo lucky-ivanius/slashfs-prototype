@@ -61,21 +61,22 @@ pub fn file_count(dir: &SourceDir) -> usize {
         .sum()
 }
 
-/// Reads every file back from the seeded Drive and checks it matches the source byte for
-/// byte (the issue's first acceptance criterion).
+/// Reads every file back from `drive` as of `head` and checks it matches the source byte
+/// for byte.
 ///
 /// # Errors
 ///
 /// Returns an error on the first file that is missing, unreadable, or does not match.
 pub fn verify_round_trip(
     store: &impl slashfs_core::Storage,
-    head: &slashfs_core::Head,
+    drive: &slashfs_core::Drive,
+    head: slashfs_core::Head,
     source: &SourceDir,
 ) -> Result<()> {
     let mut paths = Vec::new();
     collect_files(source, String::new(), &mut paths);
     for (path, want) in paths {
-        let got = slashfs_core::cat(store, head, &path)
+        let got = slashfs_core::cat(store, drive, head, &path)
             .with_context(|| format!("reading {path} back"))?;
         anyhow::ensure!(got == *want, "{path} did not round-trip byte-identical");
     }

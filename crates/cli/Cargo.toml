@@ -33,8 +33,10 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
-# The sign-in session lives in the macOS Keychain, never in a file.
+# The sign-in session and the Master Key live in the macOS Keychain, never in a file.
 security-framework = "3"
+# `slashfs recover` reads the Recovery Phrase from the terminal without echoing it.
+rpassword = "7"
 
 [dev-dependencies]
 tempfile = "3"

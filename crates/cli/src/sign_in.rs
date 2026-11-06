@@ -42,7 +42,7 @@ pub struct ClerkApp {
 
 impl ClerkApp {
     /// The key a session is stored under. A session belongs to one app on one instance.
-    fn session_key(&self) -> String {
+    pub(crate) fn session_key(&self) -> String {
         format!("{} {}", self.issuer.trim_end_matches('/'), self.client_id)
     }
 
@@ -86,7 +86,7 @@ impl Keychain {
 }
 
 /// `errSecItemNotFound`.
-const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+pub(crate) const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 impl SessionStore for Keychain {
     fn load(&self, key: &str) -> Result<Option<Session>> {

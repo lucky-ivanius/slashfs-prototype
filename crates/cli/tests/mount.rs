@@ -2,46 +2,47 @@
 //! anything: a test that touched a mount would set off macOS's network-volume prompt
 //! (ADR-0001). They cover the checks that fail before any server starts.
 
-use std::process::Command;
+use std::process::{Command, Output};
 
-fn slashfs(args: &[&str]) -> std::process::Output {
+/// Runs `slashfs` signed in to nothing, so a command that needs the Relayer stops before
+/// calling it.
+fn slashfs(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .args(args)
+        .env(
+            "SLASHFS_CLERK_ISSUER",
+            "https://clerk.never-signed-in.invalid",
+        )
+        .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
+        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
         .output()
         .expect("run slashfs")
 }
 
-fn stderr(output: &std::process::Output) -> String {
+fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]
-fn mount_rejects_a_malformed_head_before_connecting() {
-    let output = slashfs(&["mount", "not-a-head"]);
+fn mount_refuses_a_drive_name_that_cannot_be_a_folder() {
+    let output = slashfs(&["mount", "../escape"]);
 
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("Head"),
+        stderr(&output).contains("can't be a Drive name"),
         "stderr: {}",
         stderr(&output)
     );
 }
 
 #[test]
-fn mount_from_the_in_memory_store_explains_why_it_cannot_work() {
-    let head = "00".repeat(88);
+fn mount_without_signing_in_says_to_log_in() {
     let mountpoint = tempfile::tempdir().unwrap();
-    let output = slashfs(&[
-        "mount",
-        &head,
-        mountpoint.path().to_str().unwrap(),
-        "--network",
-        "memory",
-    ]);
+    let output = slashfs(&["mount", "Drive", mountpoint.path().to_str().unwrap()]);
 
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("does not outlive"),
+        stderr(&output).contains("slashfs login"),
         "stderr: {}",
         stderr(&output)
     );
@@ -49,10 +50,9 @@ fn mount_from_the_in_memory_store_explains_why_it_cannot_work() {
 
 #[test]
 fn mount_refuses_a_mountpoint_that_is_not_empty() {
-    let head = "00".repeat(88);
     let mountpoint = tempfile::tempdir().unwrap();
     std::fs::write(mountpoint.path().join("keep.txt"), b"mine").unwrap();
-    let output = slashfs(&["mount", &head, mountpoint.path().to_str().unwrap()]);
+    let output = slashfs(&["mount", "Drive", mountpoint.path().to_str().unwrap()]);
 
     assert!(!output.status.success());
     assert!(
