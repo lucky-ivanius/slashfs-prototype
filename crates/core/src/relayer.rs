@@ -7,7 +7,7 @@
 //! and answers with the transaction hash and each Pack's sequence number, read from the
 //! transaction's `Submit` events. The client never parses a receipt.
 //!
-//! Every call carries the user's Clerk sign-in token (from `proofs login`) as a bearer
+//! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
 //! token. This module only uses the token; getting and refreshing it is the caller's job.
 
 use std::time::Duration;
@@ -28,9 +28,9 @@ pub struct SubmissionNode {
     pub height: u32,
 }
 
-impl From<&proofs_zg::SubmissionNode> for SubmissionNode {
-    /// A node of the Pack's tree as `proofs-zg` computes it, in the Relayer's terms.
-    fn from(node: &proofs_zg::SubmissionNode) -> Self {
+impl From<&slashfs_zg::SubmissionNode> for SubmissionNode {
+    /// A node of the Pack's tree as `slashfs-zg` computes it, in the Relayer's terms.
+    fn from(node: &slashfs_zg::SubmissionNode) -> Self {
         Self {
             root: node.root,
             height: node.height,
@@ -61,7 +61,7 @@ pub struct CommitReceipt {
 #[non_exhaustive]
 pub enum RelayerError {
     /// The sign-in token is missing, expired or not accepted. The message says to run
-    /// `proofs login`.
+    /// `slashfs login`.
     #[error("the Relayer did not accept your sign-in: {0}")]
     NotSignedIn(String),
 
@@ -89,7 +89,7 @@ pub enum RelayerError {
     },
 
     /// The Relayer answered with something this client cannot read.
-    #[error("the Relayer sent an answer proofs cannot read: {0}")]
+    #[error("the Relayer sent an answer slashfs cannot read: {0}")]
     BadResponse(String),
 }
 
@@ -310,7 +310,7 @@ mod tests {
             .mock("POST", "/v1/commits")
             .with_status(401)
             .with_body(
-                json!({ "error": "not_signed_in", "message": "the sign-in token has expired; run `proofs login`" })
+                json!({ "error": "not_signed_in", "message": "the sign-in token has expired; run `slashfs login`" })
                     .to_string(),
             )
             .create_async()
@@ -320,7 +320,7 @@ mod tests {
         let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
 
         assert!(matches!(err, RelayerError::NotSignedIn(_)), "{err:?}");
-        assert!(err.to_string().contains("proofs login"), "{err}");
+        assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 
     #[tokio::test]

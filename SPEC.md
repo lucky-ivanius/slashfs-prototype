@@ -1,4 +1,4 @@
-# Technical Specification: proofs MVP
+# Technical Specification: slashfs MVP
 
 > Status: v3 (MVP). Supersedes v2. Decisions are recorded in [`docs/adr/`](docs/adr/) and
 > terms are defined in [`GLOSSARY.md`](GLOSSARY.md); this document uses the glossary's terms.
@@ -7,12 +7,12 @@
 
 ## 1. Product and MVP scope
 
-proofs is a zero-disk virtual drive. A Drive mounts on the user's Mac like a normal disk, while
+slashfs is a zero-disk virtual drive. A Drive mounts on the user's Mac like a normal disk, while
 its encrypted content lives on 0G Storage and is only ever held locally in RAM.
 
 The MVP proves these promises on macOS:
 
-- **Zero bytes on disk.** Drive content and metadata are never written to local disk by proofs.
+- **Zero bytes on disk.** Drive content and metadata are never written to local disk by slashfs.
 - **Open without downloading first.** Reads fetch only the Chunks that cover the requested range.
 - **Private by default.** Everything leaving the Mac is encrypted with keys only the user holds.
 - **Persistent across machines.** Files saved on one Mac are there when the Drive is mounted on
@@ -46,7 +46,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 +------------------------------- Mac (Apple Silicon, macOS 14+) -------------------------------+
 |  Finder / apps / agents                                                                       |
 |        | POSIX file calls                                                                     |
-|  macOS kernel NFS client --- localhost NFSv3 ---> proofs client (Rust, launchd agent)         |
+|  macOS kernel NFS client --- localhost NFSv3 ---> slashfs client (Rust, launchd agent)         |
 |                                                     - NFS server (nfsserve)                   |
 |                                                     - Manifest tree (RAM)                     |
 |                                                     - read cache, read-ahead (RAM)            |
@@ -74,12 +74,12 @@ One Cargo workspace:
 - `crates/core`: Chunking, encryption, Packs, the Manifest tree, the read cache, the Pending
   buffer, the Commit pipeline, the 0G storage adapter and the Relayer client. It has no
   knowledge of NFS.
-- `crates/zg` (package `proofs-zg`, arrives after #7): the 0G client. It computes the 0G
+- `crates/zg` (package `slashfs-zg`, arrives after #7): the 0G client. It computes the 0G
   Merkle tree (Pack root, submission `nodes`, segment proofs) and the shard config, and talks
   async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
   Packs, Drives or the Relayer.
 - `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
-- `crates/cli`: the `proofs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
+- `crates/cli`: the `slashfs` binary (`login`, `init`, `mount`, `unmount`, `status`) and the
   `launchd` agent that keeps a Drive mounted.
 
 The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official
@@ -93,10 +93,10 @@ A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `rela
 sees plaintext or unwrapped keys. It provides:
 
 - **Sign-in check:** verifies the Clerk access token on every call; only invited accounts
-  pass. `proofs login` signs in through Clerk's OAuth (authorization code with PKCE, a
+  pass. `slashfs login` signs in through Clerk's OAuth (authorization code with PKCE, a
   loopback redirect) and keeps the session in the macOS Keychain. The Relayer verifies the
   access token with Clerk's SDK (`@clerk/hono`): its signature against the instance's keys,
-  its type and its expiry. It then checks the token was issued to the proofs OAuth
+  its type and its expiry. It then checks the token was issued to the slashfs OAuth
   application, because every OAuth application on the instance gets tokens signed with the
   same keys. Clerk's restricted sign-up mode keeps the invite list: only invited people can
   create an account, so every valid token belongs to one.
@@ -206,7 +206,7 @@ files only.
    6. Move the Head with compare-and-swap against the Head the Commit started from.
 5. Rename, delete, truncate and mkdir change only Manifest nodes, and are Committed the same way.
 6. macOS metadata files (`._*` AppleDouble files and `.DS_Store`) are stored like any other file.
-7. `proofs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
+7. `slashfs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
    is Pending.
 8. **While offline,** writes stay Pending up to the cap; then writes wait.
 
@@ -216,7 +216,7 @@ files only.
 - The Mac holding it mounts read-write and renews it every 30 s. If renewals stop for 2 minutes,
   the lease expires, so a crashed Mac doesn't lock the Drive forever.
 - Any other Mac mounts read-only and sees the Drive as of the Head it read at mount.
-- `proofs mount --take-over` moves the lease. The old holder Commits what is Pending and
+- `slashfs mount --take-over` moves the lease. The old holder Commits what is Pending and
   switches to read-only before the new holder gets the lease.
 - **New Mac setup:** sign in with Clerk, enter the Recovery Phrase. The Master Key is stored in
   that Mac's Keychain, and the wrapped Drive Key comes from the Durable Object.
@@ -263,7 +263,7 @@ Checked against 0G source and mainnet in November 2026:
 
 ## 8. Honesty notes
 
-- **"Zero bytes on disk"** covers proofs' own storage of Drive data. Pending data and the read
+- **"Zero bytes on disk"** covers slashfs's own storage of Drive data. Pending data and the read
   cache are not locked in RAM, so macOS can swap them out. Apple Silicon always encrypts swap,
   with a key that is lost at reboot. Apps can still write their own temp files elsewhere.
   Every file on a Drive reports 0 bytes used, so Finder shows "Zero bytes on disk". `du`
@@ -272,7 +272,7 @@ Checked against 0G source and mainnet in November 2026:
   `st_blocks` from the file size. So tools that guess at sparse files from `st_blocks`
   (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
-  data, up to the Pending buffer cap. `proofs status` shows how much is at risk.
+  data, up to the Pending buffer cap. `slashfs status` shows how much is at risk.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
@@ -281,7 +281,7 @@ Checked against 0G source and mainnet in November 2026:
   the Drive as a network volume, so the first time an app other than Finder touches it, macOS
   asks whether that app may access files on a network volume, and the app's file calls wait for
   the answer. Onboarding explains this. A process with no app to show the dialog (launchd jobs,
-  cron, SSH sessions) can fail with `EPERM`; `proofs status` should name the permission when it
+  cron, SSH sessions) can fail with `EPERM`; `slashfs status` should name the permission when it
   sees `stat` succeed and `open` fail. See ADR-0001.
 
 ## 9. Phase 0 spikes and go/no-go targets
@@ -303,7 +303,7 @@ rethought, not tuned.
 
 These were not decided explicitly; change them here if they are wrong.
 
-- Default mount point is `~/Proofs/<Drive name>`, because `/Volumes` needs root.
+- Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
 - The alpha ships as a signed, notarized binary through a Homebrew tap, using an Apple
   Developer ID.
 - Drive names and file names are only stored inside encrypted Manifest nodes.

@@ -8,12 +8,12 @@
 // Clerk (SPEC §4.2), one instance per environment. From the Clerk Dashboard:
 //   - CLERK_PUBLISHABLE_KEY: Configure > API keys. Public, so it lives here.
 //   - CLERK_SECRET_KEY: same page. A secret: see .dev.vars.example.
-//   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `proofs` CLI app >
+//   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `slashfs` CLI app >
 //     Client ID. The CLI signs in through that app; the Relayer refuses tokens from others.
 // Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "proofs-relayer-dev",
+  "name": "slashfs-relayer-dev",
   "main": "./src/index.ts",
   "compatibility_date": "2026-11-01",
   "upload_source_maps": true,
@@ -45,7 +45,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SponsorWallet", "UserQuota"] }],
   "env": {
     "production": {
-      "name": "proofs-relayer",
+      "name": "slashfs-relayer",
       "workers_dev": true,
       "preview_urls": false,
       "vars": {

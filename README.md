@@ -2,14 +2,14 @@
   <img height="120x" src="assets/wordmark.svg" />
 
   <p>
-    <a href="https://proofs.0verlabs.com"><img alt="Website" src="https://img.shields.io/badge/website-proofs.0verlabs.com-blue" /></a>
-    <a href="https://proofs.0verlabs.com/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-proofs.0verlabs.com/docs-blue" /></a>
+    <a href="https://slashfs.com"><img alt="Website" src="https://img.shields.io/badge/website-slashfs.com-blue" /></a>
+    <a href="https://slashfs.com/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-slashfs.com/docs-blue" /></a>
   </p>
 </div>
 
-**proofs** (`proof` + `fs`) is a zero-disk virtual drive. Terabytes of files appear as a normal drive on your machine, stream on demand over the network, and use zero local disk — backed by [0G Storage](https://0g.ai) with client-side end-to-end encryption and on-chain integrity proofs.
+**slashfs (/fs)** is a zero-disk virtual drive. Terabytes of files appear as a normal drive on your machine, stream on demand over the network, and use zero local disk — backed by [0G Storage](https://0g.ai) with client-side end-to-end encryption and on-chain integrity proofs.
 
-## Why proofs
+## Why slashfs
 
 - **Terabytes of files, zero bytes on disk.** Nothing is persisted locally; data is streamed from 0G and cached only in RAM.
 - **Open without downloading first.** Files stream the needed byte ranges on demand instead of pulling the whole file, so large files start opening quickly — bounded by your connection.
@@ -20,7 +20,7 @@
 
 ## How it works
 
-proofs mounts a userspace file server that the OS talks to like any local drive, then maps reads and writes to 0G Storage:
+slashfs mounts a userspace file server that the OS talks to like any local drive, then maps reads and writes to 0G Storage:
 
 - **Content** is cut into content-defined chunks, encrypted on your machine, and uploaded to 0G in packs, one transaction per commit.
 - **The filesystem tree** (folders, file metadata, chunk lists) is stored as encrypted manifests on 0G too. A small pointer to the latest manifest is the only mutable state.
@@ -43,19 +43,19 @@ Because old manifests are never changed, every commit is a complete version of t
 | :-- | :-- |
 | `crates/core` | The engine. No knowledge of NFS. |
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
-| `crates/cli` | The `proofs` binary. |
+| `crates/cli` | The `slashfs` binary. |
 | `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 
 Client (Rust, Apple Silicon):
 
 ```sh
-cargo run -p proofs-cli -- --version
+cargo run -p slashfs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
 The Galileo smoke test seeds a small folder through the dev Relayer and reads every file back
-in separate runs. It is a script you run by hand, not part of CI. It uses your own `proofs login`
+in separate runs. It is a script you run by hand, not part of CI. It uses your own `slashfs login`
 session, so sign in first:
 
 ```sh
@@ -63,18 +63,18 @@ scripts/galileo-smoke.sh
 ```
 
 Seed a folder to 0G Galileo and read a file back in a separate run. The Relayer pays for every
-Commit, so the Mac needs no wallet, only an invited account. `proofs login` opens the browser to
+Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the browser to
 sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
-cargo run -q --release -p proofs-cli -- login
-HEAD=$(cargo run -q --release -p proofs-cli -- seed ./some-folder)
-cargo run -q --release -p proofs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
+cargo run -q --release -p slashfs-cli -- login
+HEAD=$(cargo run -q --release -p slashfs-cli -- seed ./some-folder)
+cargo run -q --release -p slashfs-cli -- cat "$HEAD" path/in/folder.txt > out.txt
 ```
 
 The Galileo Relayer and its Clerk app are built in. To use another one, override them with
-`PROOFS_RELAYER_URL`, `PROOFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
-`PROOFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Relayer exists.
+`SLASHFS_RELAYER_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
+`SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Relayer exists.
 Reads need no sign-in.
 
 The Head holds the Drive Key, so keep it private. Pass `--network memory` to `seed` to try the
@@ -87,8 +87,8 @@ vp install
 vp dev                      # local Worker on Galileo settings; GET /health
 vp check && vp test
 vp run cf-typegen           # regenerate worker-configuration.d.ts after editing wrangler.jsonc
-vp run deploy:dev           # Worker proofs-relayer-dev, Galileo testnet
-vp run deploy:production    # Worker proofs-relayer, 0G mainnet
+vp run deploy:dev           # Worker slashfs-relayer-dev, Galileo testnet
+vp run deploy:production    # Worker slashfs-relayer, 0G mainnet
 ```
 
 Galileo and mainnet settings live in separate Cloudflare environments in
@@ -110,4 +110,4 @@ Before a Relayer can pay for Commits it needs:
 
 ## Documentation
 
-See [`SPEC.md`](SPEC.md) for the full technical specification, or visit [proofs.0verlabs.com/docs](https://proofs.0verlabs.com/docs).
+See [`SPEC.md`](SPEC.md) for the full technical specification, or visit [slashfs.com/docs](https://slashfs.com/docs).

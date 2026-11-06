@@ -2,10 +2,10 @@
 
 use crate::shard::ShardConfig;
 
-/// A result from `proofs-zg`.
+/// A result from `slashfs-zg`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Something `proofs-zg` could not do.
+/// Something `slashfs-zg` could not do.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {

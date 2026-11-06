@@ -3,7 +3,7 @@
 //!
 //! `galileo` and `mainnet` use the persistent 0G backend, so a Drive seeded in one run can
 //! be read with `cat` in another. Commits are paid for by the Relayer (SPEC §4.2): `seed`
-//! needs a `proofs login` session for the network, and no wallet. Reads need neither.
+//! needs a `slashfs login` session for the network, and no wallet. Reads need neither.
 //!
 //! `memory` is the in-RAM fake 0G. Nothing outlives the process, so it is only useful for
 //! trying `seed` offline and for tests.
@@ -14,21 +14,21 @@
 
 use anyhow::{Context, Result, bail};
 
-use proofs_core::Storage;
-use proofs_core::pack::Pack;
-use proofs_core::relayer::RelayerClient;
-use proofs_core::storage::TxSeq;
-use proofs_core::storage::fake::FakeStorage;
-use proofs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
+use slashfs_core::Storage;
+use slashfs_core::pack::Pack;
+use slashfs_core::relayer::RelayerClient;
+use slashfs_core::storage::TxSeq;
+use slashfs_core::storage::fake::FakeStorage;
+use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
 use crate::sign_in::{self, ClerkApp, SessionStore};
 
 /// Overrides the network's Relayer URL.
-pub const RELAYER_URL_ENV: &str = "PROOFS_RELAYER_URL";
+pub const RELAYER_URL_ENV: &str = "SLASHFS_RELAYER_URL";
 /// Overrides the network's Clerk issuer (the instance's Frontend API URL).
-pub const CLERK_ISSUER_ENV: &str = "PROOFS_CLERK_ISSUER";
+pub const CLERK_ISSUER_ENV: &str = "SLASHFS_CLERK_ISSUER";
 /// Overrides the network's Clerk OAuth client ID.
-pub const CLERK_CLIENT_ID_ENV: &str = "PROOFS_CLERK_CLIENT_ID";
+pub const CLERK_CLIENT_ID_ENV: &str = "SLASHFS_CLERK_CLIENT_ID";
 
 /// Marks a built-in address that has no real value yet.
 const PLACEHOLDER: &str = "REPLACE";
@@ -55,7 +55,7 @@ impl Network {
     }
 }
 
-/// The proofs services for one 0G network.
+/// The slashfs services for one 0G network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Services {
     /// The Relayer that pays for Commits.
@@ -75,12 +75,12 @@ impl Services {
         let (relayer, issuer, client_id) = match network {
             Network::Memory => bail!("the in-memory store needs no sign-in"),
             Network::Galileo => (
-                "https://proofs-relayer-dev.luckzivanius.workers.dev",
+                "https://slashfs-relayer-dev.luckzivanius.workers.dev",
                 "https://ultimate-lacewing-7485.clerk.accounts.dev",
                 "uUuvXGTAvTQrknxs",
             ),
             Network::Mainnet => (
-                "https://proofs-relayer.REPLACE-ME.workers.dev",
+                "https://slashfs-relayer.REPLACE-ME.workers.dev",
                 "https://clerk.REPLACE-ME.example",
                 "REPLACE_ME",
             ),
@@ -151,14 +151,14 @@ pub fn connect(network: Network, access: Access<'_>) -> Result<Backend> {
 }
 
 impl Storage for Backend {
-    fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> proofs_core::Result<Vec<TxSeq>> {
+    fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> slashfs_core::Result<Vec<TxSeq>> {
         match self {
             Self::Memory(s) => s.commit(drive_id, packs),
             Self::ZeroG(s) => s.commit(drive_id, packs),
         }
     }
 
-    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> proofs_core::Result<Vec<u8>> {
+    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> slashfs_core::Result<Vec<u8>> {
         match self {
             Self::Memory(s) => s.read_range(tx_seq, offset, length),
             Self::ZeroG(s) => s.read_range(tx_seq, offset, length),

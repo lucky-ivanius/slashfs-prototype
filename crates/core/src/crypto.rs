@@ -33,9 +33,9 @@ pub const SEAL_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 pub const CHUNK_ID_LEN: usize = 32;
 
 /// HKDF `info` strings that separate the three derived subkeys (SPEC §5.1).
-const INFO_CHUNK_ID: &[u8] = b"proofs/v1/chunk-id";
-const INFO_CHUNK_ENC: &[u8] = b"proofs/v1/chunk-encryption";
-const INFO_MANIFEST_ENC: &[u8] = b"proofs/v1/manifest-encryption";
+const INFO_CHUNK_ID: &[u8] = b"slashfs/v1/chunk-id";
+const INFO_CHUNK_ENC: &[u8] = b"slashfs/v1/chunk-encryption";
+const INFO_MANIFEST_ENC: &[u8] = b"slashfs/v1/manifest-encryption";
 
 /// A Drive's 256-bit root key. Every other key is derived from it (SPEC §5.1).
 ///

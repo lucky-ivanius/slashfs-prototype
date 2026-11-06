@@ -5,10 +5,10 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use proofs_core::manifest::{FileNode, FolderNode, Kind, Location};
-use proofs_core::reader::{DriveReader, FETCH_WORKERS, NodeKind, ReaderConfig};
-use proofs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use proofs_core::{Error, Head, SourceDir, seed};
+use slashfs_core::manifest::{FileNode, FolderNode, Kind, Location};
+use slashfs_core::reader::{DriveReader, FETCH_WORKERS, NodeKind, ReaderConfig};
+use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::{Error, Head, SourceDir, seed};
 
 /// A deterministic pseudo-random byte stream, so FastCDC finds several cut points.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -60,12 +60,12 @@ impl Storage for Recording {
     fn commit(
         &self,
         drive_id: &[u8; 32],
-        packs: &[proofs_core::pack::Pack],
-    ) -> proofs_core::Result<Vec<TxSeq>> {
+        packs: &[slashfs_core::pack::Pack],
+    ) -> slashfs_core::Result<Vec<TxSeq>> {
         self.inner.commit(drive_id, packs)
     }
 
-    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> proofs_core::Result<Vec<u8>> {
+    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> slashfs_core::Result<Vec<u8>> {
         {
             let mut c = self.concurrency.lock().unwrap();
             c.0 += 1;

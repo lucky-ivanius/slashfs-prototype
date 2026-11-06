@@ -26,7 +26,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo run --locked -p proofs-cli -- --version
+      - run: cargo run --locked -p slashfs-cli -- --version
 
   relayer:
     runs-on: blacksmith-4vcpu-ubuntu-2404

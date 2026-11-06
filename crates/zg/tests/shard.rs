@@ -1,7 +1,7 @@
 //! Shard configs and covering sets, against the 0G SDK's `common/shard.rs` behaviour.
 
-use proofs_zg::{ShardConfig, ShardedNode, ShardedNodes, check_replica, select};
 use serde_json::json;
+use slashfs_zg::{ShardConfig, ShardedNode, ShardedNodes, check_replica, select};
 
 fn config(shard_id: u64, num_shard: u64) -> ShardConfig {
     ShardConfig {

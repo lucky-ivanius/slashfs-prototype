@@ -1,7 +1,7 @@
 //! Mounting and unmounting a served Drive with the macOS tools (ADR-0001, SPEC §6).
 //!
-//! The server exports the Drive as `/proofs-<id>`, so its mounts are easy to tell apart
-//! from other NFS mounts: their source is `localhost:/proofs-<id>`. Mounts are found with
+//! The server exports the Drive as `/slashfs-<id>`, so its mounts are easy to tell apart
+//! from other NFS mounts: their source is `localhost:/slashfs-<id>`. Mounts are found with
 //! `getfsstat(MNT_NOWAIT)`, which reads the kernel's mount table without touching the
 //! mounted Drive. Touching it could block on a dead server (the mount is `hard`) or set
 //! off macOS's network-volume prompt.
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 /// Every export name the server uses starts with this.
-pub const EXPORT_PREFIX: &str = "proofs-";
+pub const EXPORT_PREFIX: &str = "slashfs-";
 
 /// The `mount_nfs` program.
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
@@ -94,7 +94,7 @@ fn check(program: &str, output: &Output) -> io::Result<()> {
 /// A mounted Drive, as the kernel's mount table lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mounted {
-    /// What was mounted, `localhost:/proofs-<id>`.
+    /// What was mounted, `localhost:/slashfs-<id>`.
     pub source: String,
     /// Where it is mounted.
     pub mountpoint: PathBuf,
@@ -140,12 +140,12 @@ fn c_str(field: &[libc::c_char]) -> String {
         .unwrap_or_default()
 }
 
-/// Every mounted proofs Drive.
+/// Every mounted slashfs Drive.
 ///
 /// # Errors
 ///
 /// Returns an error if the mount table cannot be read.
-pub fn proofs_mounts() -> io::Result<Vec<Mounted>> {
+pub fn slashfs_mounts() -> io::Result<Vec<Mounted>> {
     let prefix = source(EXPORT_PREFIX);
     Ok(mount_table()?
         .into_iter()
@@ -193,7 +193,7 @@ mod tests {
     fn a_drive_is_mounted_from_its_own_export() {
         assert_eq!(
             source(&export_name("ab12cd34")),
-            "localhost:/proofs-ab12cd34"
+            "localhost:/slashfs-ab12cd34"
         );
     }
 
@@ -201,6 +201,6 @@ mod tests {
     fn the_root_file_system_is_found_in_the_mount_table() {
         let root = mounted_at(Path::new("/")).expect("read mount table");
         assert!(root.is_some());
-        assert!(proofs_mounts().is_ok());
+        assert!(slashfs_mounts().is_ok());
     }
 }

@@ -1,5 +1,5 @@
 //! The `MountAdapter` for macOS (SPEC §4.1, ADR-0001): a loopback NFSv3 server, built on
-//! `nfsserve`, that serves a Drive from `proofs-core` and is mounted with `mount_nfs`.
+//! `nfsserve`, that serves a Drive from `slashfs-core` and is mounted with `mount_nfs`.
 //!
 //! [`DriveFs`] answers NFS calls from a [`DriveReader`]. The mount is read-only for now
 //! (issue #6): every change is refused with `NFS3ERR_ROFS`. [`mount`] holds the
@@ -23,8 +23,8 @@ use nfsserve::nfs::{
     nfstime3, post_op_attr, sattr3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use proofs_core::reader::{Attr, DriveReader, NodeKind};
-use proofs_core::{Error, Storage};
+use slashfs_core::reader::{Attr, DriveReader, NodeKind};
+use slashfs_core::{Error, Storage};
 
 /// The read size the server advertises in FSINFO. `nfsserve`'s default of 124 KiB caps
 /// the macOS client's reads below the `rsize` mount option (ADR-0001).
@@ -34,8 +34,8 @@ pub const READ_SIZE: u32 = 1024 * 1024;
 /// client for up to 30 s when replies are delayed (ADR-0001). Nothing writes yet.
 pub const WRITE_SIZE: u32 = 256 * 1024;
 
-/// The `fsid` every node reports: "proofs" in ASCII.
-const FSID: u64 = 0x7072_6f6f_6673;
+/// The `fsid` every node reports: "slashfs" in ASCII.
+const FSID: u64 = 0x0073_6c61_7368_6673;
 
 /// An `nfsserve` file system that serves one Drive, read-only.
 pub struct DriveFs<S> {
@@ -71,7 +71,7 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
     async fn call<T: Send + 'static>(
         &self,
         op: &'static str,
-        f: impl FnOnce(&DriveReader<S>) -> proofs_core::Result<T> + Send + 'static,
+        f: impl FnOnce(&DriveReader<S>) -> slashfs_core::Result<T> + Send + 'static,
     ) -> Result<T, nfsstat3> {
         let reader = Arc::clone(&self.reader);
         match tokio::task::spawn_blocking(move || f(&reader)).await {

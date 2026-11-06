@@ -12,6 +12,6 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
-proofs-core = { path = "crates/core" }
-proofs-nfs = { path = "crates/nfs" }
-proofs-zg = { path = "crates/zg" }
+slashfs-core = { path = "crates/core" }
+slashfs-nfs = { path = "crates/nfs" }
+slashfs-zg = { path = "crates/zg" }

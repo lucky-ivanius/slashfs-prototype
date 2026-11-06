@@ -4,7 +4,7 @@
 mod common;
 
 use common::sample;
-use proofs_zg::{
+use slashfs_zg::{
     Error, MerkleTree, SECTOR_SIZE, SEGMENT_SIZE, SegmentWithProof, data_segments, segment_range,
 };
 

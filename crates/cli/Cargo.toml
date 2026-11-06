@@ -1,20 +1,20 @@
 [package]
-name = "proofs-cli"
-description = "The proofs command-line client and launchd agent."
+name = "slashfs-cli"
+description = "The slashfs command-line client and launchd agent."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "proofs"
+name = "slashfs"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
-proofs-core.workspace = true
-proofs-nfs.workspace = true
+slashfs-core.workspace = true
+slashfs-nfs.workspace = true
 # The NFS server `mount` runs (ADR-0001), and the runtime it runs on.
 nfsserve = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
@@ -22,8 +22,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "tim
 libc = "0.2"
 # Server warnings to stderr. Never to a file (SPEC §1), and never file names (SPEC §10).
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-# `proofs login`: OAuth 2.0 with PKCE against Clerk (SPEC §4.2). The same reqwest release
-# as proofs-core and proofs-zg, so there is one HTTP stack. `form` posts the token
+# `slashfs login`: OAuth 2.0 with PKCE against Clerk (SPEC §4.2). The same reqwest release
+# as slashfs-core and slashfs-zg, so there is one HTTP stack. `form` posts the token
 # request; `blocking` because the CLI's commands are synchronous.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls"] }
 serde = { version = "1", features = ["derive"] }
@@ -38,5 +38,5 @@ security-framework = "3"
 
 [dev-dependencies]
 tempfile = "3"
-# A local fake Clerk for `proofs login`'s tests.
+# A local fake Clerk for `slashfs login`'s tests.
 mockito = "1.7"

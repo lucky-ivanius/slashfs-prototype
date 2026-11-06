@@ -1,14 +1,14 @@
 //! Reads a real directory into an in-memory [`SourceDir`] for seeding.
 //!
 //! This is the only place the CLI touches the local filesystem, and it only *reads*
-//! (SPEC §1: proofs never writes Drive content to disk). Symlinks are not followed, so a
+//! (SPEC §1: slashfs never writes Drive content to disk). Symlinks are not followed, so a
 //! seed cannot escape the directory it was pointed at.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use proofs_core::{SourceDir, SourceEntry};
+use slashfs_core::{SourceDir, SourceEntry};
 
 /// Reads the directory at `path` into a [`SourceDir`].
 ///
@@ -36,7 +36,7 @@ fn read_dir_inner(path: &Path) -> Result<SourceDir> {
         let meta = std::fs::symlink_metadata(&child)
             .with_context(|| format!("reading {}", child.display()))?;
         if meta.file_type().is_symlink() {
-            eprintln!("proofs: skipping symlink {}", child.display());
+            eprintln!("slashfs: skipping symlink {}", child.display());
             continue;
         }
         if meta.is_dir() {
@@ -68,15 +68,15 @@ pub fn file_count(dir: &SourceDir) -> usize {
 ///
 /// Returns an error on the first file that is missing, unreadable, or does not match.
 pub fn verify_round_trip(
-    store: &impl proofs_core::Storage,
-    head: &proofs_core::Head,
+    store: &impl slashfs_core::Storage,
+    head: &slashfs_core::Head,
     source: &SourceDir,
 ) -> Result<()> {
     let mut paths = Vec::new();
     collect_files(source, String::new(), &mut paths);
     for (path, want) in paths {
-        let got =
-            proofs_core::cat(store, head, &path).with_context(|| format!("reading {path} back"))?;
+        let got = slashfs_core::cat(store, head, &path)
+            .with_context(|| format!("reading {path} back"))?;
         anyhow::ensure!(got == *want, "{path} did not round-trip byte-identical");
     }
     Ok(())
