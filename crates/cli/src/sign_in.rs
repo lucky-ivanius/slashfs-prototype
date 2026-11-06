@@ -1,7 +1,7 @@
-//! Signing in with Clerk (SPEC §4.2): `proofs login`, and the access token every Relayer
+//! Signing in with Clerk (SPEC §4.2): `slashfs login`, and the access token every Relayer
 //! call carries.
 //!
-//! `proofs login` runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
+//! `slashfs login` runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
 //! OAuth application, a public client. It opens the browser at Clerk's sign-in page and
 //! waits for the redirect on a one-shot listener at `http://127.0.0.1:<random port>/callback`,
 //! then exchanges the code for an access token and a refresh token.
@@ -21,7 +21,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// How long `proofs login` waits for the browser to come back.
+/// How long `slashfs login` waits for the browser to come back.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Refresh an access token this long before it expires, so a call never carries one that
@@ -31,7 +31,7 @@ const REFRESH_MARGIN_SECS: u64 = 120;
 /// `offline_access` is what makes Clerk issue a refresh token.
 const SCOPES: &str = "offline_access";
 
-/// A Clerk instance's OAuth application, which `proofs` signs in through.
+/// A Clerk instance's OAuth application, which `slashfs` signs in through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClerkApp {
     /// The instance's Frontend API URL, which issues the tokens.
@@ -82,7 +82,7 @@ pub trait SessionStore {
 pub struct Keychain;
 
 impl Keychain {
-    const SERVICE: &str = "dev.proofs.session";
+    const SERVICE: &str = "com.slashfs.session";
 }
 
 /// `errSecItemNotFound`.
@@ -167,7 +167,7 @@ pub fn login(
             bail!("sign-in did not complete: {detail}");
         }
         if param("state") != Some(state.as_str()) {
-            bail!("the sign-in redirect does not belong to this login; run `proofs login` again");
+            bail!("the sign-in redirect does not belong to this login; run `slashfs login` again");
         }
         let code = param("code").context("the sign-in redirect carried no code")?;
         token_request(
@@ -191,20 +191,20 @@ pub fn login(
 ///
 /// # Errors
 ///
-/// Returns an error telling the user to run `proofs login` if there is no session or it
+/// Returns an error telling the user to run `slashfs login` if there is no session or it
 /// can no longer be refreshed, or if the store fails.
 pub fn access_token(app: &ClerkApp, store: &dyn SessionStore) -> Result<String> {
     let key = app.session_key();
     let session = store
         .load(&key)?
-        .ok_or_else(|| anyhow!("you are not signed in; run `proofs login`"))?;
+        .ok_or_else(|| anyhow!("you are not signed in; run `slashfs login`"))?;
     let now = now();
     if session.expires_at > now + REFRESH_MARGIN_SECS {
         return Ok(session.access_token);
     }
     let refresh_token = session
         .refresh_token
-        .ok_or_else(|| anyhow!("your sign-in has expired; run `proofs login`"))?;
+        .ok_or_else(|| anyhow!("your sign-in has expired; run `slashfs login`"))?;
     let tokens = token_request(
         app,
         &[
@@ -214,7 +214,7 @@ pub fn access_token(app: &ClerkApp, store: &dyn SessionStore) -> Result<String> 
         ],
     )
     .map_err(|e| match e.downcast_ref::<Refused>() {
-        Some(_) => anyhow!("your sign-in has expired or was revoked; run `proofs login`"),
+        Some(_) => anyhow!("your sign-in has expired or was revoked; run `slashfs login`"),
         None => e,
     })?;
     let session = tokens.into_session(Some(refresh_token), now);
@@ -328,12 +328,12 @@ fn request_target(stream: &TcpStream) -> Option<String> {
 
 fn answer_browser(mut stream: TcpStream, signed_in: bool) {
     let message = if signed_in {
-        "Signed in to proofs. You can close this tab and go back to the terminal."
+        "Signed in to slashfs. You can close this tab and go back to the terminal."
     } else {
-        "Sign-in to proofs did not complete. The terminal says why."
+        "Sign-in to slashfs did not complete. The terminal says why."
     };
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>proofs</title><p style=\"font: 16px system-ui; margin: 3em\">{message}</p>"
+        "<!doctype html><meta charset=utf-8><title>slashfs</title><p style=\"font: 16px system-ui; margin: 3em\">{message}</p>"
     );
     // The terminal reports the outcome either way, so a closed tab is not an error.
     let _ = write!(
@@ -385,7 +385,7 @@ mod tests {
     fn app(clerk: &mockito::Server) -> ClerkApp {
         ClerkApp {
             issuer: clerk.url(),
-            client_id: "proofs-cli".to_string(),
+            client_id: "slashfs-cli".to_string(),
         }
     }
 
@@ -427,7 +427,7 @@ mod tests {
             .match_body(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("grant_type".into(), "authorization_code".into()),
                 Matcher::UrlEncoded("code".into(), "the-code".into()),
-                Matcher::UrlEncoded("client_id".into(), "proofs-cli".into()),
+                Matcher::UrlEncoded("client_id".into(), "slashfs-cli".into()),
             ]))
             .with_body_from_request(move |request| {
                 let form: HashMap<String, String> =
@@ -451,7 +451,7 @@ mod tests {
         token.assert();
         let opened = opened.lock().unwrap().clone().unwrap();
         assert_eq!(opened.path(), "/oauth/authorize");
-        assert_eq!(query_param(&opened, "client_id"), "proofs-cli");
+        assert_eq!(query_param(&opened, "client_id"), "slashfs-cli");
         assert_eq!(query_param(&opened, "code_challenge_method"), "S256");
         // The verifier sent to Clerk is the one the challenge was made from.
         assert_eq!(
@@ -507,7 +507,7 @@ mod tests {
 
         let err = access_token(&app(&clerk), &MemoryStore::default()).unwrap_err();
 
-        assert!(err.to_string().contains("proofs login"), "{err}");
+        assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 
     #[test]
@@ -535,7 +535,7 @@ mod tests {
             .match_body(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("grant_type".into(), "refresh_token".into()),
                 Matcher::UrlEncoded("refresh_token".into(), "rt-old".into()),
-                Matcher::UrlEncoded("client_id".into(), "proofs-cli".into()),
+                Matcher::UrlEncoded("client_id".into(), "slashfs-cli".into()),
             ]))
             .with_body(r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":86400}"#)
             .create();
@@ -575,6 +575,6 @@ mod tests {
 
         let err = access_token(&app, &store).unwrap_err();
 
-        assert!(err.to_string().contains("proofs login"), "{err}");
+        assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 }

@@ -1,4 +1,4 @@
-//! CLI tests for `proofs seed` and `proofs cat` (issue #5). They run without the network:
+//! CLI tests for `slashfs seed` and `slashfs cat` (issue #5). They run without the network:
 //! `seed` goes to the in-memory store, and the 0G paths are only exercised up to the
 //! checks that fail before any network call. The real round-trip on Galileo is the
 //! smoke test script `scripts/galileo-smoke.sh`.
@@ -26,12 +26,12 @@ fn sample_tree() -> tempfile::TempDir {
 #[test]
 fn seed_prints_a_head_and_verifies_the_round_trip() {
     let tree = sample_tree();
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .arg("seed")
         .arg(tree.path())
         .args(["--network", "memory"])
         .output()
-        .expect("run proofs seed");
+        .expect("run slashfs seed");
 
     assert!(
         output.status.success(),
@@ -52,62 +52,62 @@ fn seed_prints_a_head_and_verifies_the_round_trip() {
 
 #[test]
 fn seed_on_a_missing_directory_fails_cleanly() {
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .arg("seed")
         .arg("/no/such/directory/here")
         .args(["--network", "memory"])
         .output()
-        .expect("run proofs seed");
+        .expect("run slashfs seed");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.starts_with("proofs:"), "stderr: {stderr}");
+    assert!(stderr.starts_with("slashfs:"), "stderr: {stderr}");
 }
 
 #[test]
 fn seeding_to_0g_without_signing_in_says_to_log_in_and_needs_no_wallet() {
     let tree = sample_tree();
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .arg("seed")
         .arg(tree.path())
         // A Clerk app nobody has signed in to, so no Keychain session exists for it. The
         // Relayer URL is unroutable: the run must stop before calling anything.
         .env(
-            "PROOFS_CLERK_ISSUER",
+            "SLASHFS_CLERK_ISSUER",
             "https://clerk.never-signed-in.invalid",
         )
-        .env("PROOFS_CLERK_CLIENT_ID", "proofs-cli-test")
-        .env("PROOFS_RELAYER_URL", "http://127.0.0.1:9")
+        .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
+        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
         .output()
-        .expect("run proofs seed");
+        .expect("run slashfs seed");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("proofs login"), "stderr: {stderr}");
+    assert!(stderr.contains("slashfs login"), "stderr: {stderr}");
     assert!(!stderr.contains("committing 3 file"), "stderr: {stderr}");
 }
 
 #[test]
 fn signing_in_to_a_network_that_is_not_set_up_names_the_overrides() {
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .args(["login", "--network", "mainnet"])
-        .env_remove("PROOFS_CLERK_ISSUER")
-        .env_remove("PROOFS_CLERK_CLIENT_ID")
-        .env_remove("PROOFS_RELAYER_URL")
+        .env_remove("SLASHFS_CLERK_ISSUER")
+        .env_remove("SLASHFS_CLERK_CLIENT_ID")
+        .env_remove("SLASHFS_RELAYER_URL")
         .output()
-        .expect("run proofs login");
+        .expect("run slashfs login");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PROOFS_CLERK_ISSUER"), "stderr: {stderr}");
+    assert!(stderr.contains("SLASHFS_CLERK_ISSUER"), "stderr: {stderr}");
 }
 
 #[test]
 fn cat_rejects_a_malformed_head_before_connecting() {
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .args(["cat", "not-a-head", "a.txt"])
         .output()
-        .expect("run proofs cat");
+        .expect("run slashfs cat");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -117,10 +117,10 @@ fn cat_rejects_a_malformed_head_before_connecting() {
 #[test]
 fn cat_from_the_in_memory_store_explains_why_it_cannot_work() {
     let head = "00".repeat(88);
-    let output = Command::new(env!("CARGO_BIN_EXE_proofs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .args(["cat", &head, "a.txt", "--network", "memory"])
         .output()
-        .expect("run proofs cat");
+        .expect("run slashfs cat");
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);

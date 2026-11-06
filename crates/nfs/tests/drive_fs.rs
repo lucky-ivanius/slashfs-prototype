@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use nfsserve::nfs::{ftype3, nfsstat3, sattr3};
 use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
-use proofs_core::reader::{DriveReader, ReaderConfig};
-use proofs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use proofs_core::{SourceDir, seed};
-use proofs_nfs::DriveFs;
+use slashfs_core::reader::{DriveReader, ReaderConfig};
+use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::{SourceDir, seed};
+use slashfs_nfs::DriveFs;
 
 /// The fake 0G, with a switch that makes every read hang for longer than the deadline.
 #[derive(Default)]
@@ -23,12 +23,12 @@ impl Storage for Store {
     fn commit(
         &self,
         drive_id: &[u8; 32],
-        packs: &[proofs_core::pack::Pack],
-    ) -> proofs_core::Result<Vec<TxSeq>> {
+        packs: &[slashfs_core::pack::Pack],
+    ) -> slashfs_core::Result<Vec<TxSeq>> {
         self.inner.commit(drive_id, packs)
     }
 
-    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> proofs_core::Result<Vec<u8>> {
+    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> slashfs_core::Result<Vec<u8>> {
         if self.hang.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -36,7 +36,7 @@ impl Storage for Store {
     }
 }
 
-const HELLO: &[u8] = b"Hello from a proofs Drive.\n";
+const HELLO: &[u8] = b"Hello from a slashfs Drive.\n";
 
 fn drive() -> (Arc<Store>, DriveFs<Store>) {
     let mut docs = SourceDir::new();

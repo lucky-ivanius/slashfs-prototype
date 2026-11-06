@@ -1,4 +1,4 @@
-//! proofs' own minimal 0G Storage client (ADR-0007).
+//! slashfs's own minimal 0G Storage client (ADR-0007).
 //!
 //! It deals only in 0G concepts, and knows nothing about Packs, Drives or the Relayer.
 //!
@@ -17,7 +17,7 @@
 //! wrote.
 //!
 //! ```
-//! use proofs_zg::{MerkleTree, SegmentWithProof};
+//! use slashfs_zg::{MerkleTree, SegmentWithProof};
 //!
 //! let file = b"hello, 0G";
 //! let tree = MerkleTree::new(file)?;
@@ -32,7 +32,7 @@
 //! let segment = SegmentWithProof::new(file, &tree, 0)?;
 //! assert_eq!(segment.data.len(), 256);
 //! segment.validate()?;
-//! # Ok::<(), proofs_zg::Error>(())
+//! # Ok::<(), slashfs_zg::Error>(())
 //! ```
 
 pub mod error;

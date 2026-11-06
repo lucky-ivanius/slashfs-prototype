@@ -1,6 +1,6 @@
 //! The engine's error type (err-thiserror-lib).
 
-/// A result from the proofs engine.
+/// A result from the slashfs engine.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Something the engine could not do.

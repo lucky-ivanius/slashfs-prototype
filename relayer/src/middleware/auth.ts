@@ -1,5 +1,5 @@
 /**
- * The sign-in check (SPEC §4.2). `proofs login` gets an OAuth access token from the Clerk
+ * The sign-in check (SPEC §4.2). `slashfs login` gets an OAuth access token from the Clerk
  * instance's OAuth application; the client sends it as a bearer token on every call.
  *
  * `@clerk/hono` verifies the token: its signature against the instance's keys (fetched with
@@ -54,5 +54,5 @@ export const requireSignIn = createMiddleware<AppEnv>(async (c, next) => {
 });
 
 function notSignedIn(reason: string): RelayerError {
-  return new RelayerError(401, "not_signed_in", `${reason}; run \`proofs login\``);
+  return new RelayerError(401, "not_signed_in", `${reason}; run \`slashfs login\``);
 }

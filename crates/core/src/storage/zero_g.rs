@@ -16,10 +16,10 @@
 //!   used.
 //!
 //! The Merkle tree, segment proofs, shard configs and the storage-node and indexer RPC
-//! all come from `proofs-zg`, proofs' own 0G client (ADR-0007). This module only turns
-//! Packs into `proofs-zg` calls.
+//! all come from `slashfs-zg`, slashfs's own 0G client (ADR-0007). This module only turns
+//! Packs into `slashfs-zg` calls.
 //!
-//! `proofs-zg` is async; this type owns a Tokio runtime and blocks on it, so the
+//! `slashfs-zg` is async; this type owns a Tokio runtime and blocks on it, so the
 //! [`Storage`] trait stays synchronous. Do not call it from inside another Tokio runtime.
 
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail, ensure};
 use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt};
-use proofs_zg::{
+use slashfs_zg::{
     FileInfo, IndexerClient, MerkleTree, SegmentWithProof, ShardedNode, StorageNodeClient,
     check_replica, data_segments, segment_range,
 };
@@ -600,15 +600,15 @@ struct Retry {
 }
 
 /// Runs `call` until it succeeds, fails for a reason another try cannot fix, or has been
-/// tried `retry.attempts` times. `proofs-zg` never retries on its own.
+/// tried `retry.attempts` times. `slashfs-zg` never retries on its own.
 ///
 /// Only transport failures are retried: no answer, or an HTTP error status from something
 /// in front of the node. A JSON-RPC error is the node's considered answer, such as a
 /// rejected proof or a duplicate upload, so it is returned at once.
-async fn with_retries<T, F, Fut>(retry: Retry, mut call: F) -> proofs_zg::Result<T>
+async fn with_retries<T, F, Fut>(retry: Retry, mut call: F) -> slashfs_zg::Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = proofs_zg::Result<T>>,
+    Fut: Future<Output = slashfs_zg::Result<T>>,
 {
     let mut attempt = 1;
     loop {
@@ -622,16 +622,16 @@ where
     }
 }
 
-fn is_transient(err: &proofs_zg::Error) -> bool {
+fn is_transient(err: &slashfs_zg::Error) -> bool {
     matches!(
         err,
-        proofs_zg::Error::Http { .. } | proofs_zg::Error::HttpStatus { .. }
+        slashfs_zg::Error::Http { .. } | slashfs_zg::Error::HttpStatus { .. }
     )
 }
 
 /// Turns a backend error into the engine's, keeping the whole cause chain as text.
 ///
-/// `proofs-zg` and the Relayer client return their own error types; this module wraps
+/// `slashfs-zg` and the Relayer client return their own error types; this module wraps
 /// them in `anyhow` to add context, and the public API still only exposes [`Error`].
 fn storage_error(err: anyhow::Error) -> Error {
     Error::Storage(format!("{err:#}"))
@@ -641,7 +641,7 @@ fn storage_error(err: anyhow::Error) -> Error {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use proofs_zg::{ShardConfig, Transaction};
+    use slashfs_zg::{ShardConfig, Transaction};
 
     use super::*;
     use crate::storage::SEGMENT_SIZE;
@@ -899,8 +899,8 @@ mod tests {
         calls.assert_async().await;
     }
 
-    fn http_status_error() -> proofs_zg::Error {
-        proofs_zg::Error::HttpStatus {
+    fn http_status_error() -> slashfs_zg::Error {
+        slashfs_zg::Error::HttpStatus {
             method: "zgs_getFileInfoByTxSeq",
             url: "http://node".to_string(),
             status: 502,
@@ -932,7 +932,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(matches!(err, proofs_zg::Error::HttpStatus { .. }), "{err}");
+        assert!(matches!(err, slashfs_zg::Error::HttpStatus { .. }), "{err}");
         assert_eq!(tries.load(Ordering::Relaxed), NO_WAIT.attempts);
     }
 
@@ -941,7 +941,7 @@ mod tests {
         let tries = AtomicU32::new(0);
         let err = with_retries(NO_WAIT, || async {
             tries.fetch_add(1, Ordering::Relaxed);
-            Err::<(), _>(proofs_zg::Error::Rpc {
+            Err::<(), _>(slashfs_zg::Error::Rpc {
                 method: "zgs_uploadSegments",
                 url: "http://node".to_string(),
                 code: -32602,
@@ -951,7 +951,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(matches!(err, proofs_zg::Error::Rpc { .. }), "{err}");
+        assert!(matches!(err, slashfs_zg::Error::Rpc { .. }), "{err}");
         assert_eq!(tries.load(Ordering::Relaxed), 1);
     }
 

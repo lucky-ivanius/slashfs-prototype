@@ -3,8 +3,8 @@
 mod common;
 
 use common::{answer, hash, hash_hex, only_call};
-use proofs_zg::{Error, IndexerClient, ShardConfig, ShardedNode, check_replica};
 use serde_json::{Value, json};
+use slashfs_zg::{Error, IndexerClient, ShardConfig, ShardedNode, check_replica};
 
 fn record(url: &str, shard_id: u64, num_shard: u64) -> Value {
     json!({

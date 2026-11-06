@@ -1,6 +1,6 @@
 [package]
-name = "proofs-zg"
-description = "proofs' own minimal 0G Storage client (ADR-0007): the 0G Merkle tree, shard configs, and JSON-RPC clients for storage nodes and the indexer."
+name = "slashfs-zg"
+description = "slashfs's own minimal 0G Storage client (ADR-0007): the 0G Merkle tree, shard configs, and JSON-RPC clients for storage nodes and the indexer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

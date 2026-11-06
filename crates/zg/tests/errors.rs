@@ -1,6 +1,6 @@
 //! What `MerkleTree` refuses.
 
-use proofs_zg::{Error, MerkleTree, SEGMENT_SIZE};
+use slashfs_zg::{Error, MerkleTree, SEGMENT_SIZE};
 
 #[test]
 fn empty_data_has_no_tree() {

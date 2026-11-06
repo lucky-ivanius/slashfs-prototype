@@ -1243,84 +1243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proofs-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "libc",
- "mockito",
- "nfsserve",
- "proofs-core",
- "proofs-nfs",
- "rand 0.8.8",
- "reqwest",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "proofs-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bincode",
- "blake3",
- "chacha20poly1305",
- "fastcdc",
- "futures",
- "hex",
- "hkdf",
- "mockito",
- "proofs-zg",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "proofs-nfs"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "libc",
- "nfsserve",
- "proofs-core",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "proofs-zg"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "mockito",
- "reqwest",
- "serde",
- "serde_json",
- "sha3",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1871,6 +1793,84 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slashfs-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "libc",
+ "mockito",
+ "nfsserve",
+ "rand 0.8.8",
+ "reqwest",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slashfs-core",
+ "slashfs-nfs",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "slashfs-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bincode",
+ "blake3",
+ "chacha20poly1305",
+ "fastcdc",
+ "futures",
+ "hex",
+ "hkdf",
+ "mockito",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slashfs-zg",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "slashfs-nfs"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "nfsserve",
+ "slashfs-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "slashfs-zg"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "mockito",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "smallvec"

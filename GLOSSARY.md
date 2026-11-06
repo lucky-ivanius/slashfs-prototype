@@ -1,6 +1,6 @@
-# proofs
+# slashfs
 
-proofs is a zero-disk virtual drive: files appear as a normal drive on the user's machine, while their encrypted contents live on 0G Storage and are only ever held locally in RAM.
+slashfs (/fs) is a zero-disk virtual drive: files appear as a normal drive on the user's machine, while their encrypted contents live on 0G Storage and are only ever held locally in RAM.
 
 ## Drives and keys
 
@@ -59,5 +59,5 @@ _Avoid_: Dirty, unsynced, cached
 ## Infrastructure
 
 **Relayer**:
-The proofs service that checks a user's sign-in and quota and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
+The slashfs service that checks a user's sign-in and quota and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
 _Avoid_: Backend, proxy, gas station

@@ -1,9 +1,9 @@
 //! End-to-end tests for the first path through the engine: seed a folder, read it back
 //! (issue #5). Everything runs against the in-RAM fake 0G, so these need no network.
 
-use proofs_core::manifest::{FileNode, FolderNode, Location};
-use proofs_core::storage::{Storage, TxSeq, fake::FakeStorage};
-use proofs_core::{Error, SourceDir, cat, read, seed};
+use slashfs_core::manifest::{FileNode, FolderNode, Location};
+use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::{Error, SourceDir, cat, read, seed};
 
 /// A deterministic pseudo-random byte stream, so files are incompressible and FastCDC
 /// finds several cut points, without pulling in a rng crate for the test.
@@ -150,8 +150,8 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
         fn commit(
             &self,
             drive_id: &[u8; 32],
-            packs: &[proofs_core::pack::Pack],
-        ) -> proofs_core::Result<Vec<TxSeq>> {
+            packs: &[slashfs_core::pack::Pack],
+        ) -> slashfs_core::Result<Vec<TxSeq>> {
             self.inner.commit(drive_id, packs)
         }
         fn read_range(
@@ -159,7 +159,7 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
             tx_seq: TxSeq,
             offset: u64,
             length: u64,
-        ) -> proofs_core::Result<Vec<u8>> {
+        ) -> slashfs_core::Result<Vec<u8>> {
             let mut data = self.inner.read_range(tx_seq, offset, length)?;
             if let Some(b) = data.last_mut() {
                 *b ^= 0x01; // flip one byte
@@ -220,7 +220,7 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
 
 /// Reads back the file node for `path` by walking the Manifest, for white-box checks.
 /// Returns the node and the Pack it was read from, which its references count from.
-fn file_node(store: &impl Storage, head: &proofs_core::Head, path: &str) -> (FileNode, TxSeq) {
+fn file_node(store: &impl Storage, head: &slashfs_core::Head, path: &str) -> (FileNode, TxSeq) {
     let cipher = head.drive_key.cipher();
     let fetch = |at: Location| {
         let sealed = store
@@ -235,7 +235,7 @@ fn file_node(store: &impl Storage, head: &proofs_core::Head, path: &str) -> (Fil
 }
 
 /// The absolute location of the first Chunk of the file at `path`.
-fn first_chunk_location(store: &impl Storage, head: &proofs_core::Head, path: &str) -> Location {
+fn first_chunk_location(store: &impl Storage, head: &slashfs_core::Head, path: &str) -> Location {
     let (file, holder) = file_node(store, head, path);
     file.chunks
         .first()

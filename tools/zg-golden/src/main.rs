@@ -1,4 +1,4 @@
-//! Prints golden vectors for `proofs-zg`'s 0G Merkle tree, computed by the pinned 0G Rust
+//! Prints golden vectors for `slashfs-zg`'s 0G Merkle tree, computed by the pinned 0G Rust
 //! SDK, as JSON on stdout (ADR-0007). See README.md.
 //!
 //! For each sample size it records the file's Merkle root, the Flow submission `nodes`, and
@@ -37,7 +37,7 @@ const CASES: &[(&str, usize)] = &[
 
 /// The sample bytes for a case: byte `i` is the low byte of SplitMix64 of `i`. Every
 /// sector differs, so a tree that mixes up sectors or segments gets a different root.
-/// `proofs-zg`'s tests generate the same bytes.
+/// `slashfs-zg`'s tests generate the same bytes.
 fn sample(len: usize) -> Vec<u8> {
     (0..len as u64)
         .map(|i| {

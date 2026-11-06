@@ -1,6 +1,6 @@
 [package]
-name = "proofs-core"
-description = "The proofs engine: Chunks, encryption, Packs, the Manifest tree, and the Commit pipeline."
+name = "slashfs-core"
+description = "The slashfs engine: Chunks, encryption, Packs, the Manifest tree, and the Commit pipeline."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,18 +23,18 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 # Error types.
 thiserror = "2"
-# proofs' own 0G client (ADR-0007): the Merkle tree, segment proofs, shard configs and
+# slashfs's own 0G client (ADR-0007): the Merkle tree, segment proofs, shard configs and
 # storage-node and indexer RPC for the persistent 0G backend (SPEC §4.1). Nothing here
 # signs or talks to an EVM node: the Relayer sends every transaction (SPEC §4.2).
-proofs-zg.workspace = true
-# `proofs-zg` is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
+slashfs-zg.workspace = true
+# `slashfs-zg` is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
 # trait stays synchronous.
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 # Bounded parallel Pack uploads and parallel segment reads.
 futures = "0.3"
 # Context on 0G errors inside the 0G backend; the public API exposes only `Error`.
 anyhow = "1"
-# The Relayer client (SPEC §4.2). The same release and features as `proofs-zg`, so there
+# The Relayer client (SPEC §4.2). The same release and features as `slashfs-zg`, so there
 # is one HTTP stack.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde_json = "1"

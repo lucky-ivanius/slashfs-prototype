@@ -1,7 +1,7 @@
-//! `proofs mount` and `proofs unmount` (issue #6, ADR-0001).
+//! `slashfs mount` and `slashfs unmount` (issue #6, ADR-0001).
 //!
 //! `mount` serves the Drive over loopback NFS and mounts it read-only, then keeps serving
-//! in the foreground until the Drive is unmounted, by `proofs unmount`, `umount`, Finder's
+//! in the foreground until the Drive is unmounted, by `slashfs unmount`, `umount`, Finder's
 //! eject button, or Ctrl-C here. Drive data stays in RAM: nothing is written to disk
 //! except the empty mountpoint folder.
 
@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use proofs_core::Head;
-use proofs_core::reader::{DriveReader, ReaderConfig, read_cache_capacity};
-use proofs_nfs::DriveFs;
-use proofs_nfs::mount::{self, Mounted};
+use slashfs_core::Head;
+use slashfs_core::reader::{DriveReader, ReaderConfig, read_cache_capacity};
+use slashfs_nfs::DriveFs;
+use slashfs_nfs::mount::{self, Mounted};
 
 use crate::head_codec;
 use crate::storage_backend::{self, Access, Backend, Network};
@@ -86,7 +86,7 @@ async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) 
         return Err(e).with_context(|| format!("mounting the Drive at {}", mountpoint.display()));
     }
     eprintln!(
-        "proofs: mounted Drive {tag} read-only at {}. Unmount with `proofs unmount` or Ctrl-C.",
+        "slashfs: mounted Drive {tag} read-only at {}. Unmount with `slashfs unmount` or Ctrl-C.",
         mountpoint.display()
     );
 
@@ -100,7 +100,7 @@ async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) 
             _ = poll.tick() => {
                 let still = mount::mounted_at(mountpoint).context("reading the mount table")?;
                 if still.is_none_or(|m| m.source != source) {
-                    eprintln!("proofs: Drive {tag} unmounted from {}", mountpoint.display());
+                    eprintln!("slashfs: Drive {tag} unmounted from {}", mountpoint.display());
                     return Ok(());
                 }
             }
@@ -111,7 +111,7 @@ async fn serve(reader: Arc<DriveReader<Backend>>, tag: &str, mountpoint: &Path) 
                     Err(e) => e.to_string(),
                 };
                 bail!(
-                    "the NFS server failed ({why}); force-unmount {} with `proofs unmount --force`",
+                    "the NFS server failed ({why}); force-unmount {} with `slashfs unmount --force`",
                     mountpoint.display()
                 );
             }
@@ -128,11 +128,11 @@ async fn try_unmount(mountpoint: &Path) {
     match result {
         Ok(Ok(())) => {} // The next mount-table poll sees it go and returns.
         Ok(Err(e)) => eprintln!(
-            "proofs: could not unmount ({e}). Close files open on the Drive, or run \
-             `proofs unmount --force {}`.",
+            "slashfs: could not unmount ({e}). Close files open on the Drive, or run \
+             `slashfs unmount --force {}`.",
             mountpoint.display()
         ),
-        Err(e) => eprintln!("proofs: could not unmount: {e}"),
+        Err(e) => eprintln!("slashfs: could not unmount: {e}"),
     }
 }
 
@@ -143,25 +143,25 @@ async fn try_unmount(mountpoint: &Path) {
 /// Returns an error if no Drive is mounted there (or at all), or `umount` fails, for
 /// example because files are open on the Drive and `force` is off.
 pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
-    let mounted = mount::proofs_mounts().context("reading the mount table")?;
-    let targets: Vec<Mounted> = match mountpoint {
-        Some(path) => {
-            let wanted = resolve_mountpoint(&path)?;
-            let found = mounted.into_iter().find(|m| m.mountpoint == wanted);
-            vec![
-                found
-                    .with_context(|| format!("no proofs Drive is mounted at {}", path.display()))?,
-            ]
-        }
-        None => {
-            ensure!(!mounted.is_empty(), "no proofs Drive is mounted");
-            mounted
-        }
-    };
+    let mounted = mount::slashfs_mounts().context("reading the mount table")?;
+    let targets: Vec<Mounted> =
+        match mountpoint {
+            Some(path) => {
+                let wanted = resolve_mountpoint(&path)?;
+                let found = mounted.into_iter().find(|m| m.mountpoint == wanted);
+                vec![found.with_context(|| {
+                    format!("no slashfs Drive is mounted at {}", path.display())
+                })?]
+            }
+            None => {
+                ensure!(!mounted.is_empty(), "no slashfs Drive is mounted");
+                mounted
+            }
+        };
     for target in targets {
         unmount_patiently(&target.mountpoint, force)
             .with_context(|| format!("unmounting {}", target.mountpoint.display()))?;
-        eprintln!("proofs: unmounted {}", target.mountpoint.display());
+        eprintln!("slashfs: unmounted {}", target.mountpoint.display());
     }
     Ok(())
 }
@@ -188,10 +188,10 @@ fn drive_tag(head: &Head) -> String {
         .collect()
 }
 
-/// `~/Proofs/<tag>`; `/Volumes` would need root (SPEC §10).
+/// `~/slashfs/<tag>`; `/Volumes` would need root (SPEC §10).
 fn default_mountpoint(tag: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set; pass a mountpoint")?;
-    Ok(PathBuf::from(home).join("Proofs").join(tag))
+    Ok(PathBuf::from(home).join("slashfs").join(tag))
 }
 
 /// Creates the mountpoint if needed and checks it is an empty folder with nothing
@@ -261,7 +261,7 @@ fn raise_open_file_limit() {
     // SAFETY: `limit` is a valid `rlimit`, and the soft limit stays under the hard one.
     if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
         eprintln!(
-            "proofs: could not raise the open-file limit: {}",
+            "slashfs: could not raise the open-file limit: {}",
             std::io::Error::last_os_error()
         );
     }
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn a_missing_mountpoint_is_created() {
         let parent = tempfile::tempdir().unwrap();
-        let wanted = parent.path().join("Proofs").join("ab12cd34");
+        let wanted = parent.path().join("slashfs").join("ab12cd34");
 
         let prepared = prepare_mountpoint(&wanted).expect("prepare");
 
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_mountpoint_holding_only_a_finder_ds_store_counts_as_empty() {
-        // Finder leaves one in ~/Proofs/<tag> if it shows the folder while nothing is
+        // Finder leaves one in ~/slashfs/<tag> if it shows the folder while nothing is
         // mounted; that must not block the next mount.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".DS_Store"), b"finder").unwrap();

@@ -1,10 +1,10 @@
-//! The `proofs` command-line client (SPEC §4.1).
+//! The `slashfs` command-line client (SPEC §4.1).
 //!
 //! Issue #5 adds the first end-to-end path through the engine, with no mount yet:
 //!
-//! - `proofs seed <dir>` chunks, encrypts, Packs and commits a local folder as one Drive,
+//! - `slashfs seed <dir>` chunks, encrypts, Packs and commits a local folder as one Drive,
 //!   then reads every file back to prove the round-trip, and prints the Drive's Head.
-//! - `proofs cat <head> <path>` reads a file back from the Drive and writes it to stdout.
+//! - `slashfs cat <head> <path>` reads a file back from the Drive and writes it to stdout.
 //!
 //! The Head lives in a local dev setting (it is printed, then passed back in) until the
 //! Relayer stores it (a later issue). Drive *content* never touches local disk (SPEC §1):
@@ -12,13 +12,13 @@
 //!
 //! Issue #6 adds the read-only mount:
 //!
-//! - `proofs mount <head> [mountpoint]` mounts the Drive read-only over loopback NFS and
+//! - `slashfs mount <head> [mountpoint]` mounts the Drive read-only over loopback NFS and
 //!   serves it until it is unmounted. Files stream from 0G as they are read.
-//! - `proofs unmount [mountpoint]` unmounts it.
+//! - `slashfs unmount [mountpoint]` unmounts it.
 //!
 //! Issue #7 moves payment to the Relayer:
 //!
-//! - `proofs login` signs in with Clerk in the browser and keeps the session in the macOS
+//! - `slashfs login` signs in with Clerk in the browser and keeps the session in the macOS
 //!   Keychain. `seed` then needs no wallet or private key; the Relayer pays (SPEC §4.2).
 //!
 //! Every command defaults to 0G Galileo, so `cat` and `mount` can read a Drive in a
@@ -39,9 +39,9 @@ use clap::{Parser, Subcommand};
 
 use storage_backend::{Access, Network};
 
-/// proofs: a zero-disk virtual drive backed by 0G Storage.
+/// slashfs: a zero-disk virtual drive backed by 0G Storage.
 #[derive(Parser)]
-#[command(name = "proofs", version)]
+#[command(name = "slashfs", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -64,7 +64,7 @@ enum Command {
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
 
-        /// Where to commit the Drive. 0G networks need `proofs login` first; the Relayer
+        /// Where to commit the Drive. 0G networks need `slashfs login` first; the Relayer
         /// pays.
         #[arg(long, value_enum, default_value_t = Network::Galileo)]
         network: Network,
@@ -85,14 +85,14 @@ enum Command {
 
     /// Mount a Drive read-only and serve it until it is unmounted.
     ///
-    /// Runs in the foreground. Unmount with `proofs unmount` from another terminal, by
+    /// Runs in the foreground. Unmount with `slashfs unmount` from another terminal, by
     /// ejecting the Drive in Finder, or with Ctrl-C here.
     Mount {
         /// The Head printed by `seed`.
         head: String,
 
         /// An empty folder to mount the Drive on. Created if missing. Defaults to
-        /// `~/Proofs/<first 8 hex digits of the Drive ID>`.
+        /// `~/slashfs/<first 8 hex digits of the Drive ID>`.
         mountpoint: Option<PathBuf>,
 
         /// The network the Drive was seeded to.
@@ -114,7 +114,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        None => ExitCode::SUCCESS, // `proofs --version` / `--help` handled by clap.
+        None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
         Some(Command::Login { network }) => run(|| cmd_login(network)),
         Some(Command::Seed { dir, network }) => run(|| cmd_seed(&dir, network)),
         Some(Command::Cat {
@@ -150,7 +150,7 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // Print the whole error chain so the cause is visible (obs-error-chain).
-            eprintln!("proofs: {err:#}");
+            eprintln!("slashfs: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -160,11 +160,11 @@ fn cmd_login(network: Network) -> anyhow::Result<()> {
     let services = storage_backend::Services::for_network(network)?;
     sign_in::login(&services.clerk, &sign_in::Keychain, |url| {
         eprintln!(
-            "proofs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
+            "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
         );
         sign_in::open_in_browser(url)
     })?;
-    eprintln!("proofs: signed in for {}.", network.label());
+    eprintln!("slashfs: signed in for {}.", network.label());
     Ok(())
 }
 
@@ -178,12 +178,12 @@ fn cmd_seed(dir: &std::path::Path, network: Network) -> anyhow::Result<()> {
              read from another run."
         }
         Network::Galileo | Network::Mainnet => {
-            "Read a file back with `proofs cat <head> <path>`. The Head holds the Drive Key, \
+            "Read a file back with `slashfs cat <head> <path>`. The Head holds the Drive Key, \
              so keep it private."
         }
     };
     eprintln!(
-        "proofs: seeded and verified {files} file(s) on {}. {hint}",
+        "slashfs: seeded and verified {files} file(s) on {}. {hint}",
         network.label()
     );
     Ok(())
@@ -196,19 +196,19 @@ fn seed_dir(
     dir: &std::path::Path,
     network: Network,
     sessions: &dyn sign_in::SessionStore,
-) -> anyhow::Result<(proofs_core::Head, usize)> {
+) -> anyhow::Result<(slashfs_core::Head, usize)> {
     let source = source_walk::read_dir(dir)?;
     let files = source_walk::file_count(&source);
 
     let store = storage_backend::connect(network, Access::Write(sessions))?;
     eprintln!(
-        "proofs: committing {files} file(s) to {}...",
+        "slashfs: committing {files} file(s) to {}...",
         network.label()
     );
-    let head = proofs_core::seed(&store, &source, None)?;
+    let head = slashfs_core::seed(&store, &source, None)?;
 
     // Prove the first promise of the issue: every file reads back byte-identical.
-    eprintln!("proofs: reading every file back to verify...");
+    eprintln!("slashfs: reading every file back to verify...");
     source_walk::verify_round_trip(&store, &head, &source)?;
     Ok((head, files))
 }
@@ -231,5 +231,5 @@ fn cat_file(head: &str, path: &str, network: Network) -> anyhow::Result<Vec<u8>>
          seed to a 0G network instead"
     );
     let store = storage_backend::connect(network, Access::Read)?;
-    Ok(proofs_core::cat(&store, &head, path)?)
+    Ok(slashfs_core::cat(&store, &head, path)?)
 }

@@ -4,11 +4,11 @@
 mod common;
 
 use common::{answer, hash, hash_hex, only_call, sample};
-use proofs_zg::{
+use serde_json::{Value, json};
+use slashfs_zg::{
     Error, FileInfo, MerkleTree, SegmentWithProof, ShardConfig, StorageNodeClient, Transaction,
     data_segments,
 };
-use serde_json::{Value, json};
 
 async fn node() -> (mockito::ServerGuard, StorageNodeClient) {
     let server = mockito::Server::new_async().await;
@@ -202,7 +202,7 @@ async fn uploaded_segments_carry_the_sdks_wire_format_and_proofs_that_check_out(
     let (mut server, client) = node().await;
     let (_mock, calls) = answer(&mut server, "zgs_uploadSegments", json!({ "result": null })).await;
     // Three segments and 1000 bytes: the last segment is cut to 4 sectors.
-    let file = sample(3 * proofs_zg::SEGMENT_SIZE + 1000);
+    let file = sample(3 * slashfs_zg::SEGMENT_SIZE + 1000);
     let tree = MerkleTree::new(&file).unwrap();
     let segments: Vec<SegmentWithProof> = (0..data_segments(file.len()))
         .map(|i| SegmentWithProof::new(&file, &tree, i).unwrap())

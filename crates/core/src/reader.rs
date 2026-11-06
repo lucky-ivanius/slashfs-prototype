@@ -613,7 +613,7 @@ fn start_workers(queue: &Arc<FetchQueue>, count: usize) {
         let queue = Arc::clone(queue);
         // A worker that fails to start leaves the others to do the work.
         let _ = std::thread::Builder::new()
-            .name("proofs-fetch".to_string())
+            .name("slashfs-fetch".to_string())
             .spawn(move || {
                 while let Some(job) = queue.next() {
                     job();

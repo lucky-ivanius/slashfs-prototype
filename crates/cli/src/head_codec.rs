@@ -8,10 +8,10 @@
 
 use anyhow::{Context, Result, bail};
 
-use proofs_core::Head;
-use proofs_core::crypto::DriveKey;
-use proofs_core::manifest::Location;
-use proofs_core::storage::TxSeq;
+use slashfs_core::Head;
+use slashfs_core::crypto::DriveKey;
+use slashfs_core::manifest::Location;
+use slashfs_core::storage::TxSeq;
 
 /// Encodes a Head as a single hex string.
 pub fn encode(head: &Head) -> String {
