@@ -228,8 +228,8 @@ files only.
    so Finder tags and other extended attributes survive a remount. A folder listing leaves out
    each `._<name>` file whose `<name>` is in the same folder, as a local disk shows no such
    files. macOS still opens them by name. An orphaned `._` file stays listed, so the kernel can
-   remove it before it removes the folder. Deleted content stays on 0G: the MVP has no garbage
-   collection.
+   remove it before it removes the folder (ADR-0010). Deleted content stays on 0G: the MVP has
+   no garbage collection.
 7. `slashfs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
    is Pending.
 8. **While offline,** writes stay Pending up to the cap; then writes wait.

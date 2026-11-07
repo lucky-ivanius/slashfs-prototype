@@ -9,7 +9,7 @@
 //!
 //! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
 //! which are stored like any other file. A listing leaves out the ones that belong to a
-//! file listed beside them, as a local disk would (SPEC §5.5).
+//! file listed beside them, as a local disk would (SPEC §5.5, ADR-0010).
 //!
 //! View calls block, sometimes for up to the view's 4 s deadline, so each one runs on
 //! Tokio's blocking pool and never stalls the server's other connections. A view
