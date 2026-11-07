@@ -7,6 +7,10 @@
 //! Committer carries them to 0G a few seconds later. [`mount`] holds the `mount_nfs` and
 //! `umount` side.
 //!
+//! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
+//! which are stored like any other file. A listing leaves out the ones that belong to a
+//! file listed beside them, as a local disk would (SPEC §5.5, ADR-0010).
+//!
 //! View calls block, sometimes for up to the view's 4 s deadline, so each one runs on
 //! Tokio's blocking pool and never stalls the server's other connections. A view
 //! timeout becomes `NFS3ERR_IO`, which apps see as `EIO`, well before macOS would mark
@@ -16,6 +20,7 @@
 
 pub mod mount;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -183,6 +188,38 @@ fn new_name(name: &filename3) -> Result<String, nfsstat3> {
     String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)
 }
 
+/// The prefix macOS gives the AppleDouble file that holds another file's extended
+/// attributes on a file system without them, such as NFSv3.
+const APPLEDOUBLE_PREFIX: &str = "._";
+
+/// A folder's entries without the AppleDouble files of entries listed next to them.
+///
+/// macOS keeps each file's extended attributes (Finder tags, `com.apple.provenance`) in a
+/// `._<name>` file beside it, and opens it by name, so it is stored like any other file
+/// (SPEC §5.5). On a local disk those attributes are invisible, and tools expect that: a
+/// `git clone` would see a `._` file for every file it wrote as untracked. So a listing
+/// leaves out each `._<name>` whose `<name>` it lists. An orphan stays listed, because
+/// before the kernel removes a folder it lists it and removes the orphans it finds.
+fn without_attached_appledouble(
+    entries: Vec<slashfs_core::view::DirEntry>,
+) -> impl Iterator<Item = slashfs_core::view::DirEntry> {
+    let hidden: Vec<bool> = {
+        let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        entries
+            .iter()
+            .map(|e| {
+                e.name
+                    .strip_prefix(APPLEDOUBLE_PREFIX)
+                    .is_some_and(|owner| names.contains(owner))
+            })
+            .collect()
+    };
+    entries
+        .into_iter()
+        .zip(hidden)
+        .filter_map(|(entry, hidden)| (!hidden).then_some(entry))
+}
+
 #[async_trait]
 impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     fn capabilities(&self) -> VFSCapabilities {
@@ -298,8 +335,7 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     ) -> Result<ReadDirResult, nfsstat3> {
         let listing = self.call("readdir", move |r| r.list(dirid)).await?;
         // Entries come ordered by node number, which doubles as the paging cookie.
-        let mut rest = listing
-            .into_iter()
+        let mut rest = without_attached_appledouble(listing)
             .filter(|e| e.attr.id > start_after)
             .peekable();
         let entries: Vec<DirEntry> = rest

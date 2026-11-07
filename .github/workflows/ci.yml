@@ -28,6 +28,23 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p slashfs-cli -- --version
 
+  # The ignored tests that mount a Drive over loopback NFS (issue #10). A headless
+  # runner may hang on macOS's network-volume prompt (ADR-0001), so this job is on
+  # trial: it has a short timeout and its failure doesn't fail the run. Drop
+  # `continue-on-error` and make the job a required check once it has passed reliably.
+  real-mount:
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p slashfs-nfs --test real_mount --no-run
+      # The build above is outside this limit, so it times only the mounts themselves.
+      - run: cargo test --locked -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
+        timeout-minutes: 5
+
   relayer:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15

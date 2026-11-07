@@ -1,12 +1,12 @@
-//! Tests for saving through a mounted Drive (issue #9, SPEC §5.5). They change a Drive
-//! through its view, let the Committer carry the changes to the in-RAM fake 0G, then
-//! open the Drive again from its new Head, as a remount would.
+//! Tests for saving and managing files through a mounted Drive (issues #9 and #10, SPEC
+//! §5.5). They change a Drive through its view, let the Committer carry the changes to
+//! the in-RAM fake 0G, then open the Drive again from its new Head, as a remount would.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use slashfs_core::pack::Pack;
-use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::storage::{SEGMENT_SIZE, Storage, TxSeq, fake::FakeStorage};
 use slashfs_core::view::{DriveView, ROOT, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Result};
 
@@ -508,4 +508,186 @@ fn names_that_are_taken_or_invalid_are_refused() {
     ));
     // A plain create of an existing file returns it as it is.
     assert_eq!(m.view.create_file(dir, "f", false).unwrap().size, 1);
+}
+
+#[test]
+fn moving_a_folder_of_many_files_is_one_commit_that_uploads_no_file_content() {
+    let m = mount_new(quick());
+    let photos = m.view.mkdir(ROOT, "photos").unwrap().id;
+    let year = m.view.mkdir(photos, "2026").unwrap().id;
+    m.view.mkdir(ROOT, "archive").unwrap();
+    for i in 0..300 {
+        m.save(year, &format!("img-{i:03}.jpg"), &bytes(i, 3000));
+    }
+    let m = m.remount();
+    let commits = m.store.inner.commits().len();
+
+    let archive = m.path("archive");
+    m.view
+        .rename(ROOT, "photos", archive, "old photos")
+        .unwrap();
+
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    assert_eq!(m.store.inner.commits().len(), commits + 1);
+    let last = m.view.status().last_commit.unwrap();
+    assert_eq!(last.new_chunks, 0, "{last:?}");
+    // The root and `archive`: the moved folder and everything in it stay where they are.
+    assert_eq!(last.nodes, 2, "{last:?}");
+    // One Pack of the smallest size: one 0G segment.
+    assert_eq!(last.packs, 1, "{last:?}");
+    assert_eq!(last.pack_bytes, SEGMENT_SIZE, "{last:?}");
+    let m = m.remount();
+    assert_eq!(m.names(ROOT), ["archive"]);
+    assert_eq!(m.names(m.path("archive/old photos/2026")).len(), 300);
+    assert_eq!(
+        m.contents("archive/old photos/2026/img-123.jpg"),
+        bytes(123, 3000)
+    );
+}
+
+#[test]
+fn delete_truncate_and_remove_folder_survive_a_remount() {
+    let m = mount_new(quick());
+    let big = bytes(11, 3 * MIB);
+    m.save(ROOT, "gone.txt", b"delete me");
+    m.save(ROOT, "cut.bin", &big);
+    m.save(ROOT, "emptied.txt", b"soon empty");
+    let tree = m.view.mkdir(ROOT, "tree").unwrap().id;
+    let branch = m.view.mkdir(tree, "branch").unwrap().id;
+    m.save(branch, "leaf.txt", b"leaf");
+    m.view.mkdir(ROOT, "empty").unwrap();
+    let m = m.remount();
+
+    m.view.remove(ROOT, "gone.txt").unwrap();
+    m.view
+        .set_attr(m.path("cut.bin"), Some(1000), None)
+        .unwrap();
+    m.view
+        .set_attr(m.path("emptied.txt"), Some(0), None)
+        .unwrap();
+    // What `rm -r` does: empty each folder, deepest first, then remove it.
+    let (tree, branch) = (m.path("tree"), m.path("tree/branch"));
+    m.view.remove(branch, "leaf.txt").unwrap();
+    m.view.remove(tree, "branch").unwrap();
+    m.view.remove(ROOT, "tree").unwrap();
+    m.view.remove(ROOT, "empty").unwrap();
+
+    let m = m.remount();
+    assert_eq!(m.names(ROOT), ["cut.bin", "emptied.txt"]);
+    assert_eq!(m.contents("cut.bin"), big[..1000]);
+    assert_eq!(m.contents("emptied.txt"), b"");
+}
+
+#[test]
+fn macos_metadata_files_are_stored_like_any_other_file() {
+    let m = mount_new(quick());
+    let ds_store = bytes(12, 6148);
+    let apple_double = bytes(13, 4096);
+    m.save(ROOT, "letter.txt", b"Dear Finder,");
+    // What Finder does when it copies a file in: it makes the AppleDouble file, writes
+    // it, removes it and makes it again within the one copy.
+    m.save(ROOT, "._letter.txt", &bytes(14, 4096));
+    m.view.remove(ROOT, "._letter.txt").unwrap();
+    m.save(ROOT, "._letter.txt", &apple_double);
+    m.view.create_file(ROOT, ".DS_Store", true).unwrap();
+    m.save(ROOT, ".DS_Store", &ds_store);
+    m.save(ROOT, "._.DS_Store", b"\0\x05\x16\x07");
+
+    let m = m.remount();
+    assert_eq!(
+        m.names(ROOT),
+        [".DS_Store", "._.DS_Store", "._letter.txt", "letter.txt"]
+    );
+    assert_eq!(m.contents("._letter.txt"), apple_double);
+    assert_eq!(m.contents(".DS_Store"), ds_store);
+    assert_eq!(m.contents("._.DS_Store"), b"\0\x05\x16\x07");
+}
+
+#[test]
+fn a_save_that_renames_a_temporary_file_over_the_original_in_its_folder_survives_a_remount() {
+    let m = mount_new(quick());
+    let docs = m.view.mkdir(ROOT, "docs").unwrap().id;
+    m.save(docs, "notes.md", &bytes(15, 2 * MIB));
+    let m = m.remount();
+
+    // What `git`, `vim` and most editors do: write the new version beside the original,
+    // then rename it over the original in one step.
+    let docs = m.path("docs");
+    for round in 0..3_u64 {
+        m.save(docs, "notes.md.tmp", &bytes(100 + round, 2 * MIB));
+        m.view
+            .rename(docs, "notes.md.tmp", docs, "notes.md")
+            .unwrap();
+    }
+
+    assert_eq!(m.names(docs), ["notes.md"]);
+    let m = m.remount();
+    assert_eq!(m.names(m.path("docs")), ["notes.md"]);
+    assert_eq!(m.contents("docs/notes.md"), bytes(102, 2 * MIB));
+}
+
+#[test]
+fn moves_and_removals_made_while_a_commit_runs_land_in_the_next_one() {
+    let m = mount_new(quick());
+    let a = m.view.mkdir(ROOT, "a").unwrap().id;
+    let b = m.view.mkdir(ROOT, "b").unwrap().id;
+    m.save(a, "moved.txt", b"moved");
+    m.save(a, "removed.txt", b"removed");
+    m.save(b, "replaced.txt", b"old");
+    m.save(ROOT, "new.txt", b"new");
+    m.store.permit(Some(0));
+    m.committer.drain();
+    assert!(eventually(Duration::from_secs(5), || m
+        .view
+        .status()
+        .committing));
+
+    // The held Commit carries every file above. Move and remove some of them under it.
+    m.view.rename(a, "moved.txt", b, "moved.txt").unwrap();
+    m.view.remove(a, "removed.txt").unwrap();
+    m.view.rename(ROOT, "new.txt", b, "replaced.txt").unwrap();
+    m.view.rename(ROOT, "a", b, "a").unwrap();
+
+    let m = m.remount();
+    assert_eq!(m.store.inner.commits().len(), 2);
+    assert_eq!(m.names(ROOT), ["b"]);
+    assert_eq!(m.names(m.path("b")), ["a", "moved.txt", "replaced.txt"]);
+    assert!(m.names(m.path("b/a")).is_empty());
+    assert_eq!(m.contents("b/moved.txt"), b"moved");
+    assert_eq!(m.contents("b/replaced.txt"), b"new");
+}
+
+#[test]
+fn a_git_style_burst_of_lock_files_and_object_folders_survives_a_remount() {
+    // `git` takes a lock by making `<file>.lock` exclusively, writes it, then renames it
+    // over `<file>`. Loose objects go into two-letter folders as temporary files that are
+    // renamed into place.
+    let m = mount_new(quick());
+    let git = m.view.mkdir(ROOT, ".git").unwrap().id;
+    let objects = m.view.mkdir(git, "objects").unwrap().id;
+    let mut expected = Vec::new();
+    for i in 0..40_u64 {
+        let lock = m.view.create_file(git, "index.lock", true).unwrap().id;
+        m.view.write(lock, 0, &bytes(200 + i, 5000)).unwrap();
+        m.view.rename(git, "index.lock", git, "index").unwrap();
+
+        let fan = format!("{:02x}", i * 7 % 256);
+        let folder = match m.view.mkdir(objects, &fan) {
+            Ok(made) => made.id,
+            Err(Error::Exists(_)) => m.view.lookup(objects, &fan).unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        let tmp = format!("tmp_obj_{i}");
+        m.save(folder, &tmp, &bytes(300 + i, 700));
+        let name = format!("{i:038x}");
+        m.view.rename(folder, &tmp, folder, &name).unwrap();
+        expected.push((format!(".git/objects/{fan}/{name}"), bytes(300 + i, 700)));
+    }
+
+    let m = m.remount();
+    assert_eq!(m.names(m.path(".git")), ["index", "objects"]);
+    assert_eq!(m.contents(".git/index"), bytes(239, 5000));
+    for (path, content) in expected {
+        assert_eq!(m.contents(&path), content, "{path}");
+    }
 }

@@ -1905,6 +1905,7 @@ dependencies = [
  "libc",
  "nfsserve",
  "slashfs-core",
+ "tempfile",
  "tokio",
  "tracing",
 ]
