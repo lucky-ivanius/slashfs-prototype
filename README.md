@@ -62,6 +62,15 @@ hand, not part of CI. It uses your own `slashfs login` session, so sign in first
 scripts/galileo-smoke.sh
 ```
 
+The real-mount tests mount a Drive held in RAM over loopback NFS, with no Relayer. They run
+`git clone` of this repository into it, set a Finder tag, and rename and remove files, each
+followed by a remount. They are ignored by default, because mounting can show macOS's
+network-volume prompt. Run them by hand, one at a time:
+
+```sh
+cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
+```
+
 Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Relayer pays for
 every Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the
 browser to sign in with Clerk and keeps the session in the macOS Keychain:
