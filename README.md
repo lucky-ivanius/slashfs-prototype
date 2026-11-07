@@ -65,7 +65,8 @@ scripts/galileo-smoke.sh
 The real-mount tests mount a Drive held in RAM over loopback NFS, with no Relayer. They run
 `git clone` of this repository into it, set a Finder tag, and rename and remove files, each
 followed by a remount. They are ignored by default, because mounting can show macOS's
-network-volume prompt. Run them by hand, one at a time:
+network-volume prompt. CI runs them in the `real-mount` job, which doesn't fail the run yet.
+Run them by hand, one at a time:
 
 ```sh
 cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
