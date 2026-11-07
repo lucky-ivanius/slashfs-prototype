@@ -101,10 +101,20 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         .build()
         .context("starting the NFS server runtime")?;
     let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint));
+    // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
+    // for room in a full Pending buffer; dropping the runtime waits for it, and nothing
+    // would ever make room. Stopping fails that write. Dropping the Committer does not
+    // wait for a Commit in flight.
+    let committer = if served.is_ok() {
+        Some(committer)
+    } else {
+        drop(committer);
+        None
+    };
     // Shut the server down before the view goes: the 0G backend owns a runtime of its
     // own, which must not be dropped from inside this one.
     drop(runtime);
-    if served.is_ok() {
+    if let Some(committer) = committer {
         // Nothing is Pending, so this returns at once.
         committer.stop();
     }

@@ -108,7 +108,7 @@ pub enum Error {
     },
 
     /// A write was waiting for room in a full Pending buffer, but no Commit can ever free
-    /// any: another writer moved the Head, or the view is shutting down (SPEC §5.5.2).
+    /// any: another device moved the Head, or the view is shutting down (SPEC §5.5.2).
     #[error("the Drive can take no more writes")]
     WritesStopped,
 

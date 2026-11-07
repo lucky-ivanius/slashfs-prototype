@@ -774,6 +774,66 @@ fn a_write_that_would_pass_the_pending_cap_waits_until_a_commit_frees_room() {
 }
 
 #[test]
+fn a_write_waiting_on_a_full_buffer_makes_a_commit_due_without_waiting_for_idle() {
+    // Idle is an hour and the buffer is far below the 64 MiB trigger, so only the waiting
+    // write can start the Commit that frees room.
+    let m = mount_with(
+        Arc::new(Store::default()),
+        Arc::new(Heads::default()),
+        Drive::generate(),
+        CommitConfig {
+            idle: Duration::from_secs(3600),
+            ..quick()
+        },
+        capped(MIB as u64),
+    );
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(4, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    assert!(m.store.inner.commits().is_empty(), "nothing committed yet");
+
+    let writer = {
+        let view = Arc::clone(&m.view);
+        std::thread::spawn(move || view.write(id, (4 * 256 * KIB) as u64, &piece))
+    };
+
+    assert!(
+        eventually(Duration::from_secs(10), || writer.is_finished()),
+        "the waiting write should have started a Commit"
+    );
+    writer.join().unwrap().unwrap();
+    assert_eq!(m.store.inner.commits().len(), 1);
+}
+
+#[test]
+fn quitting_while_a_write_waits_for_room_fails_the_write_instead_of_hanging() {
+    let m = mount_capped(MIB as u64);
+    m.store.offline.store(true, Ordering::SeqCst);
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(6, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    let writer = {
+        let view = Arc::clone(&m.view);
+        let piece = piece.clone();
+        std::thread::spawn(move || view.write(id, (4 * 256 * KIB) as u64, &piece))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!writer.is_finished());
+
+    drop(m.committer);
+
+    let err = writer
+        .join()
+        .unwrap()
+        .expect_err("no Commit can make room any more");
+    assert!(matches!(err, Error::WritesStopped), "{err:?}");
+}
+
+#[test]
 fn several_writes_waiting_on_a_full_buffer_are_all_released_without_passing_the_cap() {
     // Finder keeps many WRITEs in flight, so a full buffer holds more than one.
     let cap = MIB as u64;

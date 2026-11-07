@@ -215,7 +215,7 @@ struct State {
     /// The Pending plaintext bytes across every file.
     pending_bytes: u64,
     /// How many writes are waiting for room under the Pending cap.
-    waiting_writers: usize,
+    waiting_writes: usize,
     /// How tight memory is, which scales the Pending cap and the read cache.
     pressure: MemoryPressure,
     /// When something last became Pending.
@@ -315,7 +315,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 nodes: vec![Some(root)],
                 generation: 0,
                 pending_bytes: 0,
-                waiting_writers: 0,
+                waiting_writes: 0,
                 pressure: MemoryPressure::Normal,
                 last_change: Instant::now(),
                 head,
@@ -929,15 +929,15 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             // Wake the Committer only for the first waiter. Every waiter shares this
             // condvar, so a notification from each would have them wake one another in a
             // loop for as long as the Commit runs.
-            if state.waiting_writers == 0 {
+            if state.waiting_writes == 0 {
                 self.changed.notify_all();
             }
-            state.waiting_writers += 1;
+            state.waiting_writes += 1;
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
-            state.waiting_writers -= 1;
+            state.waiting_writes -= 1;
         }
         Ok(state)
     }
@@ -1324,7 +1324,7 @@ impl State {
         }
         let earliest = if self.commit.draining
             || self.pending_bytes >= config.max_pending
-            || self.waiting_writers > 0
+            || self.waiting_writes > 0
         {
             Instant::now()
         } else {

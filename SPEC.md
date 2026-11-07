@@ -209,13 +209,16 @@ files only.
    keeps every committed Chunk whose bytes did not change, and only the rest is cut again.
 2. **Pending buffer cap:** RAM/8, clamped to 256 MiB–1 GiB, not locked in RAM. When the buffer
    is full, the server delays WRITE replies so the app's `write()` waits. It never answers with
-   `JUKEBOX` or `NOSPC` for this. A delayed write starts a Commit at once and is released when
-   a Commit lands and frees room, so a long copy runs at the upload rate. Pending bytes count
-   until their Commit lands, so the cap includes the Commit in flight. A Commit frees its bytes
-   all at once, so at a slow upload a reply can wait longer than the roughly 2 s ADR-0001
-   measured as safe; freeing bytes Pack by Pack would shorten that and is not built yet. If
-   another writer has moved the Head, no Commit can make room, and the waiting write fails
-   with `EIO` instead of hanging. On memory-pressure WARN the cap and the read cache halve; on
+   `JUKEBOX` or `NOSPC` for this. A delayed write makes a Commit due at once, unless a failed
+   Commit is waiting out its retry delay (5 s up to 60 s), and is released when a Commit lands
+   and frees room, so a long copy runs at the upload rate. Pending bytes count until their
+   Commit lands, so the cap includes the Commit in flight. A Commit frees its bytes all at
+   once, so at a slow upload a reply can wait longer than the roughly 2 s ADR-0001 measured as
+   safe; freeing bytes Pack by Pack would shorten that and is not built yet. The count is of
+   Pending bytes, not of RAM: if a file is overwritten, cut or deleted while its Commit is in
+   flight, the Commit still holds its copy of those bytes until it lands, so RAM can briefly
+   pass the cap by that much. If another device has moved the Head, or the mount is quitting,
+   no Commit can make room, and the waiting write fails with `EIO` instead of hanging. On memory-pressure WARN the cap and the read cache halve; on
    CRITICAL they drop to their floors (256 MiB each). Bytes already Pending stay when the cap
    drops. Only later writes wait, until Commits bring the buffer under the new cap. The mount
    reads the macOS level (`kern.memorystatus_vm_pressure_level`) once a second.
