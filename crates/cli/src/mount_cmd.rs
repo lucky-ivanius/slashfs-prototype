@@ -127,10 +127,22 @@ pub fn mount(
         }
     };
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting the NFS server runtime")?;
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            // Nothing is mounted, so nothing was saved: let another Mac have the Drive.
+            drop(committer);
+            if let Some(keeper) = keeper
+                && let Err(released) = keeper.release()
+            {
+                drives::warn_lease_kept(name, &released.into());
+            }
+            return Err(e).context("starting the NFS server runtime");
+        }
+    };
     let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint, !writable));
     // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
     // for room in a full Pending buffer; dropping the runtime waits for it, and nothing

@@ -569,3 +569,65 @@ fn quitting_during_a_hand_over_does_not_wait_out_a_renewal_for_commits_that_cann
     );
     assert!(view.status().pending);
 }
+
+/// A Mac's Relayer connection that drops the next few lease claims, as a flaky network does.
+struct Flaky {
+    device: Device,
+    dropped: Mutex<usize>,
+}
+
+impl LeaseStore for Flaky {
+    fn claim(&self, take_over: bool) -> Result<LeaseClaim> {
+        let mut dropped = self.dropped.lock().unwrap();
+        if *dropped > 0 {
+            *dropped -= 1;
+            return Err(Error::Storage("the connection dropped".to_string()));
+        }
+        drop(dropped);
+        self.device.claim(take_over)
+    }
+
+    fn release(&self) -> Result<()> {
+        self.device.release()
+    }
+}
+
+#[test]
+fn a_take_over_keeps_waiting_through_a_few_failed_calls() {
+    let (store, relayer, drive) = drive();
+    let _a = mount(&store, &relayer, &drive, false);
+    let b = Flaky {
+        device: Device {
+            relayer: Arc::clone(&relayer),
+            holder: LeaseHolder::generate(),
+        },
+        dropped: Mutex::new(0),
+    };
+    let mut asked = false;
+
+    let claim = lease::acquire(&b, true, &lease_config(), |_| {
+        // The holder has seen the request; now the network drops a few polls.
+        asked = true;
+        *b.dropped.lock().unwrap() = 2;
+    })
+    .unwrap();
+
+    assert!(asked);
+    assert!(matches!(claim.status, LeaseStatus::Held { .. }));
+}
+
+#[test]
+fn a_mount_that_cannot_reach_the_relayer_at_all_says_so_at_once() {
+    let (_, relayer, _) = drive();
+    let b = Flaky {
+        device: Device {
+            relayer,
+            holder: LeaseHolder::generate(),
+        },
+        dropped: Mutex::new(1),
+    };
+
+    let result = lease::acquire(&b, true, &lease_config(), |_| {});
+
+    assert!(result.is_err());
+}

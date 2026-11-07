@@ -509,7 +509,7 @@ pub(crate) mod testing {
         /// How many claims of a Writer Lease there have been, renewals included.
         claims: AtomicUsize,
         /// How many of the next `create` calls fail as if the Relayer were down.
-        pub failing_creates: AtomicUsize,
+        pub failing_creates: Mutex<usize>,
     }
 
     impl Default for FakeDirectory {
@@ -526,7 +526,7 @@ pub(crate) mod testing {
                 drives: Mutex::default(),
                 leases: Mutex::default(),
                 claims: AtomicUsize::new(0),
-                failing_creates: AtomicUsize::new(0),
+                failing_creates: Mutex::new(0),
             }
         }
 
@@ -571,11 +571,12 @@ pub(crate) mod testing {
         }
 
         fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()> {
-            let failing =
-                self.failing_creates
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if failing.is_ok() {
-                return Err(anyhow!("the Relayer is unreachable"));
+            {
+                let mut failing = self.failing_creates.lock().unwrap();
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(anyhow!("the Relayer is unreachable"));
+                }
             }
             let mut drives = self.drives.lock().unwrap();
             if drives.iter().any(|d| d.drive_id == *drive_id) {
@@ -866,9 +867,7 @@ mod tests {
     #[test]
     fn if_making_the_first_drive_fails_the_retry_still_shows_the_recovery_phrase() {
         let (directory, keys) = (FakeDirectory::default(), MemoryKeys::default());
-        directory
-            .failing_creates
-            .store(1, std::sync::atomic::Ordering::SeqCst);
+        *directory.failing_creates.lock().unwrap() = 1;
         assert!(init(&directory, &keys, "Drive").is_err());
 
         let made = init(&directory, &keys, "Drive").unwrap();

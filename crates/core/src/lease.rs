@@ -113,6 +113,9 @@ pub trait LeaseStore: Send + Sync {
 /// it (SPEC §6). The Relayer keeps the time; this is for telling the user.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(120);
 
+/// How many calls in a row may fail while a take-over waits before [`acquire`] gives up.
+const WAIT_FAILURES: u32 = 5;
+
 /// How often a hand-over that is waiting for its Commits checks whether the mount is
 /// quitting.
 const STOP_POLL: Duration = Duration::from_millis(250);
@@ -146,7 +149,8 @@ impl Default for LeaseConfig {
 ///
 /// # Errors
 ///
-/// Returns the [`LeaseStore`]'s error if the Relayer could not be asked.
+/// Returns the [`LeaseStore`]'s error if the Relayer could not be asked: at once for the
+/// first call, and after a few failed calls in a row while waiting.
 pub fn acquire(
     leases: &dyn LeaseStore,
     take_over: bool,
@@ -154,8 +158,22 @@ pub fn acquire(
     mut waiting: impl FnMut(Duration),
 ) -> Result<LeaseClaim> {
     let mut told = false;
+    let mut failures = 0;
     loop {
-        let claim = leases.claim(take_over)?;
+        let claim = match leases.claim(take_over) {
+            Ok(claim) => {
+                failures = 0;
+                claim
+            }
+            // Once the holder may have seen the request, giving up on one dropped call
+            // would leave it read-only for nothing.
+            Err(_) if told && failures + 1 < WAIT_FAILURES => {
+                failures += 1;
+                std::thread::sleep(config.poll);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         match claim.status {
             LeaseStatus::Waiting { expires_in } if take_over => {
                 if !told {
