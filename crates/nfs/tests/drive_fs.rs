@@ -1,14 +1,14 @@
-//! Tests for the NFS adapter (issue #6). They call the `NFSFileSystem` methods directly,
-//! with no socket and no mount, against a Drive seeded into the in-RAM fake 0G.
+//! Tests for the NFS adapter (issues #6 and #9). They call the `NFSFileSystem` methods
+//! directly, with no socket and no mount, against a Drive seeded into the in-RAM fake 0G.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use nfsserve::nfs::{ftype3, nfsstat3, sattr3};
+use nfsserve::nfs::{ftype3, nfsstat3, nfstime3, sattr3, set_mtime, set_size3};
 use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
-use slashfs_core::reader::{DriveReader, ReaderConfig};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::view::{DriveView, ReaderConfig};
 use slashfs_core::{Drive, SourceDir, seed};
 use slashfs_nfs::DriveFs;
 
@@ -54,8 +54,8 @@ fn drive() -> (Arc<Store>, DriveFs<Store>) {
         fetch_timeout: Duration::from_millis(200),
         ..ReaderConfig::default()
     };
-    let reader = DriveReader::new(Arc::clone(&store), &drive, head, config);
-    (store, DriveFs::new(Arc::new(reader)))
+    let view = DriveView::new(Arc::clone(&store), &drive, Some(head), config);
+    (store, DriveFs::new(Arc::new(view)))
 }
 
 /// The error code of a failed call, since `nfsserve`'s enums have no `PartialEq`.
@@ -82,7 +82,7 @@ async fn a_file_can_be_looked_up_and_read() {
     let attr = fs.getattr(id).await.expect("getattr");
     assert!(matches!(attr.ftype, ftype3::NF3REG));
     assert_eq!(attr.size, HELLO.len() as u64);
-    assert_eq!(attr.mode, 0o444);
+    assert_eq!(attr.mode, 0o644);
     assert_eq!(attr.fileid, id);
 
     assert_eq!(
@@ -111,11 +111,11 @@ async fn files_and_folders_report_zero_bytes_used_on_disk() {
 }
 
 #[tokio::test]
-async fn folders_are_read_only_directories() {
+async fn folders_are_directories() {
     let (_, fs) = drive();
     let root = fs.getattr(fs.root_dir()).await.expect("root attr");
     assert!(matches!(root.ftype, ftype3::NF3DIR));
-    assert_eq!(root.mode, 0o555);
+    assert_eq!(root.mode, 0o755);
 
     let docs = fs
         .lookup(fs.root_dir(), &name("docs"))
@@ -147,26 +147,135 @@ async fn missing_names_and_wrong_kinds_get_the_matching_nfs_errors() {
     assert_eq!(err(fs.getattr(9_999).await), code(nfsstat3::NFS3ERR_STALE));
 }
 
+fn size(n: u64) -> sattr3 {
+    sattr3 {
+        size: set_size3::size(n),
+        ..sattr3::default()
+    }
+}
+
 #[tokio::test]
-async fn every_change_is_refused_as_a_read_only_file_system() {
+async fn a_new_file_is_created_written_and_read_back_before_any_commit() {
+    let (store, fs) = drive();
+    let root = fs.root_dir();
+    assert!(matches!(fs.capabilities(), VFSCapabilities::ReadWrite));
+    let commits = store.inner.commits().len();
+
+    let (id, attr) = fs
+        .create(root, &name("new.txt"), sattr3::default())
+        .await
+        .expect("create");
+    assert!(matches!(attr.ftype, ftype3::NF3REG));
+    assert_eq!(attr.size, 0);
+    let written = fs.write(id, 0, b"saved").await.expect("write");
+    assert_eq!(written.size, 5);
+
+    assert_eq!(
+        fs.read(id, 0, 100).await.unwrap(),
+        (b"saved".to_vec(), true)
+    );
+    assert_eq!(fs.lookup(root, &name("new.txt")).await.ok(), Some(id));
+    assert_eq!(
+        store.inner.commits().len(),
+        commits,
+        "saving went to RAM only"
+    );
+}
+
+#[tokio::test]
+async fn overwriting_a_file_cuts_it_to_zero_then_writes_the_new_bytes() {
+    // What `open(O_TRUNC)` and a write look like over NFS: SETATTR size 0, then WRITE.
+    let (_, fs) = drive();
+    let hello = fs.lookup(fs.root_dir(), &name("hello.txt")).await.unwrap();
+
+    let cut = fs.setattr(hello, size(0)).await.expect("setattr");
+    assert_eq!(cut.size, 0);
+    fs.write(hello, 0, b"Bye.").await.expect("write");
+
+    assert_eq!(
+        fs.read(hello, 0, 100).await.unwrap(),
+        (b"Bye.".to_vec(), true)
+    );
+}
+
+#[tokio::test]
+async fn a_write_moves_the_files_modification_time_and_setattr_can_set_it() {
+    let (_, fs) = drive();
+    let hello = fs.lookup(fs.root_dir(), &name("hello.txt")).await.unwrap();
+    let before = fs.getattr(hello).await.unwrap().mtime;
+    std::thread::sleep(Duration::from_millis(20));
+
+    let after = fs.write(hello, 0, b"h").await.unwrap().mtime;
+    assert!((after.seconds, after.nseconds) > (before.seconds, before.nseconds));
+
+    let set = sattr3 {
+        mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+            seconds: 1_000_000_000,
+            nseconds: 5,
+        }),
+        ..sattr3::default()
+    };
+    let mtime = fs.setattr(hello, set).await.unwrap().mtime;
+    assert_eq!((mtime.seconds, mtime.nseconds), (1_000_000_000, 5));
+}
+
+#[tokio::test]
+async fn folders_can_be_made_renamed_and_removed() {
     let (_, fs) = drive();
     let root = fs.root_dir();
-    let hello = fs.lookup(root, &name("hello.txt")).await.unwrap();
 
-    assert!(matches!(fs.capabilities(), VFSCapabilities::ReadOnly));
-    let rofs = code(nfsstat3::NFS3ERR_ROFS);
-    assert_eq!(err(fs.write(hello, 0, b"x").await), rofs);
-    assert_eq!(err(fs.setattr(hello, sattr3::default()).await), rofs);
+    let (dir, attr) = fs.mkdir(root, &name("new")).await.expect("mkdir");
+    assert!(matches!(attr.ftype, ftype3::NF3DIR));
+    let (file, _) = fs
+        .create(dir, &name("a.txt"), size(3))
+        .await
+        .expect("create with a size");
+    assert_eq!(fs.read(file, 0, 10).await.unwrap(), (vec![0; 3], true));
+
     assert_eq!(
-        err(fs.create(root, &name("new"), sattr3::default()).await),
-        rofs
+        err(fs.remove(root, &name("new")).await),
+        code(nfsstat3::NFS3ERR_NOTEMPTY)
     );
-    assert_eq!(err(fs.create_exclusive(root, &name("new")).await), rofs);
-    assert_eq!(err(fs.mkdir(root, &name("new")).await), rofs);
-    assert_eq!(err(fs.remove(root, &name("hello.txt")).await), rofs);
+    fs.rename(dir, &name("a.txt"), root, &name("b.txt"))
+        .await
+        .expect("rename");
+    assert_eq!(fs.lookup(root, &name("b.txt")).await.ok(), Some(file));
+    fs.remove(root, &name("new")).await.expect("rmdir");
     assert_eq!(
-        err(fs.rename(root, &name("hello.txt"), root, &name("b")).await),
-        rofs
+        err(fs.lookup(root, &name("new")).await),
+        code(nfsstat3::NFS3ERR_NOENT)
+    );
+}
+
+#[tokio::test]
+async fn changes_that_cannot_be_made_get_the_matching_nfs_errors() {
+    let (_, fs) = drive();
+    let root = fs.root_dir();
+    let docs = fs.lookup(root, &name("docs")).await.unwrap();
+
+    assert_eq!(
+        err(fs.mkdir(root, &name("docs")).await),
+        code(nfsstat3::NFS3ERR_EXIST)
+    );
+    assert_eq!(
+        err(fs.create_exclusive(root, &name("hello.txt")).await),
+        code(nfsstat3::NFS3ERR_EXIST)
+    );
+    assert_eq!(
+        err(fs.create(root, &name(".."), sattr3::default()).await),
+        code(nfsstat3::NFS3ERR_INVAL)
+    );
+    assert_eq!(
+        err(fs.mkdir(root, &name(&"x".repeat(300))).await),
+        code(nfsstat3::NFS3ERR_NAMETOOLONG)
+    );
+    assert_eq!(
+        err(fs.write(docs, 0, b"x").await),
+        code(nfsstat3::NFS3ERR_ISDIR)
+    );
+    assert_eq!(
+        err(fs.rename(root, &name("docs"), docs, &name("inside")).await),
+        code(nfsstat3::NFS3ERR_INVAL)
     );
     assert_eq!(
         err(fs
@@ -177,7 +286,7 @@ async fn every_change_is_refused_as_a_read_only_file_system() {
                 &sattr3::default()
             )
             .await),
-        rofs
+        code(nfsstat3::NFS3ERR_NOTSUPP)
     );
 }
 

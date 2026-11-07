@@ -15,7 +15,9 @@ use anyhow::{Context, Result, bail};
 use slashfs_core::relayer::RelayerClient;
 use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
-use crate::sign_in::{self, ClerkApp, SessionStore};
+use std::sync::Arc;
+
+use crate::sign_in::{self, ClerkApp};
 
 /// Overrides the network's Relayer URL.
 pub const RELAYER_URL_ENV: &str = "SLASHFS_RELAYER_URL";
@@ -97,12 +99,13 @@ impl Services {
 
 /// Whether the run will commit, and so needs the Relayer to pay.
 #[derive(Clone, Copy)]
-pub enum Access<'a> {
+pub enum Access {
     /// Reads only. No session is looked at.
     Read,
-    /// Commits, paid for by the Relayer, signed in with the session kept in this store
-    /// ([`Keychain`](crate::sign_in::Keychain) outside tests).
-    Write(&'a dyn SessionStore),
+    /// Commits, paid for by the Relayer, signed in with the session kept in the
+    /// Keychain. Each Commit takes the session's token afresh, so a mount keeps
+    /// committing after its first token expires.
+    Write,
 }
 
 /// Connects to 0G for one run.
@@ -111,18 +114,23 @@ pub enum Access<'a> {
 ///
 /// Returns an error if `access` is [`Access::Write`] and the user is not signed in to
 /// `network`, or if the network cannot be reached.
-pub fn connect(network: Network, access: Access<'_>) -> Result<ZeroGStorage> {
+pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
     let config = match network {
         Network::Galileo => ZeroGConfig::galileo(),
         Network::Mainnet => ZeroGConfig::mainnet(),
     };
     let relayer = match access {
         Access::Read => None,
-        Access::Write(sessions) => {
+        Access::Write => {
             let services = Services::for_network(network)?;
-            let token = sign_in::access_token(&services.clerk, sessions)
+            // Fail now, with the message that says to log in, rather than on a Commit.
+            sign_in::access_token(&services.clerk, &sign_in::Keychain)
                 .with_context(|| format!("committing to {}", network.label()))?;
-            Some(RelayerClient::new(&services.relayer_url, token))
+            let token = sign_in::SessionToken::new(services.clerk.clone(), sign_in::Keychain);
+            Some(RelayerClient::with_token(
+                &services.relayer_url,
+                Arc::new(token),
+            ))
         }
     };
     ZeroGStorage::connect(config, relayer)

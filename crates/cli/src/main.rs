@@ -10,12 +10,14 @@
 //! - `slashfs seed <drive> <dir>` commits a local folder as the whole content of a Drive,
 //!   reads every file back to prove the round-trip, and moves the Drive's Head.
 //! - `slashfs cat <drive> <path>` reads a file back from a Drive and writes it to stdout.
-//! - `slashfs mount <drive> [mountpoint]` mounts a Drive read-only over loopback NFS and
-//!   serves it until it is unmounted. `slashfs unmount [mountpoint]` unmounts it.
+//! - `slashfs mount <drive> [mountpoint]` mounts a Drive over loopback NFS and serves it
+//!   until it is unmounted. Saved files are Committed a few seconds after the last change.
+//!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
+//! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
-//! ever read, and `cat` output goes to stdout.
+//! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
 //!
 //! Every command defaults to 0G Galileo. See [`storage_backend`] for the networks and the
 //! services each one uses.
@@ -25,6 +27,7 @@ mod keys;
 mod mount_cmd;
 mod sign_in;
 mod source_walk;
+mod status;
 mod storage_backend;
 
 use std::io::{IsTerminal, Read, Write};
@@ -111,10 +114,12 @@ enum Command {
         network: Network,
     },
 
-    /// Mount a Drive read-only and serve it until it is unmounted.
+    /// Mount a Drive and serve it until it is unmounted.
     ///
-    /// Runs in the foreground. Unmount with `slashfs unmount` from another terminal, by
-    /// ejecting the Drive in Finder, or with Ctrl-C here.
+    /// Runs in the foreground. A save returns as soon as it is encrypted in RAM, and is
+    /// Committed to 0G a few seconds after the last change. Unmount with `slashfs unmount`
+    /// from another terminal, by ejecting the Drive in Finder, or with Ctrl-C here; this
+    /// then Commits whatever is still Pending before it quits.
     Mount {
         /// The Drive's name.
         drive: String,
@@ -129,6 +134,8 @@ enum Command {
     },
 
     /// Unmount a mounted Drive, or every mounted Drive if no mountpoint is given.
+    ///
+    /// Waits until everything saved on the Drive is Committed.
     Unmount {
         /// Where the Drive is mounted.
         mountpoint: Option<PathBuf>,
@@ -137,6 +144,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// Show how much each mounted Drive has Pending, and when it last Committed.
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -167,6 +177,7 @@ fn main() -> ExitCode {
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
+        Some(Command::Status) => run(mount_cmd::status),
     }
 }
 
@@ -211,7 +222,7 @@ fn cmd_init(name: &str, network: Network) -> anyhow::Result<()> {
     }
     let name = &made.drive.name;
     eprintln!(
-        "slashfs: made Drive {name:?} on {}. Fill it with `slashfs seed {} <folder>`.",
+        "slashfs: made Drive {name:?} on {}. Mount it with `slashfs mount {}`.",
         network.label(),
         drives::shell_word(name)
     );
@@ -269,7 +280,7 @@ fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
     drives::check_name(name)?;
     let source = source_walk::read_dir(dir)?;
     let (directory, keys) = drives::signed_in(network)?;
-    let store = storage_backend::connect(network, Access::Write(&sign_in::Keychain))?;
+    let store = storage_backend::connect(network, Access::Write)?;
 
     seed_into(&store, &directory, &keys, name, &source)?;
 

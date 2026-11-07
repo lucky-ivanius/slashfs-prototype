@@ -32,6 +32,9 @@ struct Inner {
     next_seq: u64,
     /// Every `(tx_seq, segment)` a read has fetched, for assertions.
     fetched_segments: BTreeSet<(u64, u64)>,
+    /// How many Packs each `commit` call carried, in call order. Each call stands for one
+    /// 0G transaction.
+    commits: Vec<usize>,
 }
 
 impl FakeStorage {
@@ -67,6 +70,13 @@ impl FakeStorage {
         self.lock().fetched_segments.clear();
     }
 
+    /// How many Packs each Commit carried, in order. Each Commit is one 0G transaction
+    /// (ADR-0004).
+    #[must_use]
+    pub fn commits(&self) -> Vec<usize> {
+        self.lock().commits.clone()
+    }
+
     /// Returns the Drive tag a committed Pack carries (SPEC §5.3).
     #[must_use]
     pub fn tag_of(&self, tx_seq: TxSeq) -> Option<[u8; 32]> {
@@ -77,6 +87,7 @@ impl FakeStorage {
 impl Storage for FakeStorage {
     fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>> {
         let mut inner = self.lock();
+        inner.commits.push(packs.len());
         let mut seqs = Vec::with_capacity(packs.len());
         for pack in packs {
             // Consecutive numbers, as one `batchSubmit` on 0G gives (ADR-0004).

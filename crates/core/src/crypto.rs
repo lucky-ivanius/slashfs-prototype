@@ -301,6 +301,48 @@ impl Cipher {
     }
 }
 
+/// The key that seals Pending data while it waits in RAM for a Commit (ADR-0005).
+///
+/// It is random and lives only in this process: it is never stored or sent anywhere, so
+/// Pending data cannot be read outside it, even from swap. Pending data is lost if the
+/// process stops before a Commit anyway, so nothing is lost with the key. Its `Debug`
+/// output leaves the key out.
+pub struct PendingKey(Key);
+
+impl PendingKey {
+    /// A fresh random key.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(Key::clone_from_slice(&bytes))
+    }
+
+    /// Seals Pending plaintext with XChaCha20-Poly1305 and a fresh random nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encrypt`] if the AEAD backend rejects the input.
+    pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        seal(&self.0, plaintext)
+    }
+
+    /// Opens sealed Pending data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decrypt`] if the bytes were changed in RAM.
+    pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        open(&self.0, sealed)
+    }
+}
+
+impl std::fmt::Debug for PendingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingKey(..)")
+    }
+}
+
 /// Seals `plaintext` as `nonce || ciphertext_with_tag`.
 fn seal(key: &Key, plaintext: &[u8]) -> Result<Vec<u8>> {
     seal_bound(key, &[], plaintext)

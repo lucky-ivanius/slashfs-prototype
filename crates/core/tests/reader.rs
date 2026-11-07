@@ -1,4 +1,4 @@
-//! Tests for the read-only Drive reader behind the mount (issue #6, SPEC §5.4). They run
+//! Tests for the Drive view behind the mount, as it reads (issue #6, SPEC §5.4). They run
 //! against the in-RAM fake 0G, wrapped so a test can see every range the reader fetched
 //! and can stall the store to simulate a cut network.
 
@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use slashfs_core::manifest::{FileNode, FolderNode, Kind, Location};
-use slashfs_core::reader::{DriveReader, FETCH_WORKERS, NodeKind, ReaderConfig};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
+use slashfs_core::view::{DriveView, FETCH_WORKERS, NodeKind, ReaderConfig};
 use slashfs_core::{Drive, Error, Head, SourceDir, seed};
 
 /// A deterministic pseudo-random byte stream, so FastCDC finds several cut points.
@@ -124,8 +124,8 @@ fn fixture() -> Fixture {
     }
 }
 
-fn reader(f: &Fixture, config: ReaderConfig) -> DriveReader<Recording> {
-    DriveReader::new(Arc::clone(&f.store), &f.drive, f.head, config)
+fn reader(f: &Fixture, config: ReaderConfig) -> DriveView<Recording> {
+    DriveView::new(Arc::clone(&f.store), &f.drive, Some(f.head), config)
 }
 
 /// Every Chunk location in the Drive, in file order per file, read straight from storage.
@@ -479,7 +479,12 @@ fn listing_a_folder_of_many_files_keeps_the_number_of_fetches_in_flight_bounded(
     let store = Arc::new(Recording::default());
     let drive = Drive::generate();
     let head = seed(store.as_ref(), &drive, &root, None).expect("seed");
-    let r = DriveReader::new(Arc::clone(&store), &drive, head, ReaderConfig::default());
+    let r = DriveView::new(
+        Arc::clone(&store),
+        &drive,
+        Some(head),
+        ReaderConfig::default(),
+    );
 
     let listed = r.list(r.root()).expect("list");
 

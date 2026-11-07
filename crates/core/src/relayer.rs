@@ -14,8 +14,11 @@
 //! can see or change a Drive.
 //!
 //! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
-//! token. This module only uses the token; getting and refreshing it is the caller's job.
+//! token. The client asks an [`AccessToken`] for it before each call, so a client that
+//! lives for hours, like a mount's, keeps working as tokens expire. Getting and refreshing
+//! the token is the [`AccessToken`]'s job.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -142,12 +145,35 @@ pub enum RelayerError {
     BadResponse(String),
 }
 
+/// Where a [`RelayerClient`] gets the user's sign-in token, once per call.
+///
+/// It is called on a thread that may block, so it may read the Keychain or refresh the
+/// token over the network.
+pub trait AccessToken: Send + Sync {
+    /// A sign-in token that is good for at least one call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message telling the user how to sign in again if there is no usable
+    /// token.
+    fn access_token(&self) -> Result<String, String>;
+}
+
+/// A token that never changes, for a client used only briefly.
+struct FixedToken(String);
+
+impl AccessToken for FixedToken {
+    fn access_token(&self) -> Result<String, String> {
+        Ok(self.0.clone())
+    }
+}
+
 /// Talks to the Relayer on behalf of one signed-in user.
 #[derive(Clone)]
 pub struct RelayerClient {
     http: reqwest::Client,
     base_url: String,
-    access_token: String,
+    token: Arc<dyn AccessToken>,
 }
 
 impl std::fmt::Debug for RelayerClient {
@@ -160,13 +186,21 @@ impl std::fmt::Debug for RelayerClient {
 }
 
 impl RelayerClient {
-    /// A client for the Relayer at `base_url`, signed in with `access_token`.
+    /// A client for the Relayer at `base_url`, signed in with `access_token` for as long
+    /// as it lasts.
     #[must_use]
     pub fn new(base_url: &str, access_token: String) -> Self {
+        Self::with_token(base_url, Arc::new(FixedToken(access_token)))
+    }
+
+    /// A client for the Relayer at `base_url` that asks `token` for the sign-in token
+    /// before each call.
+    #[must_use]
+    pub fn with_token(base_url: &str, token: Arc<dyn AccessToken>) -> Self {
         Self {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            access_token,
+            token,
         }
     }
 
@@ -289,10 +323,16 @@ impl RelayerClient {
             url: url.clone(),
             source,
         };
+        // The token source may block on the Keychain or a refresh.
+        let token = Arc::clone(&self.token);
+        let access_token = tokio::task::spawn_blocking(move || token.access_token())
+            .await
+            .map_err(|e| RelayerError::NotSignedIn(e.to_string()))?
+            .map_err(RelayerError::NotSignedIn)?;
         let mut request = self
             .http
             .request(method, &url)
-            .bearer_auth(&self.access_token)
+            .bearer_auth(access_token)
             .timeout(timeout);
         if let Some(body) = body {
             request = request.json(body);
@@ -546,6 +586,55 @@ mod tests {
 
         let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
         let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
+
+        assert!(matches!(err, RelayerError::NotSignedIn(_)), "{err:?}");
+        assert!(err.to_string().contains("slashfs login"), "{err}");
+    }
+
+    /// Hands out `token-1`, `token-2`, ... one per call, as tokens refreshed over a long
+    /// mount would be.
+    #[derive(Default)]
+    struct Rotating(std::sync::atomic::AtomicUsize);
+
+    impl AccessToken for Rotating {
+        fn access_token(&self) -> Result<String, String> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(format!("token-{n}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn each_call_carries_the_token_its_source_gives_at_that_moment() {
+        let mut relayer = mockito::Server::new_async().await;
+        let mut listed = |token: &str| {
+            relayer
+                .mock("GET", "/v1/drives")
+                .match_header("authorization", format!("Bearer {token}").as_str())
+                .with_body(json!({ "userId": "user_1", "drives": [] }).to_string())
+                .expect(1)
+        };
+        let first = listed("token-1").create_async().await;
+        let second = listed("token-2").create_async().await;
+
+        let client = RelayerClient::with_token(&relayer.url(), Arc::new(Rotating::default()));
+        client.list_drives().await.unwrap();
+        client.list_drives().await.unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_source_that_has_no_token_stops_the_call_with_its_message() {
+        struct SignedOut;
+        impl AccessToken for SignedOut {
+            fn access_token(&self) -> Result<String, String> {
+                Err("you are not signed in; run `slashfs login`".to_string())
+            }
+        }
+
+        let client = RelayerClient::with_token("http://127.0.0.1:9", Arc::new(SignedOut));
+        let err = client.list_drives().await.unwrap_err();
 
         assert!(matches!(err, RelayerError::NotSignedIn(_)), "{err:?}");
         assert!(err.to_string().contains("slashfs login"), "{err}");

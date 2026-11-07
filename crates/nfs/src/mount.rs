@@ -31,16 +31,26 @@ pub fn source(export_name: &str) -> String {
     format!("localhost:/{export_name}")
 }
 
-/// The `mount_nfs -o` options for a server on `port`: SPEC §6's, plus read-only.
+/// The Drive tag a mount's source was made from with [`export_name`] and [`source`], or
+/// `None` if it is not a slashfs mount.
+#[must_use]
+pub fn drive_tag_of(source_name: &str) -> Option<&str> {
+    source_name
+        .strip_prefix("localhost:/")?
+        .strip_prefix(EXPORT_PREFIX)
+        .filter(|tag| !tag.is_empty())
+}
+
+/// The `mount_nfs -o` options for a server on `port`: SPEC §6's.
 ///
 /// `rsize` is 1 MiB to match the advertised FSINFO read size. `wsize` stays at 256 KiB,
-/// since larger writes stall the macOS client (ADR-0001), although nothing writes yet.
+/// since larger writes stall the macOS client when replies are delayed (ADR-0001).
 /// `locallocks` because `nfsserve` has no lock manager, and `hard` so a slow reply is
 /// waited for rather than failed by the client.
 #[must_use]
 pub fn mount_options(port: u16) -> String {
     format!(
-        "vers=3,tcp,port={port},mountport={port},rdonly,locallocks,\
+        "vers=3,tcp,port={port},mountport={port},locallocks,\
          rsize=1048576,wsize=262144,hard"
     )
 }
@@ -172,14 +182,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mount_uses_spec_options_and_is_read_only() {
+    fn the_mount_uses_spec_options_and_is_writable() {
         let options = mount_options(4242);
         for option in [
             "vers=3",
             "tcp",
             "port=4242",
             "mountport=4242",
-            "rdonly",
             "locallocks",
             "rsize=1048576",
             "wsize=262144",
@@ -187,6 +196,7 @@ mod tests {
         ] {
             assert!(options.split(',').any(|o| o == option), "missing {option}");
         }
+        assert!(!options.split(',').any(|o| o == "rdonly"));
     }
 
     #[test]
@@ -195,6 +205,16 @@ mod tests {
             source(&export_name("ab12cd34")),
             "localhost:/slashfs-ab12cd34"
         );
+    }
+
+    #[test]
+    fn a_mounts_source_names_its_drive_tag() {
+        assert_eq!(
+            drive_tag_of(&source(&export_name("ab12cd34"))),
+            Some("ab12cd34")
+        );
+        assert_eq!(drive_tag_of("localhost:/other"), None);
+        assert_eq!(drive_tag_of("localhost:/slashfs-"), None);
     }
 
     #[test]

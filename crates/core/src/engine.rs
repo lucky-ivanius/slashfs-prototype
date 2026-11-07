@@ -176,7 +176,7 @@ struct Built {
 
 /// Where an item a node points at lives.
 #[derive(Debug, Clone, Copy)]
-enum Target {
+pub(crate) enum Target {
     /// In a Pack from an earlier Commit.
     Earlier(Location),
     /// In this Commit's Pack set.
@@ -185,7 +185,7 @@ enum Target {
 
 impl Target {
     /// The reference to store in a node that lands in Pack `holder` of this Commit.
-    fn to_ref(self, holder: usize) -> Ref {
+    pub(crate) fn to_ref(self, holder: usize) -> Ref {
         match self {
             Self::Earlier(location) => Ref::absolute(location),
             Self::InCommit(slot) => {
@@ -234,8 +234,10 @@ fn build_dir(
         };
         children.push((name, kind, slot));
     }
-    append_node(cipher, set, |holder| {
-        FolderNode {
+    let (slot, _) = append_node(
+        cipher,
+        set,
+        |holder| FolderNode {
             entries: children
                 .iter()
                 .map(|&(name, kind, slot)| Entry {
@@ -244,9 +246,10 @@ fn build_dir(
                     node: Target::InCommit(slot).to_ref(holder),
                 })
                 .collect(),
-        }
-        .encode()
-    })
+        },
+        FolderNode::encode,
+    )?;
+    Ok(slot)
 }
 
 /// Builds a file node, chunking and (unless already present) sealing each Chunk.
@@ -271,8 +274,10 @@ fn build_file(
         };
         parts.push((id, plain.data.len() as u64, target));
     }
-    append_node(cipher, set, |holder| {
-        FileNode {
+    let (slot, _) = append_node(
+        cipher,
+        set,
+        |holder| FileNode {
             size: bytes.len() as u64,
             chunks: parts
                 .iter()
@@ -282,35 +287,39 @@ fn build_file(
                     location: target.to_ref(holder),
                 })
                 .collect(),
-        }
-        .encode()
-    })
+        },
+        FileNode::encode,
+    )?;
+    Ok(slot)
 }
 
-/// Seals a Manifest node and appends it to the Pack set.
+/// Seals a Manifest node and appends it to the Pack set. Returns where it landed and the
+/// node as it was sealed.
 ///
-/// `encode` builds the node's plaintext for a given holder Pack index. Its length does
-/// not depend on the index (references are fixed-width), so the engine encodes once to
-/// learn the size, asks the set which Pack a node of that size lands in, then encodes
-/// for real with that index.
-fn append_node(
+/// `build` makes the node for a given holder Pack index, and `encode` turns it into
+/// plaintext. Its length does not depend on the index (references are fixed-width), so
+/// the engine encodes once to learn the size, asks the set which Pack a node of that size
+/// lands in, then builds and encodes it for real with that index.
+pub(crate) fn append_node<N>(
     cipher: &Cipher,
     set: &mut PackSet,
-    encode: impl Fn(usize) -> Result<Vec<u8>>,
-) -> Result<PackSlot> {
+    build: impl Fn(usize) -> N,
+    encode: impl Fn(&N) -> Result<Vec<u8>>,
+) -> Result<(PackSlot, N)> {
     // Any index at or after every handed-out slot is a valid probe.
-    let probe = encode(set.next_pack_index(0))?;
+    let probe = encode(&build(set.next_pack_index(0)))?;
     let holder = set.next_pack_index((probe.len() + SEAL_OVERHEAD) as u64);
-    let plain = encode(holder)?;
+    let node = build(holder);
+    let plain = encode(&node)?;
     debug_assert_eq!(plain.len(), probe.len(), "node size depends on its refs");
     let slot = set.append(&cipher.seal_manifest(&plain)?);
     debug_assert_eq!(slot.pack_index, holder, "node landed in an unexpected Pack");
-    Ok(slot)
+    Ok((slot, node))
 }
 
 /// Checks the backend returned one consecutive sequence number per Pack, which
 /// Pack-relative references depend on (ADR-0004: one `batchSubmit` per Commit).
-fn check_consecutive(seqs: &[TxSeq], pack_count: usize) -> Result<()> {
+pub(crate) fn check_consecutive(seqs: &[TxSeq], pack_count: usize) -> Result<()> {
     let consecutive = seqs
         .windows(2)
         .all(|w| w[0].0.checked_add(1) == Some(w[1].0));
