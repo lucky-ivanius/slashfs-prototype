@@ -32,6 +32,9 @@ struct Inner {
     next_seq: u64,
     /// Every `(tx_seq, segment)` a read has fetched, for assertions.
     fetched_segments: BTreeSet<(u64, u64)>,
+    /// How many Packs each `commit` call carried, in call order. Each call stands for one
+    /// 0G transaction.
+    commits: Vec<usize>,
 }
 
 impl FakeStorage {
@@ -67,6 +70,13 @@ impl FakeStorage {
         self.lock().fetched_segments.clear();
     }
 
+    /// How many Packs each Commit carried, in order. Each Commit is one 0G transaction
+    /// (ADR-0004).
+    #[must_use]
+    pub fn commits(&self) -> Vec<usize> {
+        self.lock().commits.clone()
+    }
+
     /// Returns the Drive tag a committed Pack carries (SPEC §5.3).
     #[must_use]
     pub fn tag_of(&self, tx_seq: TxSeq) -> Option<[u8; 32]> {
@@ -77,6 +87,7 @@ impl FakeStorage {
 impl Storage for FakeStorage {
     fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>> {
         let mut inner = self.lock();
+        inner.commits.push(packs.len());
         let mut seqs = Vec::with_capacity(packs.len());
         for pack in packs {
             // Consecutive numbers, as one `batchSubmit` on 0G gives (ADR-0004).
@@ -91,11 +102,16 @@ impl Storage for FakeStorage {
 
     fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> Result<Vec<u8>> {
         let mut inner = self.lock();
-        let pack = inner
-            .packs
+        let Inner {
+            packs,
+            fetched_segments,
+            ..
+        } = &mut *inner;
+        // Borrowed, not copied: a copy of a large Pack per read made the read tests'
+        // deadlines depend on how busy the machine was.
+        let pack = packs
             .get(&tx_seq.0)
-            .ok_or_else(|| Error::Storage(format!("unknown pack tx seq {}", tx_seq.0)))?
-            .clone();
+            .ok_or_else(|| Error::Storage(format!("unknown pack tx seq {}", tx_seq.0)))?;
 
         let end = offset + length;
         if end > pack.len() as u64 {
@@ -110,7 +126,7 @@ impl Storage for FakeStorage {
         // would (SPEC §5.4), recording which segments were touched.
         let mut out = Vec::with_capacity(length as usize);
         for req in plan_segments(offset, length) {
-            inner.fetched_segments.insert((tx_seq.0, req.segment));
+            fetched_segments.insert((tx_seq.0, req.segment));
             let seg_start = req.segment * SEGMENT_SIZE + req.skip;
             let seg_end = seg_start + req.take;
             out.extend_from_slice(&pack[seg_start as usize..seg_end as usize]);

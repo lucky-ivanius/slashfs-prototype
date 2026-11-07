@@ -1,12 +1,14 @@
 //! The `MountAdapter` for macOS (SPEC §4.1, ADR-0001): a loopback NFSv3 server, built on
 //! `nfsserve`, that serves a Drive from `slashfs-core` and is mounted with `mount_nfs`.
 //!
-//! [`DriveFs`] answers NFS calls from a [`DriveReader`]. The mount is read-only for now
-//! (issue #6): every change is refused with `NFS3ERR_ROFS`. [`mount`] holds the
-//! `mount_nfs` and `umount` side.
+//! [`DriveFs`] answers NFS calls from a [`DriveView`]. Reads, writes, new files and
+//! folders, size changes, renames and removals all go to the view. A WRITE is answered
+//! as `FILE_SYNC` as soon as its bytes are sealed in RAM (ADR-0005); the Drive's
+//! Committer carries them to 0G a few seconds later. [`mount`] holds the `mount_nfs` and
+//! `umount` side.
 //!
-//! Reader calls block, sometimes for up to the reader's 4 s deadline, so each one runs on
-//! Tokio's blocking pool and never stalls the server's other connections. A reader
+//! View calls block, sometimes for up to the view's 4 s deadline, so each one runs on
+//! Tokio's blocking pool and never stalls the server's other connections. A view
 //! timeout becomes `NFS3ERR_IO`, which apps see as `EIO`, well before macOS would mark
 //! the server "not responding" (SPEC §5.4).
 //!
@@ -15,15 +17,15 @@
 pub mod mount;
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use nfsserve::nfs::{
-    FSF_HOMOGENEOUS, FSF_SYMLINK, fattr3, fileid3, filename3, fsinfo3, ftype3, nfspath3, nfsstat3,
-    nfstime3, post_op_attr, sattr3, specdata3,
+    FSF_CANSETTIME, FSF_HOMOGENEOUS, FSF_SYMLINK, fattr3, fileid3, filename3, fsinfo3, ftype3,
+    nfspath3, nfsstat3, nfstime3, post_op_attr, sattr3, set_mtime, set_size3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use slashfs_core::reader::{Attr, DriveReader, NodeKind};
+use slashfs_core::view::{Attr, DriveView, MAX_FILE_SIZE, NodeKind};
 use slashfs_core::{Error, Storage};
 
 /// The read size the server advertises in FSINFO. `nfsserve`'s default of 124 KiB caps
@@ -31,55 +33,41 @@ use slashfs_core::{Error, Storage};
 pub const READ_SIZE: u32 = 1024 * 1024;
 
 /// The write size the server advertises. Writes of 512 KiB or more stall the macOS
-/// client for up to 30 s when replies are delayed (ADR-0001). Nothing writes yet.
+/// client for up to 30 s when replies are delayed (ADR-0001).
 pub const WRITE_SIZE: u32 = 256 * 1024;
 
 /// The `fsid` every node reports: "slashfs" in ASCII.
 const FSID: u64 = 0x0073_6c61_7368_6673;
 
-/// An `nfsserve` file system that serves one Drive, read-only.
+/// An `nfsserve` file system that serves one Drive.
 pub struct DriveFs<S> {
-    reader: Arc<DriveReader<S>>,
+    view: Arc<DriveView<S>>,
     uid: u32,
     gid: u32,
-    /// Every node's timestamps. The Manifest stores none yet, and a read-only mount
-    /// never changes, so the time the server started is as good as any.
-    started: nfstime3,
 }
 
 impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
-    /// Serves the Drive behind `reader`. Files belong to the user running the server.
+    /// Serves the Drive behind `view`. Files belong to the user running the server.
     #[must_use]
-    pub fn new(reader: Arc<DriveReader<S>>) -> Self {
+    pub fn new(view: Arc<DriveView<S>>) -> Self {
         // SAFETY: getuid and getgid cannot fail and touch no memory.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        Self {
-            reader,
-            uid,
-            gid,
-            started: nfstime3 {
-                seconds: u32::try_from(since_epoch.as_secs()).unwrap_or(u32::MAX),
-                nseconds: since_epoch.subsec_nanos(),
-            },
-        }
+        Self { view, uid, gid }
     }
 
-    /// Runs a reader call on the blocking pool and maps its error to an NFS status.
+    /// Runs a view call on the blocking pool and maps its error to an NFS status.
     async fn call<T: Send + 'static>(
         &self,
         op: &'static str,
-        f: impl FnOnce(&DriveReader<S>) -> slashfs_core::Result<T> + Send + 'static,
+        f: impl FnOnce(&DriveView<S>) -> slashfs_core::Result<T> + Send + 'static,
     ) -> Result<T, nfsstat3> {
-        let reader = Arc::clone(&self.reader);
-        match tokio::task::spawn_blocking(move || f(&reader)).await {
+        let view = Arc::clone(&self.view);
+        match tokio::task::spawn_blocking(move || f(&view)).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(status_for(op, &err)),
             Err(_) => {
                 // The panic message is not logged: it could hold a file name.
-                tracing::error!(op, "reader call panicked");
+                tracing::error!(op, "view call panicked");
                 Err(nfsstat3::NFS3ERR_IO)
             }
         }
@@ -87,9 +75,10 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
 
     fn fattr(&self, attr: Attr) -> fattr3 {
         let (ftype, mode, nlink, size) = match attr.kind {
-            NodeKind::Dir => (ftype3::NF3DIR, 0o555, 2, 4096),
-            NodeKind::File => (ftype3::NF3REG, 0o444, 1, attr.size),
+            NodeKind::Dir => (ftype3::NF3DIR, 0o755, 2, 4096),
+            NodeKind::File => (ftype3::NF3REG, 0o644, 1, attr.size),
         };
+        let time = nfs_time(attr.mtime);
         fattr3 {
             ftype,
             mode,
@@ -103,21 +92,55 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             rdev: specdata3::default(),
             fsid: FSID,
             fileid: attr.id,
-            atime: self.started,
-            mtime: self.started,
-            ctime: self.started,
+            atime: time,
+            mtime: time,
+            ctime: time,
         }
+    }
+
+    /// Applies the size and modification time an NFS call asks for, if any. Owners and
+    /// modes are not kept: every file belongs to the user running the server.
+    async fn apply(&self, op: &'static str, id: fileid3, attr: &sattr3) -> Result<Attr, nfsstat3> {
+        let size = match attr.size {
+            set_size3::size(size) => Some(size),
+            set_size3::Void => None,
+        };
+        let mtime = match attr.mtime {
+            set_mtime::SET_TO_CLIENT_TIME(t) => Some(system_time(t)),
+            set_mtime::SET_TO_SERVER_TIME => Some(SystemTime::now()),
+            set_mtime::DONT_CHANGE => None,
+        };
+        self.call(op, move |v| v.set_attr(id, size, mtime)).await
     }
 }
 
-/// The NFS status for a reader error. Failures that are not the caller's fault are
-/// logged, without the file name the error may carry.
+/// An NFS timestamp for `time`.
+fn nfs_time(time: SystemTime) -> nfstime3 {
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    nfstime3 {
+        seconds: u32::try_from(since_epoch.as_secs()).unwrap_or(u32::MAX),
+        nseconds: since_epoch.subsec_nanos(),
+    }
+}
+
+/// The time an NFS timestamp names.
+fn system_time(time: nfstime3) -> SystemTime {
+    UNIX_EPOCH + Duration::new(u64::from(time.seconds), time.nseconds.min(999_999_999))
+}
+
+/// The NFS status for a view error. Failures that are not the caller's fault are logged,
+/// without the file name the error may carry.
 fn status_for(op: &str, err: &Error) -> nfsstat3 {
     match err {
         Error::NotFound(_) => nfsstat3::NFS3ERR_NOENT,
         Error::UnknownNode(_) => nfsstat3::NFS3ERR_STALE,
         Error::WrongKind { expected, .. } if *expected == "directory" => nfsstat3::NFS3ERR_NOTDIR,
         Error::WrongKind { .. } => nfsstat3::NFS3ERR_ISDIR,
+        Error::Exists(_) => nfsstat3::NFS3ERR_EXIST,
+        Error::NotEmpty(_) => nfsstat3::NFS3ERR_NOTEMPTY,
+        Error::InvalidName(_) | Error::InvalidMove => nfsstat3::NFS3ERR_INVAL,
+        Error::NameTooLong => nfsstat3::NFS3ERR_NAMETOOLONG,
+        Error::TooLarge => nfsstat3::NFS3ERR_FBIG,
         Error::Timeout => {
             tracing::warn!(op, "0G did not answer in time; replying EIO");
             nfsstat3::NFS3ERR_IO
@@ -131,7 +154,7 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
             nfsstat3::NFS3ERR_IO
         }
         _ => {
-            tracing::error!(op, error = err_kind(err), "reader error");
+            tracing::error!(op, error = err_kind(err), "view error");
             nfsstat3::NFS3ERR_IO
         }
     }
@@ -143,24 +166,31 @@ fn err_kind(err: &Error) -> &'static str {
         Error::Manifest(_) => "malformed Manifest node",
         Error::InvalidRef { .. } => "invalid Manifest reference",
         Error::RangeOutOfBounds { .. } => "read past a Chunk list",
+        Error::Internal(what) => what,
         _ => "unexpected error",
     }
 }
 
-/// A name from the wire as UTF-8. Manifest names are always UTF-8, so a name that is not
-/// cannot exist in the Drive.
+/// A name from the wire as UTF-8, to look up. Manifest names are always UTF-8, so a name
+/// that is not cannot exist in the Drive.
 fn utf8(name: &filename3) -> Result<String, nfsstat3> {
     String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_NOENT)
+}
+
+/// A name from the wire as UTF-8, for a new file or folder. Manifest names are UTF-8, so
+/// one that is not cannot be stored.
+fn new_name(name: &filename3) -> Result<String, nfsstat3> {
+    String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)
 }
 
 #[async_trait]
 impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     fn capabilities(&self) -> VFSCapabilities {
-        VFSCapabilities::ReadOnly
+        VFSCapabilities::ReadWrite
     }
 
     fn root_dir(&self) -> fileid3 {
-        self.reader.root()
+        self.view.root()
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
@@ -182,8 +212,9 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
         Ok(self.fattr(attr))
     }
 
-    async fn setattr(&self, _id: fileid3, _setattr: sattr3) -> Result<fattr3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+    async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
+        let attr = self.apply("setattr", id, &setattr).await?;
+        Ok(self.fattr(attr))
     }
 
     async fn read(
@@ -195,47 +226,68 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
         self.call("read", move |r| r.read(id, offset, count)).await
     }
 
-    async fn write(&self, _id: fileid3, _offset: u64, _data: &[u8]) -> Result<fattr3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+    async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        let data = data.to_vec();
+        let attr = self
+            .call("write", move |v| v.write(id, offset, &data))
+            .await?;
+        Ok(self.fattr(attr))
     }
 
     async fn create(
         &self,
-        _dirid: fileid3,
-        _filename: &filename3,
-        _attr: sattr3,
+        dirid: fileid3,
+        filename: &filename3,
+        attr: sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+        let name = new_name(filename)?;
+        let made = self
+            .call("create", move |v| v.create_file(dirid, &name, false))
+            .await?;
+        let made = self.apply("create", made.id, &attr).await?;
+        Ok((made.id, self.fattr(made)))
     }
 
     async fn create_exclusive(
         &self,
-        _dirid: fileid3,
-        _filename: &filename3,
+        dirid: fileid3,
+        filename: &filename3,
     ) -> Result<fileid3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+        let name = new_name(filename)?;
+        let made = self
+            .call("create", move |v| v.create_file(dirid, &name, true))
+            .await?;
+        Ok(made.id)
     }
 
     async fn mkdir(
         &self,
-        _dirid: fileid3,
-        _dirname: &filename3,
+        dirid: fileid3,
+        dirname: &filename3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+        let name = new_name(dirname)?;
+        let made = self.call("mkdir", move |v| v.mkdir(dirid, &name)).await?;
+        Ok((made.id, self.fattr(made)))
     }
 
-    async fn remove(&self, _dirid: fileid3, _filename: &filename3) -> Result<(), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+    async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
+        let name = utf8(filename)?;
+        self.call("remove", move |v| v.remove(dirid, &name)).await
     }
 
     async fn rename(
         &self,
-        _from_dirid: fileid3,
-        _from_filename: &filename3,
-        _to_dirid: fileid3,
-        _to_filename: &filename3,
+        from_dirid: fileid3,
+        from_filename: &filename3,
+        to_dirid: fileid3,
+        to_filename: &filename3,
     ) -> Result<(), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+        let from = utf8(from_filename)?;
+        let to = new_name(to_filename)?;
+        self.call("rename", move |v| {
+            v.rename(from_dirid, &from, to_dirid, &to)
+        })
+        .await
     }
 
     async fn readdir(
@@ -270,7 +322,8 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
         _symlink: &nfspath3,
         _attr: &sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_ROFS)
+        // Drives hold no symlinks (the Manifest has no kind for them).
+        Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
     async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
@@ -289,12 +342,12 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
             wtpref: WRITE_SIZE,
             wtmult: WRITE_SIZE,
             dtpref: READ_SIZE,
-            maxfilesize: 128 * 1024 * 1024 * 1024,
+            maxfilesize: MAX_FILE_SIZE,
             time_delta: nfstime3 {
                 seconds: 0,
                 nseconds: 1_000_000,
             },
-            properties: FSF_SYMLINK | FSF_HOMOGENEOUS,
+            properties: FSF_SYMLINK | FSF_HOMOGENEOUS | FSF_CANSETTIME,
         })
     }
 }

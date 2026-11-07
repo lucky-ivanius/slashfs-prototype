@@ -222,6 +222,26 @@ pub fn access_token(app: &ClerkApp, store: &dyn SessionStore) -> Result<String> 
     Ok(session.access_token)
 }
 
+/// The access token for one Clerk app, taken from a session store before every Relayer
+/// call and refreshed when it is about to expire. A mount lives longer than a token.
+pub struct SessionToken<T> {
+    app: ClerkApp,
+    store: T,
+}
+
+impl<T: SessionStore> SessionToken<T> {
+    /// The tokens of `app`'s session in `store`.
+    pub fn new(app: ClerkApp, store: T) -> Self {
+        Self { app, store }
+    }
+}
+
+impl<T: SessionStore + Send + Sync> slashfs_core::relayer::AccessToken for SessionToken<T> {
+    fn access_token(&self) -> std::result::Result<String, String> {
+        access_token(&self.app, &self.store).map_err(|e| format!("{e:#}"))
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,

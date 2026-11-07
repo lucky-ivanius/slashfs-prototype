@@ -1,0 +1,1256 @@
+//! The live view of a Drive that a mount serves (SPEC §5.4, §5.5).
+//!
+//! [`DriveView`] turns a [`Drive`] into a tree of numbered nodes that a mount adapter can
+//! look up, list, read and change by node number. It knows nothing about NFS.
+//!
+//! Reading (SPEC §5.4):
+//!
+//! - **Lazy Manifest.** A folder's node is fetched the first time the folder is looked
+//!   into, never before. Listing a folder also fetches the Chunk-list nodes of the files
+//!   in it, because their sizes live there, but never any file content.
+//! - **Read cache.** Decrypted Chunks are kept in an LRU bounded in bytes, keyed by Chunk
+//!   ID. Size it with [`read_cache_capacity`].
+//! - **Read-ahead.** When a file is read sequentially, the next
+//!   [`ReaderConfig::read_ahead`] Chunks are fetched in the background.
+//! - **Deadline.** Every call waits at most [`ReaderConfig::fetch_timeout`] for 0G and then
+//!   fails with [`Error::Timeout`], so a mount can answer `EIO` long before macOS marks the
+//!   server "not responding" (about 8 s, ADR-0001).
+//!
+//! Writing (SPEC §5.5, ADR-0005):
+//!
+//! - **Saved means encrypted in RAM.** A write is sealed under the process's
+//!   [`PendingKey`] and returns. Its bytes stay Pending, in RAM only, until a Commit
+//!   carries them to 0G. Reads see them straight away.
+//! - **Changed paths.** A change marks its node and every folder above it, so a Commit
+//!   rewrites only the Manifest nodes on changed paths, and points at the rest where they
+//!   already are (SPEC §5.3).
+//! - **Commits** run in the background on a [`Committer`](crate::commit::Committer).
+//!   Changes carry on while one runs, and collect for the next.
+//!
+//! Timestamps live in RAM only, because the Manifest stores none: after a remount every
+//! node shows the time the view was made.
+//!
+//! Nothing here touches local disk (SPEC §1).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::commit::{CommitConfig, Landed, SnapDir, SnapEntry, Snapshot, Status};
+use crate::crypto::{ChunkId, Cipher, PendingKey};
+use crate::engine::{Drive, Head};
+use crate::error::{Error, Result};
+use crate::fetch::{Fetcher, Priority, Want, lock};
+use crate::manifest::{FileNode, FolderNode, Kind, Location};
+use crate::pending::{Base, Content, Sealed, Span};
+use crate::storage::Storage;
+
+/// A node's number within one view. Numbers are handed out as folders are first opened
+/// and as files and folders are made, and are never reused.
+pub type NodeId = u64;
+
+/// The Drive's root folder.
+pub const ROOT: NodeId = 1;
+
+const MIB: u64 = 1024 * 1024;
+
+/// The smallest read cache, whatever the RAM (SPEC §6).
+pub const READ_CACHE_MIN: u64 = 256 * MIB;
+/// The largest read cache, whatever the RAM (SPEC §6).
+pub const READ_CACHE_MAX: u64 = 2048 * MIB;
+
+/// The longest name a file or folder can have, in bytes of UTF-8.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// The largest file a Drive holds.
+pub const MAX_FILE_SIZE: u64 = 128 * 1024 * MIB;
+
+/// How long a Commit waits for 0G to deliver a committed Chunk it has to cut again.
+const COMMIT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The read cache size for a Mac with `ram_bytes` of RAM: RAM/8, clamped to
+/// 256 MiB–2 GiB (SPEC §5.4).
+#[must_use]
+pub fn read_cache_capacity(ram_bytes: u64) -> u64 {
+    (ram_bytes / 8).clamp(READ_CACHE_MIN, READ_CACHE_MAX)
+}
+
+/// How many fetches run at once. Listing a folder of thousands of files queues one fetch
+/// per file instead of starting a thread each. On Galileo, a cold read of an 86 MiB video
+/// took 21–22 s with 32 workers and no reply ran out of time; with 64 the storage nodes
+/// answered slower, and 20–43 reads hit the 4 s deadline.
+pub const FETCH_WORKERS: usize = 32;
+
+/// How far past the end of the last read a read may start and still count as sequential.
+/// The macOS client keeps several 1 MiB READs in flight, so they can arrive slightly out
+/// of order.
+const SEQUENTIAL_SLACK: u64 = MIB;
+
+/// Tunables for a [`DriveView`]'s reads. The defaults are SPEC §6's.
+#[derive(Debug, Clone, Copy)]
+pub struct ReaderConfig {
+    /// The read cache's capacity in bytes of decrypted Chunks.
+    pub cache_bytes: u64,
+    /// How long one call may wait for 0G before failing with [`Error::Timeout`].
+    pub fetch_timeout: Duration,
+    /// How many Chunks to fetch ahead of a sequential read.
+    pub read_ahead: usize,
+    /// How many fetches run at once.
+    pub fetch_workers: usize,
+}
+
+impl Default for ReaderConfig {
+    fn default() -> Self {
+        Self {
+            cache_bytes: READ_CACHE_MIN,
+            fetch_timeout: Duration::from_secs(4),
+            read_ahead: 4,
+            fetch_workers: FETCH_WORKERS,
+        }
+    }
+}
+
+/// Whether a node is a folder or a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    /// A folder.
+    Dir,
+    /// A regular file.
+    File,
+}
+
+/// What a mount needs to describe a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attr {
+    /// The node's number.
+    pub id: NodeId,
+    /// Folder or file.
+    pub kind: NodeKind,
+    /// The file's size in bytes; 0 for folders.
+    pub size: u64,
+    /// When the node last changed, as far as this view knows.
+    pub mtime: SystemTime,
+}
+
+/// One child of a folder, as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The child's name.
+    pub name: String,
+    /// The child's attributes.
+    pub attr: Attr,
+}
+
+/// A lazily loaded, writable view of one Drive. See the module docs.
+pub struct DriveView<S> {
+    fetcher: Fetcher<S>,
+    drive_id: [u8; 32],
+    pending_key: PendingKey,
+    config: ReaderConfig,
+    /// The timestamp of every node loaded from 0G.
+    started: SystemTime,
+    state: Mutex<State>,
+    /// Signalled on every change and every Commit outcome.
+    changed: Condvar,
+    /// Every Chunk this view knows is in the Drive, with where it lives, so a Commit does
+    /// not upload a Chunk the Drive already holds (ADR-0002).
+    known: Mutex<HashMap<ChunkId, Location>>,
+}
+
+/// The tree and the Commit bookkeeping, under one lock.
+struct State {
+    /// `nodes[i]` is node `i + 1`; `None` once removed.
+    nodes: Vec<Option<Node>>,
+    /// Bumped by every change.
+    generation: u64,
+    /// The Pending plaintext bytes across every file.
+    pending_bytes: u64,
+    /// When something last became Pending.
+    last_change: Instant,
+    /// The Head of the last Commit, or the one the view started from.
+    head: Option<Head>,
+    commit: CommitState,
+}
+
+#[derive(Default)]
+struct CommitState {
+    in_flight: bool,
+    /// Commit everything Pending as soon as possible, without waiting for idle.
+    draining: bool,
+    shutdown: bool,
+    /// Another writer moved the Head, so no Commit can succeed.
+    blocked: bool,
+    retry_at: Option<Instant>,
+    retry_delay: Option<Duration>,
+    last: Option<crate::commit::CommitRecord>,
+    last_error: Option<String>,
+}
+
+struct Node {
+    parent: NodeId,
+    name: String,
+    /// Where the node's committed Manifest node lives; `None` before its first Commit.
+    at: Option<Location>,
+    /// The generation of the latest change not yet committed, if any.
+    dirty: Option<u64>,
+    mtime: SystemTime,
+    body: Body,
+    /// The end of the furthest read of a file so far, to spot sequential reads.
+    read_end: Option<u64>,
+}
+
+enum Body {
+    /// A folder's children by name, once its node has been fetched.
+    Dir(Option<BTreeMap<String, NodeId>>),
+    /// A file's content, once its Chunk-list node has been fetched.
+    File(Option<FileState>),
+}
+
+struct FileState {
+    content: Content,
+    /// The smallest size the file was cut to since the latest Commit snapshot was taken,
+    /// so the bytes past it still read as zeros once that Commit lands.
+    cut_since_snapshot: Option<u64>,
+}
+
+impl Node {
+    fn new(parent: NodeId, name: String, mtime: SystemTime, body: Body) -> Self {
+        Self {
+            parent,
+            name,
+            at: None,
+            dirty: None,
+            mtime,
+            body,
+            read_end: None,
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self.body {
+            Body::Dir(_) => NodeKind::Dir,
+            Body::File(_) => NodeKind::File,
+        }
+    }
+}
+
+impl<S: Storage + Send + Sync + 'static> DriveView<S> {
+    /// A view of `drive` as of `head`, or of an empty Drive if it has no Head yet. It
+    /// fetches nothing until it is asked.
+    #[must_use]
+    pub fn new(storage: Arc<S>, drive: &Drive, head: Option<Head>, config: ReaderConfig) -> Self {
+        let started = SystemTime::now();
+        let children = if head.is_some() {
+            None
+        } else {
+            Some(BTreeMap::new())
+        };
+        let mut root = Node::new(ROOT, String::new(), started, Body::Dir(children));
+        root.at = head.map(|h| h.root);
+        Self {
+            fetcher: Fetcher::new(
+                storage,
+                drive.key.cipher(),
+                config.cache_bytes,
+                config.fetch_workers,
+            ),
+            drive_id: drive.id,
+            pending_key: PendingKey::generate(),
+            config,
+            started,
+            state: Mutex::new(State {
+                nodes: vec![Some(root)],
+                generation: 0,
+                pending_bytes: 0,
+                last_change: Instant::now(),
+                head,
+                commit: CommitState::default(),
+            }),
+            changed: Condvar::new(),
+            known: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The root folder's node number.
+    #[must_use]
+    pub fn root(&self) -> NodeId {
+        ROOT
+    }
+
+    /// The folder that holds `id`. The root is its own parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownNode`] if `id` was never handed out or was removed.
+    pub fn parent(&self, id: NodeId) -> Result<NodeId> {
+        Ok(lock(&self.state).node(id)?.parent)
+    }
+
+    /// Finds the child called `name` in folder `dir`, fetching the folder's node if this
+    /// is the first look inside it. If the child is a file, its Chunk-list node is fetched
+    /// too, so asking for its attributes next needs no network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if there is no such child, [`Error::WrongKind`] if
+    /// `dir` is a file, [`Error::Timeout`] if 0G did not answer in time, or another
+    /// [`Error`] if a node could not be fetched or decrypted.
+    pub fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId> {
+        let deadline = self.deadline();
+        self.load_dir(dir, deadline)?;
+        let id = lock(&self.state)
+            .children(dir)?
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        self.load_files(&[id], deadline)?;
+        Ok(id)
+    }
+
+    /// The attributes of node `id`. For a file not yet looked up this fetches its
+    /// Chunk-list node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownNode`] for a number never handed out or removed, or the
+    /// errors of [`lookup`](Self::lookup) if the file's node cannot be fetched.
+    pub fn getattr(&self, id: NodeId) -> Result<Attr> {
+        self.load_files(&[id], self.deadline())?;
+        lock(&self.state).attr(id)
+    }
+
+    /// Lists folder `dir`, ordered by node number. Fetches the folder's node and the
+    /// Chunk-list nodes of its files (in parallel), and no file content.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`lookup`](Self::lookup), except that it never returns [`Error::NotFound`].
+    pub fn list(&self, dir: NodeId) -> Result<Vec<DirEntry>> {
+        let deadline = self.deadline();
+        self.load_dir(dir, deadline)?;
+        let mut ids: Vec<NodeId> = lock(&self.state).children(dir)?.values().copied().collect();
+        ids.sort_unstable();
+        self.load_files(&ids, deadline)?;
+        let state = lock(&self.state);
+        ids.iter()
+            // A child removed since the listing started is left out.
+            .filter_map(|&id| {
+                let node = state.node(id).ok()?;
+                Some(state.attr(id).map(|attr| DirEntry {
+                    name: node.name.clone(),
+                    attr,
+                }))
+            })
+            .collect()
+    }
+
+    /// Reads up to `count` bytes of file `id` from `offset`, and says whether the read
+    /// reached the end of the file. Pending bytes come from RAM; only the committed Chunks
+    /// that cover the rest of the range are fetched. A read at or past the end fetches
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WrongKind`] if `id` is a folder, [`Error::Timeout`] if a Chunk did
+    /// not arrive in time, [`Error::Decrypt`] if one failed its integrity check, or
+    /// another [`Error`] if it could not be fetched.
+    pub fn read(&self, id: NodeId, offset: u64, count: u32) -> Result<(Vec<u8>, bool)> {
+        let deadline = self.deadline();
+        self.load_files(&[id], deadline)?;
+        let (content, end) = {
+            let state = lock(&self.state);
+            let file = state.file(id)?;
+            let size = file.content.size;
+            if offset >= size {
+                return Ok((Vec::new(), true));
+            }
+            let end = size.min(offset.saturating_add(u64::from(count)));
+            (file.content.slice(offset, end), end)
+        };
+        let parts = self.plan(&content, offset, end, Priority::Waited)?;
+        if self.note_read(id, offset, end)
+            && let Some(base) = &content.base
+        {
+            self.read_ahead(base, end - 1);
+        }
+        let bytes = assemble(parts, end - offset, deadline, self.config.fetch_timeout)?;
+        Ok((bytes, end == content.size))
+    }
+
+    /// Writes `data` into file `id` at `offset`, growing the file if it reaches past the
+    /// end. Returns once the bytes are sealed in RAM; they are then Pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WrongKind`] if `id` is a folder, [`Error::TooLarge`] if the file
+    /// would pass [`MAX_FILE_SIZE`], or the errors of [`getattr`](Self::getattr).
+    pub fn write(&self, id: NodeId, offset: u64, data: &[u8]) -> Result<Attr> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(Error::TooLarge)?;
+        self.load_files(&[id], self.deadline())?;
+        if data.is_empty() {
+            return lock(&self.state).attr(id);
+        }
+        // Encrypt before taking the lock, so other calls do not wait on it.
+        let sealed = Sealed::new(&self.pending_key, data)?;
+        self.change(|state, generation| {
+            let file = state.file_mut(id)?;
+            let before = file.content.overlay.bytes();
+            file.content
+                .overlay
+                .write(&self.pending_key, offset, sealed, generation)?;
+            file.content.size = file.content.size.max(end);
+            let after = file.content.overlay.bytes();
+            state.pending_bytes = (state.pending_bytes + after).saturating_sub(before);
+            state.node_mut(id)?.mtime = SystemTime::now();
+            state.touch(id, generation);
+            state.attr(id)
+        })
+    }
+
+    /// Changes the size of file `id` (cutting it short or growing it with zeros), its
+    /// modification time, or both. A folder takes only a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WrongKind`] if a size is given for a folder, [`Error::TooLarge`]
+    /// if the size is past [`MAX_FILE_SIZE`], or the errors of [`getattr`](Self::getattr).
+    pub fn set_attr(
+        &self,
+        id: NodeId,
+        size: Option<u64>,
+        mtime: Option<SystemTime>,
+    ) -> Result<Attr> {
+        if size.is_some_and(|size| size > MAX_FILE_SIZE) {
+            return Err(Error::TooLarge);
+        }
+        self.load_files(&[id], self.deadline())?;
+        self.change(|state, generation| {
+            if let Some(size) = size {
+                let file = state.file_mut(id)?;
+                let old = file.content.size;
+                if size != old {
+                    let before = file.content.overlay.bytes();
+                    if size < old {
+                        file.content.overlay.truncate(&self.pending_key, size)?;
+                        file.content.base_len = file.content.base_len.min(size);
+                        file.cut_since_snapshot =
+                            Some(file.cut_since_snapshot.map_or(size, |cut| cut.min(size)));
+                    }
+                    file.content.size = size;
+                    let after = file.content.overlay.bytes();
+                    state.pending_bytes = (state.pending_bytes + after).saturating_sub(before);
+                    state.node_mut(id)?.mtime = SystemTime::now();
+                    state.touch(id, generation);
+                }
+            }
+            if let Some(mtime) = mtime {
+                state.node_mut(id)?.mtime = mtime;
+            }
+            state.attr(id)
+        })
+    }
+
+    /// Makes an empty file called `name` in folder `dir`. If a file of that name exists,
+    /// `exclusive` makes that an error; otherwise the existing file is returned as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Exists`] if the name is taken (by a folder, or by a file when
+    /// `exclusive`), [`Error::InvalidName`] or [`Error::NameTooLong`] for a bad name, or
+    /// the errors of [`lookup`](Self::lookup).
+    pub fn create_file(&self, dir: NodeId, name: &str, exclusive: bool) -> Result<Attr> {
+        check_name(name)?;
+        let deadline = self.deadline();
+        self.load_dir(dir, deadline)?;
+        let existing = {
+            let state = lock(&self.state);
+            match state.children(dir)?.get(name) {
+                Some(&id) => Some((id, state.node(id)?.kind())),
+                None => None,
+            }
+        };
+        if let Some((id, kind)) = existing {
+            if exclusive || kind == NodeKind::Dir {
+                return Err(Error::Exists(name.to_string()));
+            }
+            return self.getattr(id);
+        }
+        let body = Body::File(Some(FileState {
+            content: Content::default(),
+            cut_since_snapshot: None,
+        }));
+        self.add_child(dir, name, body)
+    }
+
+    /// Makes an empty folder called `name` in folder `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Exists`] if the name is taken, [`Error::InvalidName`] or
+    /// [`Error::NameTooLong`] for a bad name, or the errors of [`lookup`](Self::lookup).
+    pub fn mkdir(&self, dir: NodeId, name: &str) -> Result<Attr> {
+        check_name(name)?;
+        self.load_dir(dir, self.deadline())?;
+        self.add_child(dir, name, Body::Dir(Some(BTreeMap::new())))
+    }
+
+    /// Removes the file or empty folder called `name` from folder `dir`. Pending bytes of
+    /// a removed file are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if there is no such child, [`Error::NotEmpty`] if it
+    /// is a folder with children, or the errors of [`lookup`](Self::lookup).
+    pub fn remove(&self, dir: NodeId, name: &str) -> Result<()> {
+        let deadline = self.deadline();
+        self.load_dir(dir, deadline)?;
+        let (id, kind) = {
+            let state = lock(&self.state);
+            let id = state
+                .children(dir)?
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::NotFound(name.to_string()))?;
+            (id, state.node(id)?.kind())
+        };
+        if kind == NodeKind::Dir {
+            self.load_dir(id, deadline)?;
+        }
+        self.change(|state, generation| {
+            if state.children(dir)?.get(name) != Some(&id) {
+                return Err(Error::NotFound(name.to_string()));
+            }
+            if kind == NodeKind::Dir && !state.children(id)?.is_empty() {
+                return Err(Error::NotEmpty(name.to_string()));
+            }
+            state.children_mut(dir)?.remove(name);
+            state.remove_node(id);
+            state.node_mut(dir)?.mtime = SystemTime::now();
+            state.touch(dir, generation);
+            Ok(())
+        })
+    }
+
+    /// Moves the child called `from` in folder `from_dir` to be called `to` in folder
+    /// `to_dir`, replacing a file or an empty folder already there. The moved file or
+    /// folder keeps its node number and its content, so a Commit uploads none of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if there is no such child, [`Error::InvalidMove`] if a
+    /// folder would move into itself, [`Error::WrongKind`] if a file would replace a
+    /// folder or the reverse, [`Error::NotEmpty`] if the folder it would replace has
+    /// children, [`Error::InvalidName`] or [`Error::NameTooLong`] for a bad new name, or
+    /// the errors of [`lookup`](Self::lookup).
+    pub fn rename(&self, from_dir: NodeId, from: &str, to_dir: NodeId, to: &str) -> Result<()> {
+        check_name(to)?;
+        let deadline = self.deadline();
+        self.load_dir(from_dir, deadline)?;
+        self.load_dir(to_dir, deadline)?;
+        // A folder about to be replaced has to be loaded to tell whether it is empty.
+        let replaced_dir = {
+            let state = lock(&self.state);
+            match state.children(to_dir)?.get(to) {
+                Some(&id) if state.node(id)?.kind() == NodeKind::Dir => Some(id),
+                _ => None,
+            }
+        };
+        if let Some(id) = replaced_dir {
+            self.load_dir(id, deadline)?;
+        }
+        self.change(|state, generation| {
+            let src = state
+                .children(from_dir)?
+                .get(from)
+                .copied()
+                .ok_or_else(|| Error::NotFound(from.to_string()))?;
+            if from_dir == to_dir && from == to {
+                return Ok(());
+            }
+            let src_kind = state.node(src)?.kind();
+            if src_kind == NodeKind::Dir {
+                let mut at = to_dir;
+                loop {
+                    if at == src {
+                        return Err(Error::InvalidMove);
+                    }
+                    if at == ROOT {
+                        break;
+                    }
+                    at = state.node(at)?.parent;
+                }
+            }
+            let dst = state.children(to_dir)?.get(to).copied();
+            if let Some(dst) = dst {
+                match (src_kind, state.node(dst)?.kind()) {
+                    (NodeKind::File, NodeKind::Dir) => {
+                        return Err(Error::WrongKind {
+                            expected: "file",
+                            path: to.to_string(),
+                        });
+                    }
+                    (NodeKind::Dir, NodeKind::File) => {
+                        return Err(Error::WrongKind {
+                            expected: "directory",
+                            path: to.to_string(),
+                        });
+                    }
+                    (NodeKind::Dir, NodeKind::Dir) if !state.children(dst)?.is_empty() => {
+                        return Err(Error::NotEmpty(to.to_string()));
+                    }
+                    _ => {}
+                }
+                state.children_mut(to_dir)?.remove(to);
+                state.remove_node(dst);
+            }
+            state.children_mut(from_dir)?.remove(from);
+            state.children_mut(to_dir)?.insert(to.to_string(), src);
+            let node = state.node_mut(src)?;
+            node.parent = to_dir;
+            node.name = to.to_string();
+            let now = SystemTime::now();
+            state.node_mut(from_dir)?.mtime = now;
+            state.node_mut(to_dir)?.mtime = now;
+            state.touch(from_dir, generation);
+            state.touch(to_dir, generation);
+            Ok(())
+        })
+    }
+
+    /// How much is Pending, and how Commits are going.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        let state = lock(&self.state);
+        Status {
+            pending_bytes: state.pending_bytes,
+            pending: state.pending(),
+            committing: state.commit.in_flight,
+            blocked: state.commit.blocked,
+            last_commit: state.commit.last.clone(),
+            last_error: state.commit.last_error.clone(),
+        }
+    }
+
+    /// The Head of the latest Commit, or the one the view started from.
+    #[must_use]
+    pub fn head(&self) -> Option<Head> {
+        lock(&self.state).head
+    }
+
+    /// Waits until nothing is Pending and no Commit is running, for at most `timeout`.
+    /// Returns whether that happened. It returns `false` straight away if Commits are
+    /// blocked because another writer moved the Head.
+    #[must_use]
+    pub fn wait_until_committed(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        loop {
+            if !state.pending() && !state.commit.in_flight {
+                return true;
+            }
+            let now = Instant::now();
+            if state.commit.blocked || now >= deadline {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    // --- For the Committer ----------------------------------------------------
+
+    /// Waits until a Commit is due under `config` and returns a snapshot of everything
+    /// Pending to Commit. Returns `None` once the view is shut down.
+    pub(crate) fn next_snapshot(&self, config: &CommitConfig) -> Option<Result<Snapshot>> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.commit.shutdown {
+                return None;
+            }
+            let now = Instant::now();
+            state = match state.commit_due(config) {
+                Some(due) if due <= now => {
+                    state.commit.in_flight = true;
+                    return Some(take_snapshot(&mut state));
+                }
+                Some(due) => {
+                    self.changed
+                        .wait_timeout(state, due - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+
+    /// Makes a landed Commit part of the view: committed nodes point at their new
+    /// locations, and the Pending bytes the Commit carried are dropped. Changes made since
+    /// its snapshot stay Pending.
+    pub(crate) fn land(&self, landed: Landed) {
+        lock(&self.known).extend(landed.chunks.iter().copied());
+        let mut state = lock(&self.state);
+        for done in landed.nodes {
+            let mut dropped = 0;
+            if let Some(Some(node)) = state.nodes.get_mut(index(done.id)) {
+                node.at = Some(done.at);
+                let changed_since = node
+                    .dirty
+                    .is_some_and(|generation| generation > landed.generation);
+                if !changed_since {
+                    node.dirty = None;
+                }
+                if let (Some(file_node), Body::File(Some(file))) = (done.file, &mut node.body) {
+                    let base = Base {
+                        node: Arc::new(file_node),
+                        holder: done.at.tx_seq,
+                    };
+                    if changed_since {
+                        dropped = file.content.overlay.keep_newer_than(landed.generation);
+                        let cut = file.cut_since_snapshot.unwrap_or(u64::MAX);
+                        file.content.base_len = base.node.size.min(cut);
+                        file.content.base = Some(base);
+                    } else {
+                        dropped = file.content.overlay.bytes();
+                        file.content = Content::committed(base);
+                    }
+                    file.cut_since_snapshot = None;
+                }
+            }
+            state.pending_bytes = state.pending_bytes.saturating_sub(dropped);
+        }
+        state.head = Some(landed.head);
+        let commit = &mut state.commit;
+        commit.in_flight = false;
+        commit.last = Some(landed.record);
+        commit.last_error = None;
+        commit.retry_at = None;
+        commit.retry_delay = None;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Records a failed Commit. Its changes stay Pending, and the next try waits a little
+    /// longer each time, up to `config.max_retry`. Once another writer has moved the
+    /// Head, no further Commit is tried.
+    pub(crate) fn fail(&self, err: &Error, config: &CommitConfig) {
+        let mut state = lock(&self.state);
+        let commit = &mut state.commit;
+        commit.in_flight = false;
+        commit.last_error = Some(crate::commit::describe(err));
+        if matches!(err, Error::HeadMoved { .. }) {
+            commit.blocked = true;
+        } else {
+            let delay = commit
+                .retry_delay
+                .map_or(config.retry, |d| (d * 2).min(config.max_retry));
+            commit.retry_delay = Some(delay);
+            commit.retry_at = Some(Instant::now() + delay);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// From now on, Commit whatever is Pending straight away.
+    pub(crate) fn drain(&self) {
+        lock(&self.state).commit.draining = true;
+        self.changed.notify_all();
+    }
+
+    /// Stops handing out Commit snapshots.
+    pub(crate) fn shut_down(&self) {
+        lock(&self.state).commit.shutdown = true;
+        self.changed.notify_all();
+    }
+
+    /// `len` bytes of `content` from `offset`, for a Commit. Committed Chunks it needs
+    /// are fetched with a longer deadline than a mount's reads.
+    pub(crate) fn read_for_commit(
+        &self,
+        content: &Content,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + COMMIT_READ_TIMEOUT;
+        let parts = self.plan(content, offset, offset + len, Priority::Waited)?;
+        assemble(parts, len, deadline, COMMIT_READ_TIMEOUT)
+    }
+
+    pub(crate) fn cipher(&self) -> &Cipher {
+        self.fetcher.cipher()
+    }
+
+    pub(crate) fn storage(&self) -> &S {
+        self.fetcher.storage()
+    }
+
+    pub(crate) fn drive_id(&self) -> &[u8; 32] {
+        &self.drive_id
+    }
+
+    /// Where the Drive already holds Chunk `id`, if this view knows.
+    pub(crate) fn known_chunk(&self, id: &ChunkId) -> Option<Location> {
+        lock(&self.known).get(id).copied()
+    }
+
+    // --- Internals ------------------------------------------------------------
+
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.config.fetch_timeout
+    }
+
+    /// Runs one change under the lock as generation `generation`, then wakes the Committer.
+    fn change<T>(&self, f: impl FnOnce(&mut State, u64) -> Result<T>) -> Result<T> {
+        let mut state = lock(&self.state);
+        let generation = state.next_gen();
+        let result = f(&mut state, generation);
+        drop(state);
+        self.changed.notify_all();
+        result
+    }
+
+    /// Adds a new child to loaded folder `dir`.
+    fn add_child(&self, dir: NodeId, name: &str, body: Body) -> Result<Attr> {
+        self.change(|state, generation| {
+            if state.children(dir)?.contains_key(name) {
+                return Err(Error::Exists(name.to_string()));
+            }
+            let now = SystemTime::now();
+            let id = state.push(Node::new(dir, name.to_string(), now, body));
+            state.children_mut(dir)?.insert(name.to_string(), id);
+            state.node_mut(dir)?.mtime = now;
+            state.touch(id, generation);
+            state.attr(id)
+        })
+    }
+
+    /// Records a read of `[offset, end)` of file `id` and says whether it continued the
+    /// file's previous read, which is what triggers read-ahead.
+    fn note_read(&self, id: NodeId, offset: u64, end: u64) -> bool {
+        let mut state = lock(&self.state);
+        let Ok(node) = state.node_mut(id) else {
+            return false;
+        };
+        let prev = node.read_end;
+        let sequential = prev.is_some_and(|e| offset >= e && offset - e <= SEQUENTIAL_SLACK);
+        // A read just behind the furthest one is one of the client's parallel READs
+        // arriving out of order; it does not move the furthest end back.
+        let near = prev.is_some_and(|e| offset.abs_diff(e) <= SEQUENTIAL_SLACK);
+        node.read_end = Some(match prev {
+            Some(e) if near => e.max(end),
+            _ => end,
+        });
+        sequential
+    }
+
+    /// Starts background fetches of the committed Chunks after the one holding byte
+    /// `last`. Chunks already cached or in flight are left alone.
+    fn read_ahead(&self, base: &Base, last: u64) {
+        let mut start = 0;
+        let Some(at) = base.node.chunks.iter().position(|c| {
+            start += c.plain_len;
+            last < start
+        }) else {
+            return;
+        };
+        for chunk in base
+            .node
+            .chunks
+            .iter()
+            .skip(at + 1)
+            .take(self.config.read_ahead)
+        {
+            // Nobody waits for these; a failed fetch is retried by the read that needs it.
+            if let Ok(location) = chunk.location.resolve(base.holder) {
+                let _ =
+                    self.fetcher
+                        .chunk(ChunkId::from_bytes(chunk.id), location, Priority::Ahead);
+            }
+        }
+    }
+
+    /// What it takes to read `[start, end)` of `content`: Pending bytes, fetches of the
+    /// committed Chunks under the rest, and zeros past the base. Fetches start now.
+    fn plan(
+        &self,
+        content: &Content,
+        start: u64,
+        end: u64,
+        priority: Priority,
+    ) -> Result<Vec<Part>> {
+        let mut parts = Vec::new();
+        for span in content.overlay.read(&self.pending_key, start, end)? {
+            let (gap_start, gap_end) = match span {
+                Span::Data(bytes) => {
+                    parts.push(Part::Bytes(bytes));
+                    continue;
+                }
+                Span::Gap { start, end } => (start, end),
+            };
+            // Under a gap lies the committed base, then zeros past where it was cut.
+            let base_end = gap_end.min(content.base_len);
+            if gap_start < base_end {
+                let base = content
+                    .base
+                    .as_ref()
+                    .ok_or(Error::Internal("a file has a base length but no base"))?;
+                for hit in base
+                    .node
+                    .chunks_for_range(gap_start, base_end - gap_start)?
+                {
+                    let at = hit.chunk.location.resolve(base.holder)?;
+                    parts.push(Part::Chunk {
+                        want: self
+                            .fetcher
+                            .chunk(ChunkId::from_bytes(hit.chunk.id), at, priority),
+                        skip: hit.skip,
+                        take: hit.take,
+                    });
+                }
+            }
+            let zeros_from = gap_start.max(base_end);
+            if zeros_from < gap_end {
+                parts.push(Part::Zeros(gap_end - zeros_from));
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Makes sure folder `dir` has its children loaded, fetching its node on first use.
+    fn load_dir(&self, dir: NodeId, deadline: Instant) -> Result<()> {
+        let at = {
+            let state = lock(&self.state);
+            let node = state.node(dir)?;
+            match &node.body {
+                Body::File(_) => {
+                    return Err(Error::WrongKind {
+                        expected: "directory",
+                        path: node.name.clone(),
+                    });
+                }
+                Body::Dir(Some(_)) => return Ok(()),
+                Body::Dir(None) => node
+                    .at
+                    .ok_or(Error::Internal("an unloaded folder has no location"))?,
+            }
+        };
+        let plain = self
+            .fetcher
+            .manifest_node(at)
+            .wait(deadline, self.config.fetch_timeout)?;
+        let folder = FolderNode::decode(&plain)?;
+        let entries = folder
+            .entries
+            .into_iter()
+            .map(|entry| Ok((entry.node.resolve(at.tx_seq)?, entry)))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut state = lock(&self.state);
+        if !matches!(state.node(dir)?.body, Body::Dir(None)) {
+            // Another caller installed it while this one was fetching.
+            return Ok(());
+        }
+        let mut children = BTreeMap::new();
+        for (child_at, entry) in entries {
+            let body = match entry.kind {
+                Kind::Dir => Body::Dir(None),
+                Kind::File => Body::File(None),
+            };
+            let mut node = Node::new(dir, entry.name.clone(), self.started, body);
+            node.at = Some(child_at);
+            children.insert(entry.name, state.push(node));
+        }
+        state.node_mut(dir)?.body = Body::Dir(Some(children));
+        Ok(())
+    }
+
+    /// Makes sure every file among `ids` has its Chunk-list node loaded. Folders are
+    /// skipped. All missing nodes are fetched at once and share one deadline.
+    fn load_files(&self, ids: &[NodeId], deadline: Instant) -> Result<()> {
+        let missing: Vec<(NodeId, Location)> = {
+            let state = lock(&self.state);
+            let mut missing = Vec::new();
+            for &id in ids {
+                let node = state.node(id)?;
+                if let Body::File(None) = node.body {
+                    let at = node
+                        .at
+                        .ok_or(Error::Internal("an unloaded file has no location"))?;
+                    missing.push((id, at));
+                }
+            }
+            missing
+        };
+        let wants: Vec<_> = missing
+            .into_iter()
+            .map(|(id, at)| (id, at, self.fetcher.manifest_node(at)))
+            .collect();
+        for (id, at, want) in wants {
+            let file = FileNode::decode(&want.wait(deadline, self.config.fetch_timeout)?)?;
+            self.learn_chunks(&file, at)?;
+            let mut state = lock(&self.state);
+            if let Ok(node) = state.node_mut(id)
+                && let Body::File(slot @ None) = &mut node.body
+            {
+                *slot = Some(FileState {
+                    content: Content::committed(Base {
+                        node: Arc::new(file),
+                        holder: at.tx_seq,
+                    }),
+                    cut_since_snapshot: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes every Chunk of a committed file node read from `at`, for dedup.
+    fn learn_chunks(&self, file: &FileNode, at: Location) -> Result<()> {
+        let chunks = file
+            .chunks
+            .iter()
+            .map(|c| Ok((ChunkId::from_bytes(c.id), c.location.resolve(at.tx_seq)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut known = lock(&self.known);
+        for (id, location) in chunks {
+            known.entry(id).or_insert(location);
+        }
+        Ok(())
+    }
+}
+
+/// One piece of a read, in order.
+enum Part {
+    Bytes(Vec<u8>),
+    Zeros(u64),
+    Chunk { want: Want, skip: u64, take: u64 },
+}
+
+/// Puts the `len` bytes of a read together, waiting for its fetches until `deadline`.
+fn assemble(parts: Vec<Part>, len: u64, deadline: Instant, patience: Duration) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len as usize);
+    for part in parts {
+        match part {
+            Part::Bytes(bytes) => out.extend_from_slice(&bytes),
+            Part::Zeros(n) => out.resize(out.len() + n as usize, 0),
+            Part::Chunk { want, skip, take } => {
+                let plain = want.wait(deadline, patience)?;
+                let start = skip as usize;
+                let piece = plain
+                    .get(start..start + take as usize)
+                    .ok_or(Error::Internal(
+                        "a Chunk is shorter than its Chunk list says",
+                    ))?;
+                out.extend_from_slice(piece);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Checks `name` can name a file or folder.
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(Error::InvalidName(name.to_string()));
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err(Error::NameTooLong);
+    }
+    Ok(())
+}
+
+impl State {
+    fn node(&self, id: NodeId) -> Result<&Node> {
+        id.checked_sub(1)
+            .and_then(|i| self.nodes.get(i as usize))
+            .and_then(Option::as_ref)
+            .ok_or(Error::UnknownNode(id))
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> Result<&mut Node> {
+        id.checked_sub(1)
+            .and_then(|i| self.nodes.get_mut(i as usize))
+            .and_then(Option::as_mut)
+            .ok_or(Error::UnknownNode(id))
+    }
+
+    /// The children of loaded folder `dir`.
+    fn children(&self, dir: NodeId) -> Result<&BTreeMap<String, NodeId>> {
+        let node = self.node(dir)?;
+        match &node.body {
+            Body::Dir(Some(children)) => Ok(children),
+            Body::Dir(None) => Err(Error::Internal("folder not loaded")),
+            Body::File(_) => Err(Error::WrongKind {
+                expected: "directory",
+                path: node.name.clone(),
+            }),
+        }
+    }
+
+    fn children_mut(&mut self, dir: NodeId) -> Result<&mut BTreeMap<String, NodeId>> {
+        let node = self.node_mut(dir)?;
+        match &mut node.body {
+            Body::Dir(Some(children)) => Ok(children),
+            Body::Dir(None) => Err(Error::Internal("folder not loaded")),
+            Body::File(_) => Err(Error::WrongKind {
+                expected: "directory",
+                path: node.name.clone(),
+            }),
+        }
+    }
+
+    /// The state of loaded file `id`.
+    fn file(&self, id: NodeId) -> Result<&FileState> {
+        let node = self.node(id)?;
+        match &node.body {
+            Body::File(Some(file)) => Ok(file),
+            Body::File(None) => Err(Error::Internal("file not loaded")),
+            Body::Dir(_) => Err(Error::WrongKind {
+                expected: "file",
+                path: node.name.clone(),
+            }),
+        }
+    }
+
+    fn file_mut(&mut self, id: NodeId) -> Result<&mut FileState> {
+        let node = self.node_mut(id)?;
+        match &mut node.body {
+            Body::File(Some(file)) => Ok(file),
+            Body::File(None) => Err(Error::Internal("file not loaded")),
+            Body::Dir(_) => Err(Error::WrongKind {
+                expected: "file",
+                path: node.name.clone(),
+            }),
+        }
+    }
+
+    /// A node's attributes. A file's Chunk list must already be loaded.
+    fn attr(&self, id: NodeId) -> Result<Attr> {
+        let node = self.node(id)?;
+        let size = match &node.body {
+            Body::Dir(_) => 0,
+            Body::File(file) => file.as_ref().map_or(0, |f| f.content.size),
+        };
+        Ok(Attr {
+            id,
+            kind: node.kind(),
+            size,
+            mtime: node.mtime,
+        })
+    }
+
+    /// Whether anything is Pending: every change marks the root.
+    fn pending(&self) -> bool {
+        self.node(ROOT).is_ok_and(|root| root.dirty.is_some())
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Marks node `id` and every folder above it as changed by `generation`. Only a
+    /// change that leaves something Pending does this, so only such a change restarts
+    /// the idle wait before a Commit.
+    fn touch(&mut self, mut id: NodeId, generation: u64) {
+        self.last_change = Instant::now();
+        while let Ok(node) = self.node_mut(id) {
+            node.dirty = Some(generation);
+            if id == ROOT {
+                break;
+            }
+            id = node.parent;
+        }
+    }
+
+    fn push(&mut self, node: Node) -> NodeId {
+        self.nodes.push(Some(node));
+        self.nodes.len() as NodeId
+    }
+
+    /// Removes a node, dropping its Pending bytes. Its number is never handed out again.
+    fn remove_node(&mut self, id: NodeId) {
+        let removed = self.nodes.get_mut(index(id)).and_then(Option::take);
+        if let Some(Node {
+            body: Body::File(Some(file)),
+            ..
+        }) = removed
+        {
+            self.pending_bytes = self
+                .pending_bytes
+                .saturating_sub(file.content.overlay.bytes());
+        }
+    }
+
+    /// When the next Commit may start, if one is due at all: once changes have been idle
+    /// for `config.idle`, or straight away if enough is Pending or the view is draining,
+    /// but never before a failed Commit's retry time.
+    fn commit_due(&self, config: &CommitConfig) -> Option<Instant> {
+        if !self.pending() || self.commit.blocked || self.commit.in_flight {
+            return None;
+        }
+        let earliest = if self.commit.draining || self.pending_bytes >= config.max_pending {
+            Instant::now()
+        } else {
+            self.last_change + config.idle
+        };
+        Some(self.commit.retry_at.map_or(earliest, |r| earliest.max(r)))
+    }
+}
+
+/// The index into [`State::nodes`] of a node number.
+fn index(id: NodeId) -> usize {
+    id.saturating_sub(1) as usize
+}
+
+/// Snapshots everything Pending, as of now, for a Commit.
+fn take_snapshot(state: &mut State) -> Result<Snapshot> {
+    Ok(Snapshot {
+        generation: state.generation,
+        expected: state.head,
+        root: snapshot_dir(state, ROOT)?,
+    })
+}
+
+/// Snapshots changed folder `id`. Unchanged children are taken as they were committed.
+fn snapshot_dir(state: &mut State, id: NodeId) -> Result<SnapDir> {
+    let children: Vec<(String, NodeId)> = state
+        .children(id)?
+        .iter()
+        .map(|(name, &child)| (name.clone(), child))
+        .collect();
+    let mut entries = Vec::with_capacity(children.len());
+    for (name, child) in children {
+        let node = state.node(child)?;
+        let entry = match (node.dirty, node.at, node.kind()) {
+            (None, Some(at), NodeKind::Dir) => SnapEntry::Clean {
+                kind: Kind::Dir,
+                at,
+            },
+            (None, Some(at), NodeKind::File) => SnapEntry::Clean {
+                kind: Kind::File,
+                at,
+            },
+            (_, _, NodeKind::Dir) => SnapEntry::Dir(snapshot_dir(state, child)?),
+            (_, _, NodeKind::File) => {
+                let file = state.file_mut(child)?;
+                file.cut_since_snapshot = None;
+                SnapEntry::File {
+                    id: child,
+                    content: file.content.clone(),
+                }
+            }
+        };
+        entries.push((name, entry));
+    }
+    Ok(SnapDir { id, entries })
+}

@@ -11,6 +11,8 @@
 //! - [`recover`] puts the Master Key back on a Mac from the Recovery Phrase.
 //! - [`open`] finds a Drive by name, with its Drive Key and Head.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use slashfs_core::crypto::MasterKey;
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient};
@@ -46,20 +48,26 @@ pub struct RelayerDirectory {
 }
 
 impl RelayerDirectory {
-    /// Signs in to `services`' Relayer with the session kept in `sessions`.
+    /// Signs in to `services`' Relayer with the session kept in `sessions`. Each call
+    /// takes the session's token afresh, refreshing it when it is about to expire.
     ///
     /// # Errors
     ///
     /// Returns an error telling the user to run `slashfs login` if they are not signed in.
-    pub fn connect(services: &Services, sessions: &dyn SessionStore) -> Result<Self> {
-        let token = sign_in::access_token(&services.clerk, sessions)?;
+    pub fn connect(
+        services: &Services,
+        sessions: impl SessionStore + Send + Sync + 'static,
+    ) -> Result<Self> {
+        // Fail now, with the message that says to log in, rather than on the first call.
+        sign_in::access_token(&services.clerk, &sessions)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("starting the Relayer client")?;
+        let token = sign_in::SessionToken::new(services.clerk.clone(), sessions);
         Ok(Self {
             runtime,
-            client: RelayerClient::new(&services.relayer_url, token),
+            client: RelayerClient::with_token(&services.relayer_url, Arc::new(token)),
         })
     }
 }
@@ -90,7 +98,7 @@ impl DriveDirectory for RelayerDirectory {
 /// Returns an error telling the user to run `slashfs login` if they are not signed in.
 pub fn signed_in(network: Network) -> Result<(RelayerDirectory, KeychainMasterKey)> {
     let services = Services::for_network(network)?;
-    let directory = RelayerDirectory::connect(&services, &sign_in::Keychain)
+    let directory = RelayerDirectory::connect(&services, sign_in::Keychain)
         .with_context(|| format!("signing in to {}", network.label()))?;
     Ok((directory, KeychainMasterKey::for_app(&services.clerk)))
 }
@@ -111,13 +119,14 @@ pub fn open_signed_in(network: Network, name: &str) -> Result<NamedDrive> {
 ///
 /// # Errors
 ///
-/// Returns an error saying how to seed the Drive if it has no Commit yet.
+/// Returns an error saying how to fill the Drive if it has no Commit yet.
 pub fn seeded_head(drive: &NamedDrive) -> Result<Head> {
     drive.head.with_context(|| {
+        let name = shell_word(&drive.name);
         format!(
-            "Drive {:?} has nothing in it yet; seed it with `slashfs seed {} <folder>`",
+            "Drive {:?} has nothing in it yet; save files into it with `slashfs mount {name}`, \
+             or seed it with `slashfs seed {name} <folder>`",
             drive.name,
-            shell_word(&drive.name)
         )
     })
 }

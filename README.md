@@ -72,7 +72,15 @@ cargo run -q --release -p slashfs-cli -- init Drive
 cargo run -q --release -p slashfs-cli -- seed Drive ./some-folder
 cargo run -q --release -p slashfs-cli -- cat Drive path/in/folder.txt > out.txt
 cargo run -q --release -p slashfs-cli -- mount Drive    # at ~/slashfs/Drive
+cargo run -q --release -p slashfs-cli -- status         # from another terminal
+cargo run -q --release -p slashfs-cli -- unmount
 ```
+
+The mount is read-write. A new Drive mounts empty, so you can fill it by saving into it
+instead of seeding it. A save returns as soon as it is encrypted in RAM, and is Committed to 0G
+a few seconds after the last change. `slashfs status` shows how much is Pending and when the
+last Commit happened. `slashfs unmount`, or Ctrl-C in the mount's terminal, waits until
+everything saved is Committed.
 
 The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a
 24-word Recovery Phrase. Write it down. Each Drive's key goes to the Relayer wrapped under the

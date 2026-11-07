@@ -69,9 +69,51 @@ pub enum Error {
     #[error("timed out waiting for 0G")]
     Timeout,
 
-    /// A mount asked for a node number the reader never handed out.
+    /// A mount asked for a node number the Drive view never handed out, or one whose file
+    /// or folder has since been removed.
     #[error("unknown node {0}")]
     UnknownNode(u64),
+
+    /// A folder already has a child with the name a new file or folder was given.
+    #[error("already exists: {0}")]
+    Exists(String),
+
+    /// A folder that still has children was asked to be removed or replaced.
+    #[error("folder is not empty: {0}")]
+    NotEmpty(String),
+
+    /// A name cannot name a file or folder: it is empty, `.` or `..`, or holds `/` or NUL.
+    #[error("not a valid name: {0:?}")]
+    InvalidName(String),
+
+    /// A name is longer than [`MAX_NAME_BYTES`](crate::view::MAX_NAME_BYTES).
+    #[error("name is too long")]
+    NameTooLong,
+
+    /// A folder was asked to move into itself or into one of its own sub-folders, or the
+    /// root was asked to move.
+    #[error("a folder cannot move into itself")]
+    InvalidMove,
+
+    /// A write or size change would take a file past the largest size a Drive holds.
+    #[error("file would be too large")]
+    TooLarge,
+
+    /// The Drive's Head is no longer the one a Commit started from, so the Commit was not
+    /// made part of the Drive (SPEC §4.2). Another writer moved it.
+    #[error("the Drive's Head moved since this Commit started")]
+    HeadMoved {
+        /// Where the Head is now.
+        current: Option<crate::engine::Head>,
+    },
+
+    /// The Relayer could not move the Head, for a reason other than [`Error::HeadMoved`].
+    #[error("could not move the Drive's Head")]
+    Relayer(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// Something that should be impossible happened inside the engine.
+    #[error("internal error: {0}")]
+    Internal(&'static str),
 
     /// A source directory could not be read while seeding.
     #[error("reading source {path}")]

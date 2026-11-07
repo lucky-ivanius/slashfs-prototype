@@ -1,26 +1,31 @@
-//! `slashfs mount` and `slashfs unmount` (issue #6, ADR-0001).
+//! `slashfs mount` and `slashfs unmount` (issues #6 and #9, ADR-0001).
 //!
-//! `mount` serves the Drive over loopback NFS and mounts it read-only, then keeps serving
-//! in the foreground until the Drive is unmounted, by `slashfs unmount`, `umount`, Finder's
-//! eject button, or Ctrl-C here. Drive data stays in RAM: nothing is written to disk
-//! except the empty mountpoint folder.
+//! `mount` serves the Drive over loopback NFS and mounts it, then keeps serving in the
+//! foreground until the Drive is unmounted, by `slashfs unmount`, `umount`, Finder's
+//! eject button, or Ctrl-C here. Saves go to the Drive's Pending buffer in RAM, and a
+//! [`Committer`] carries them to 0G a few seconds after the last change (SPEC §5.5).
+//! Once the Drive is unmounted, `mount` Commits everything still Pending before it
+//! exits, and `unmount` waits for that. Drive data stays in RAM: nothing is written to
+//! disk except the empty mountpoint folder and the status socket, which holds no data.
 //!
 //! The Drive is named: its Head comes from the Relayer and its Drive Key from the
-//! Keychain's Master Key (issue #8).
+//! Keychain's Master Key (issue #8). Each Commit moves the Head through the Relayer.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use slashfs_core::Drive;
-use slashfs_core::reader::{DriveReader, ReaderConfig, read_cache_capacity};
+use slashfs_core::relayer::RelayerError;
 use slashfs_core::storage::zero_g::ZeroGStorage;
+use slashfs_core::view::{DriveView, ReaderConfig, read_cache_capacity};
+use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
-use crate::drives;
+use crate::drives::{self, DriveDirectory, RelayerDirectory};
+use crate::status::{self, Report, human_bytes};
 use crate::storage_backend::{self, Access, Network};
 
 /// How often `mount` checks whether the Drive is still mounted.
@@ -31,15 +36,26 @@ const MOUNT_POLL: Duration = Duration::from_millis(500);
 /// succeeding.
 const UNMOUNT_PATIENCE: Duration = Duration::from_secs(3);
 
-/// Mounts the Drive called `name` as of its Head and serves it until it is unmounted.
-/// The Head comes from the Relayer and the Drive Key from the Keychain's Master Key.
+/// How often a mount that is quitting, and `unmount` waiting for it, check on Commits.
+const DRAIN_POLL: Duration = Duration::from_millis(250);
+
+/// How often they say what they are still waiting for.
+const DRAIN_NOTE: Duration = Duration::from_secs(10);
+
+/// How many status requests in a row may go unanswered before `unmount` stops waiting.
+/// Each waits up to 2 s, so this is about a minute.
+const UNANSWERED_LIMIT: u32 = 30;
+
+/// Mounts the Drive called `name` as of its Head and serves it until it is unmounted,
+/// then Commits whatever is still Pending. The Head comes from the Relayer and the Drive
+/// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty.
 ///
 /// # Errors
 ///
 /// Returns an error if the name is not valid, the mountpoint is not an empty folder or
-/// already has something mounted on it, the user is not signed in, has no such Drive or
-/// none of its content yet, 0G cannot be reached, `mount_nfs` fails, or the server stops
-/// while mounted.
+/// already has something mounted on it, the Drive is already mounted on this Mac, the
+/// user is not signed in or has no such Drive, 0G cannot be reached, `mount_nfs` fails,
+/// the server stops while mounted, or changes could not be Committed before quitting.
 pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
     drives::check_name(name)?;
     // Check the mountpoint first: it needs nothing from the network.
@@ -49,48 +65,89 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
     };
     let mountpoint = prepare_mountpoint(&mountpoint)?;
 
-    let target = drives::open_signed_in(network, name)?;
-    let head = drives::seeded_head(&target)?;
+    let (directory, keys) = drives::signed_in(network)?;
+    let target = drives::open(&directory, &keys, name)?;
     let tag = drive_tag(&target.drive);
+    // Two mounts of one Drive would be two writers racing for its Head. `serve` checks
+    // again, in case one starts in the meantime.
+    if let Ok(Some(_)) = status::query(&status::socket_path(&tag)) {
+        bail!("Drive {name:?} is already mounted on this Mac; see `slashfs status`");
+    }
 
     raise_open_file_limit();
-    let store = storage_backend::connect(network, Access::Read)?;
+    let store = storage_backend::connect(network, Access::Write)?;
     let config = ReaderConfig {
         cache_bytes: read_cache_capacity(total_ram()?),
         ..ReaderConfig::default()
     };
-    let reader = Arc::new(DriveReader::new(
+    let view = Arc::new(DriveView::new(
         Arc::new(store),
         &target.drive,
-        head,
+        target.head,
         config,
     ));
+    let committer = Committer::start(
+        Arc::clone(&view),
+        Arc::new(RelayerHeads(directory)),
+        CommitConfig::default(),
+    )?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the NFS server runtime")?;
-    let served = runtime.block_on(serve(Arc::clone(&reader), name, &tag, &mountpoint));
-    // Shut the server down before the reader goes: the 0G backend owns a runtime of its
+    let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint));
+    // Shut the server down before the view goes: the 0G backend owns a runtime of its
     // own, which must not be dropped from inside this one.
     drop(runtime);
-    drop(reader);
+    if served.is_ok() {
+        // Nothing is Pending, so this returns at once.
+        committer.stop();
+    }
+    drop(view);
     served
 }
 
-/// Serves the Drive, mounts it, and waits until it is unmounted. `tag` names its NFS
-/// export.
+/// Moves the Head through the Relayer, for the Committer.
+struct RelayerHeads(RelayerDirectory);
+
+impl HeadStore for RelayerHeads {
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+    ) -> slashfs_core::Result<()> {
+        self.0.move_head(drive_id, expected, head).map_err(|e| {
+            match e.downcast_ref::<RelayerError>() {
+                Some(RelayerError::HeadMoved { current }) => {
+                    slashfs_core::Error::HeadMoved { current: *current }
+                }
+                _ => slashfs_core::Error::Relayer(e.into()),
+            }
+        })
+    }
+}
+
+/// Serves the Drive, mounts it, and waits until it is unmounted, then until nothing is
+/// Pending. `tag` names its NFS export and its status socket.
 async fn serve(
-    reader: Arc<DriveReader<ZeroGStorage>>,
+    view: &Arc<DriveView<ZeroGStorage>>,
+    committer: &Committer<ZeroGStorage>,
     name: &str,
     tag: &str,
     mountpoint: &Path,
 ) -> Result<()> {
     let export = mount::export_name(tag);
     let source = mount::source(&export);
+    let _status = status::serve(status::socket_path(tag), {
+        let view = Arc::clone(view);
+        let name = name.to_string();
+        move || Report::new(&name, &view.status())
+    })?;
     // Loopback only: nothing off this Mac can reach the server, and the firewall does
     // not prompt for it (spike #1).
-    let mut listener = NFSTcpListener::bind("127.0.0.1:0", DriveFs::new(reader))
+    let mut listener = NFSTcpListener::bind("127.0.0.1:0", DriveFs::new(Arc::clone(view)))
         .await
         .context("starting the NFS server")?;
     listener.with_export_name(&export);
@@ -102,14 +159,15 @@ async fn serve(
         return Err(e).with_context(|| format!("mounting the Drive at {}", mountpoint.display()));
     }
     eprintln!(
-        "slashfs: mounted Drive {name:?} read-only at {}. Unmount with `slashfs unmount` or Ctrl-C.",
+        "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few seconds \
+         after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
         mountpoint.display()
     );
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("listening for SIGTERM")?;
     let mut poll = tokio::time::interval(MOUNT_POLL);
-    loop {
+    let served = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => try_unmount(mountpoint).await,
             _ = sigterm.recv() => try_unmount(mountpoint).await,
@@ -117,7 +175,7 @@ async fn serve(
                 let still = mount::mounted_at(mountpoint).context("reading the mount table")?;
                 if still.is_none_or(|m| m.source != source) {
                     eprintln!("slashfs: Drive {name:?} unmounted from {}", mountpoint.display());
-                    return Ok(());
+                    break Ok(());
                 }
             }
             stopped = &mut server => {
@@ -126,10 +184,59 @@ async fn serve(
                     Ok(Err(e)) => e.to_string(),
                     Err(e) => e.to_string(),
                 };
-                bail!(
+                break Err(anyhow::anyhow!(
                     "the NFS server failed ({why}); force-unmount {} with `slashfs unmount --force`",
                     mountpoint.display()
-                );
+                ));
+            }
+        }
+    };
+    // Whatever stopped the mount, what was saved still goes to 0G.
+    let drained = drain(view, committer).await;
+    if drained.is_ok() {
+        // Keep answering a little longer, so a waiting `slashfs unmount` sees that
+        // nothing is Pending before the status socket goes.
+        tokio::time::sleep(DRAIN_POLL * 3).await;
+    }
+    served.and(drained)
+}
+
+/// Commits everything still Pending, and waits for it (SPEC §5.5: unmount and quit wait
+/// until nothing is Pending). Ctrl-C gives up, losing what is Pending.
+async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorage>) -> Result<()> {
+    committer.drain();
+    let mut poll = tokio::time::interval(DRAIN_POLL);
+    let mut noted: Option<Instant> = None;
+    loop {
+        let status = view.status();
+        if !status.pending && !status.committing {
+            if noted.is_some() {
+                eprintln!("slashfs: everything saved is Committed.");
+            }
+            return Ok(());
+        }
+        let at_risk = human_bytes(status.pending_bytes);
+        if status.blocked {
+            bail!(
+                "{at_risk} of saved changes could not be Committed: another Commit moved the \
+                 Drive's Head while it was mounted, so they are lost"
+            );
+        }
+        if noted.is_none_or(|at| at.elapsed() >= DRAIN_NOTE) {
+            let why = status
+                .last_error
+                .map(|e| format!(" The last try failed ({e}); trying again."))
+                .unwrap_or_default();
+            eprintln!(
+                "slashfs: Committing {at_risk} still Pending before quitting. Press Ctrl-C to \
+                 quit without it.{why}"
+            );
+            noted = Some(Instant::now());
+        }
+        tokio::select! {
+            _ = poll.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                bail!("quit with {at_risk} of saved changes not Committed; they are lost");
             }
         }
     }
@@ -177,7 +284,92 @@ pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
     for target in targets {
         unmount_patiently(&target.mountpoint, force)
             .with_context(|| format!("unmounting {}", target.mountpoint.display()))?;
+        wait_for_commits(&target)?;
         eprintln!("slashfs: unmounted {}", target.mountpoint.display());
+    }
+    Ok(())
+}
+
+/// Waits until the server of a Drive just unmounted has Committed everything Pending and
+/// stopped. It stops answering on its status socket once it has.
+///
+/// # Errors
+///
+/// Returns an error if the server stopped with changes still Pending.
+fn wait_for_commits(target: &Mounted) -> Result<()> {
+    let Some(tag) = mount::drive_tag_of(&target.source) else {
+        return Ok(());
+    };
+    let socket = status::socket_path(tag);
+    let mut last: Option<Report> = None;
+    let mut noted: Option<Instant> = None;
+    let mut unanswered = 0;
+    loop {
+        let report = match status::query(&socket) {
+            // The server has stopped and taken its socket with it.
+            Ok(None) => break,
+            Ok(Some(report)) => report,
+            // A server busy enough not to answer in time is still there, but one that
+            // never answers again has hung.
+            Err(e) => {
+                unanswered += 1;
+                if unanswered >= UNANSWERED_LIMIT {
+                    return Err(e.context(
+                        "the Drive's server stopped answering; run `slashfs status` to see \
+                         whether it is still Committing",
+                    ));
+                }
+                std::thread::sleep(DRAIN_POLL);
+                continue;
+            }
+        };
+        unanswered = 0;
+        if report.busy() && noted.is_none_or(|at| at.elapsed() >= DRAIN_NOTE) {
+            eprintln!(
+                "slashfs: waiting for {} still Pending on Drive {:?} to be Committed...",
+                human_bytes(report.pending_bytes),
+                report.drive
+            );
+            noted = Some(Instant::now());
+        }
+        last = Some(report);
+        std::thread::sleep(DRAIN_POLL);
+    }
+    if let Some(report) = last.filter(Report::busy) {
+        bail!(
+            "the server of Drive {:?} stopped with {} not Committed",
+            report.drive,
+            human_bytes(report.pending_bytes)
+        );
+    }
+    Ok(())
+}
+
+/// Shows, for every mounted Drive, how much is Pending and when it last Committed. Needs
+/// no sign-in: it asks the mounts on this Mac.
+///
+/// # Errors
+///
+/// Returns an error if the mount table cannot be read.
+pub fn status() -> Result<()> {
+    let mounted = mount::slashfs_mounts().context("reading the mount table")?;
+    if mounted.is_empty() {
+        println!("No slashfs Drive is mounted.");
+        return Ok(());
+    }
+    let now = SystemTime::now();
+    for target in mounted {
+        let report =
+            mount::drive_tag_of(&target.source).map(|tag| status::query(&status::socket_path(tag)));
+        match report {
+            Some(Ok(Some(report))) => print!("{}", report.describe(&target.mountpoint, now)),
+            _ => println!(
+                "A Drive at {} is mounted, but its server is not answering. If it stopped, \
+                 unmount it with `slashfs unmount --force {}`.",
+                target.mountpoint.display(),
+                target.mountpoint.display()
+            ),
+        }
     }
     Ok(())
 }

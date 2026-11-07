@@ -203,8 +203,10 @@ files only.
 
 ### 5.5 Write and Commit
 
-1. NFS WRITEs are chunked and encrypted into the **Pending** buffer and answered as `FILE_SYNC`.
-   An app's `close()` returns as soon as the data is in RAM.
+1. NFS WRITEs are encrypted into the **Pending** buffer, under a random key that exists only in
+   the client process, and answered as `FILE_SYNC`. An app's `close()` returns as soon as the
+   data is in RAM. Pending bytes are cut into Chunks when they are Committed: a changed file
+   keeps every committed Chunk whose bytes did not change, and only the rest is cut again.
 2. **Pending buffer cap:** RAM/8, clamped to 256 MiB–1 GiB, not locked in RAM. When the buffer
    is full, the server delays WRITE replies so the app's `write()` waits. It never answers with
    `JUKEBOX` or `NOSPC` for this. Delayed replies are released at the upload rate, so the server
