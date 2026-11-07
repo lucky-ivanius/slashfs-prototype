@@ -1,7 +1,7 @@
 //! `slashfs status`, and how a mount answers it (SPEC §5.5).
 //!
-//! A mount listens on a Unix socket in the user's temporary folder (`$TMPDIR`, which
-//! only the user can open), named after the Drive's export tag. Whoever connects gets
+//! A mount listens on a Unix socket in a folder of the user's temporary folder that only
+//! the user can open, named after the Drive's export tag. Whoever connects gets
 //! one line of JSON, a [`Report`], and the connection closes. `slashfs status` asks every
 //! mounted Drive this way, and `slashfs unmount` asks until the mount has Committed
 //! everything and gone.
@@ -25,7 +25,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the mount of the Drive with export tag `tag` answers.
 pub fn socket_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("slashfs-{tag}.sock"))
+    std::env::temp_dir()
+        .join("slashfs")
+        .join(format!("{tag}.sock"))
 }
 
 /// What a mount says about itself.
@@ -161,6 +163,12 @@ pub fn serve(
             return Err(e.context("another slashfs mount seems to be serving this Drive"));
         }
     }
+    // The folder is private before the socket exists, so nobody else can ever connect.
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", dir.display()))?;
+    }
     // A socket left behind by a mount that did not stop cleanly.
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)
@@ -285,7 +293,7 @@ mod tests {
     #[test]
     fn a_mount_answers_on_its_socket_and_the_socket_goes_with_it() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("slashfs-test.sock");
+        let path = dir.path().join("slashfs").join("test.sock");
         // The server answers on the runtime's own thread, as a mount's does.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -303,6 +311,8 @@ mod tests {
             "a second mount is refused"
         );
 
+        let folder = std::fs::metadata(path.parent().unwrap()).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
         drop(server);
         assert!(!path.exists());
         assert_eq!(query(&path).unwrap(), None);

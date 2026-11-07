@@ -102,11 +102,16 @@ impl Storage for FakeStorage {
 
     fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> Result<Vec<u8>> {
         let mut inner = self.lock();
-        let pack = inner
-            .packs
+        let Inner {
+            packs,
+            fetched_segments,
+            ..
+        } = &mut *inner;
+        // Borrowed, not copied: a copy of a large Pack per read made the read tests'
+        // deadlines depend on how busy the machine was.
+        let pack = packs
             .get(&tx_seq.0)
-            .ok_or_else(|| Error::Storage(format!("unknown pack tx seq {}", tx_seq.0)))?
-            .clone();
+            .ok_or_else(|| Error::Storage(format!("unknown pack tx seq {}", tx_seq.0)))?;
 
         let end = offset + length;
         if end > pack.len() as u64 {
@@ -121,7 +126,7 @@ impl Storage for FakeStorage {
         // would (SPEC §5.4), recording which segments were touched.
         let mut out = Vec::with_capacity(length as usize);
         for req in plan_segments(offset, length) {
-            inner.fetched_segments.insert((tx_seq.0, req.segment));
+            fetched_segments.insert((tx_seq.0, req.segment));
             let seg_start = req.segment * SEGMENT_SIZE + req.skip;
             let seg_end = seg_start + req.take;
             out.extend_from_slice(&pack[seg_start as usize..seg_end as usize]);

@@ -501,21 +501,27 @@ fn a_read_someone_waits_for_goes_ahead_of_queued_read_ahead() {
     let f = fixture();
     let layout = layout(&f);
     let chunks = layout.chunks_of("big.bin");
+    assert!(chunks.len() > 6, "the far read must miss the read-ahead");
     let r = reader(
         &f,
         ReaderConfig {
-            fetch_timeout: Duration::from_millis(400),
+            fetch_timeout: Duration::from_millis(1000),
             fetch_workers: 1,
             ..ReaderConfig::default()
         },
     );
     let big = r.lookup(r.root(), "big.bin").expect("lookup");
-    const MIB: u32 = 1024 * 1024;
-    r.read(big, 0, MIB).expect("first read");
-    r.read(big, u64::from(MIB), MIB).expect("sequential read");
+    // Both reads stay inside the first Chunk, so only the first fetches anything.
+    let first_len = u32::try_from(chunks[0].1).unwrap();
+    r.read(big, 0, first_len - 1).expect("first read");
 
-    // Four read-ahead fetches now take 4 x 100 ms on the one worker.
-    *f.store.latency.lock().unwrap() = Duration::from_millis(100);
+    // From here each fetch takes 300 ms, so all four read-ahead fetches the sequential
+    // read starts are slow. Queued behind them, the far read would wait at least
+    // 5 x 300 ms, past its 1 s deadline. Ahead of them it waits for the fetch the worker
+    // is on and its own, about 600 ms.
+    *f.store.latency.lock().unwrap() = Duration::from_millis(300);
+    r.read(big, u64::from(first_len - 1), 1)
+        .expect("sequential read");
     let far = chunks[..chunks.len() - 1].iter().map(|c| c.1).sum::<u64>();
     let started = Instant::now();
     let result = r.read(big, far, 4096);
