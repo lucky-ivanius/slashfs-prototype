@@ -10,6 +10,13 @@
 //!
 //! The Drive is named: its Head comes from the Relayer and its Drive Key from the
 //! Keychain's Master Key (issue #8). Each Commit moves the Head through the Relayer.
+//!
+//! One Mac at a time writes to a Drive: the one holding its Writer Lease (issue #12,
+//! SPEC §5.6). `mount` claims the lease first. If another Mac holds it, the Drive mounts
+//! read-only, as of the Head it has then. With `--take-over`, `mount` asks that Mac to hand
+//! the lease over and waits until it has Committed what it had Pending. While mounted, a
+//! [`LeaseKeeper`] renews the lease, and hands it over if another Mac asks; this mount is
+//! read-only from then on. Unmounting lets go of the lease.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,16 +24,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use slashfs_core::relayer::RelayerError;
+use slashfs_core::lease::{
+    self, LeaseClaim, LeaseConfig, LeaseEvent, LeaseKeeper, LeaseStatus, LeaseStore,
+};
 use slashfs_core::storage::zero_g::ZeroGStorage;
 use slashfs_core::view::{DriveView, ReaderConfig, pending_cap, read_cache_capacity};
-use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore};
+use slashfs_core::{CommitConfig, Committer, Drive, HeadStore};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
-use crate::drives::{self, DriveDirectory, RelayerDirectory};
+use crate::drives::{self, DriveLease, RelayerDirectory};
 use crate::memory_pressure;
-use crate::status::{self, Report, human_bytes};
+use crate::status::{self, Report, human_bytes, human_duration};
 use crate::storage_backend::{self, Access, Network};
 
 /// How often `mount` checks whether the Drive is still mounted.
@@ -51,13 +60,22 @@ const UNANSWERED_LIMIT: u32 = 30;
 /// then Commits whatever is still Pending. The Head comes from the Relayer and the Drive
 /// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty.
 ///
+/// The mount is read-write if this Mac gets the Drive's Writer Lease, and read-only if
+/// another Mac holds it. With `take_over`, it waits for that Mac to hand the lease over.
+///
 /// # Errors
 ///
 /// Returns an error if the name is not valid, the mountpoint is not an empty folder or
 /// already has something mounted on it, the Drive is already mounted on this Mac, the
-/// user is not signed in or has no such Drive, 0G cannot be reached, `mount_nfs` fails,
-/// the server stops while mounted, or changes could not be Committed before quitting.
-pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
+/// user is not signed in or has no such Drive, the Relayer or 0G cannot be reached,
+/// `mount_nfs` fails, the server stops while mounted, or changes could not be Committed
+/// before quitting.
+pub fn mount(
+    name: &str,
+    mountpoint: Option<PathBuf>,
+    network: Network,
+    take_over: bool,
+) -> Result<()> {
     drives::check_name(name)?;
     // Check the mountpoint first: it needs nothing from the network.
     let mountpoint = match mountpoint {
@@ -83,24 +101,49 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         pending_cap: pending_cap(ram),
         ..ReaderConfig::default()
     };
+
+    // Claimed last before mounting, so the Head it reads is the one the mount starts from.
+    let lease = Arc::new(DriveLease::new(Arc::new(directory), target.drive.id));
+    let claim = claim_writer_lease(lease.as_ref(), name, take_over)?;
+    let writable = matches!(claim.status, LeaseStatus::Held { .. });
     let view = Arc::new(DriveView::new(
         Arc::new(store),
         &target.drive,
-        target.head,
+        claim.head,
         config,
     ));
+    if !writable {
+        view.set_read_only();
+    }
     memory_pressure::watch(&view);
-    let committer = Committer::start(
-        Arc::clone(&view),
-        Arc::new(RelayerHeads(directory)),
-        CommitConfig::default(),
-    )?;
+    let (committer, keeper) = match start_background(&view, &lease, writable, name) {
+        Ok(started) => started,
+        Err(e) => {
+            // Nothing was saved yet, so another Mac may have the Drive at once.
+            if writable && let Err(released) = lease.release() {
+                drives::warn_lease_kept(name, &released.into());
+            }
+            return Err(e);
+        }
+    };
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting the NFS server runtime")?;
-    let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint));
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            // Nothing is mounted, so nothing was saved: let another Mac have the Drive.
+            drop(committer);
+            if let Some(keeper) = keeper
+                && let Err(released) = keeper.release()
+            {
+                drives::warn_lease_kept(name, &released.into());
+            }
+            return Err(e).context("starting the NFS server runtime");
+        }
+    };
+    let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint, !writable));
     // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
     // for room in a full Pending buffer; dropping the runtime waits for it, and nothing
     // would ever make room. Stopping fails that write. Dropping the Committer does not
@@ -118,39 +161,111 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         // Nothing is Pending, so this returns at once.
         committer.stop();
     }
+    // Last, once what was saved is Committed (or given up on), so another Mac can write at
+    // once. If it fails, the lease expires on its own.
+    if let Some(keeper) = keeper
+        && let Err(e) = keeper.release()
+    {
+        drives::warn_lease_kept(name, &e.into());
+    }
     drop(view);
     served
 }
 
-/// Moves the Head through the Relayer, for the Committer.
-struct RelayerHeads(RelayerDirectory);
+/// Starts Committing the mount's changes and, if it holds the Writer Lease, renewing the
+/// lease.
+fn start_background(
+    view: &Arc<DriveView<ZeroGStorage>>,
+    lease: &Arc<DriveLease<RelayerDirectory>>,
+    writable: bool,
+    name: &str,
+) -> Result<(Committer<ZeroGStorage>, Option<LeaseKeeper>)> {
+    let committer = Committer::start(
+        Arc::clone(view),
+        Arc::clone(lease) as Arc<dyn HeadStore>,
+        CommitConfig::default(),
+    )?;
+    if !writable {
+        return Ok((committer, None));
+    }
+    let keeper = LeaseKeeper::start(
+        Arc::clone(view),
+        Arc::clone(lease) as Arc<dyn LeaseStore>,
+        LeaseConfig::default(),
+        report_lease(name),
+    )?;
+    Ok((committer, Some(keeper)))
+}
 
-impl HeadStore for RelayerHeads {
-    fn move_head(
-        &self,
-        drive_id: &[u8; 32],
-        expected: Option<Head>,
-        head: Head,
-    ) -> slashfs_core::Result<()> {
-        self.0.move_head(drive_id, expected, head).map_err(|e| {
-            match e.downcast_ref::<RelayerError>() {
-                Some(RelayerError::HeadMoved { current }) => {
-                    slashfs_core::Error::HeadMoved { current: *current }
-                }
-                _ => slashfs_core::Error::Relayer(e.into()),
-            }
-        })
+/// Claims the Writer Lease of Drive `name` for this mount, waiting for the Mac that holds
+/// it to hand it over if `take_over`, and tells the user what came of it.
+///
+/// # Errors
+///
+/// Returns an error if the Relayer could not be asked.
+fn claim_writer_lease(lease: &dyn LeaseStore, name: &str, take_over: bool) -> Result<LeaseClaim> {
+    let claim = lease::acquire(lease, take_over, &LeaseConfig::default(), |expires_in| {
+        eprintln!(
+            "slashfs: asked the Mac writing to Drive {name:?} to hand it over. It Commits what \
+             it has Pending first, which can take a minute. If that Mac has stopped, its \
+             Writer Lease runs out in {}. Press Ctrl-C to stop waiting.",
+            human_duration(expires_in)
+        );
+    })
+    .with_context(|| format!("claiming the Writer Lease of Drive {name:?}"))?;
+    match claim.status {
+        LeaseStatus::Held { .. } if take_over => {
+            eprintln!("slashfs: this Mac holds the Writer Lease of Drive {name:?} now.");
+        }
+        LeaseStatus::Elsewhere { expires_in } => eprintln!(
+            "slashfs: Drive {name:?} is open for writing on another Mac, so it mounts \
+             read-only here, as it is now. To write here, unmount it and run `slashfs mount \
+             --take-over {}`. If the other mount stopped without unmounting, its Writer Lease \
+             runs out in {}.",
+            drives::shell_word(name),
+            human_duration(expires_in)
+        ),
+        _ => {}
+    }
+    Ok(claim)
+}
+
+/// Tells the user what happens to the Writer Lease of Drive `name` while it is mounted.
+fn report_lease(name: &str) -> impl Fn(LeaseEvent) + Send + 'static {
+    let name = name.to_string();
+    move |event| match event {
+        LeaseEvent::HandingOver => eprintln!(
+            "slashfs: another Mac is taking Drive {name:?} over. This mount is read-only from \
+             now on; Committing what is Pending first..."
+        ),
+        LeaseEvent::HandedOver => eprintln!(
+            "slashfs: everything saved here is Committed, and the other Mac writes to Drive \
+             {name:?} now. This mount stays read-only; unmount it when you are done."
+        ),
+        LeaseEvent::Lost => eprintln!(
+            "slashfs: another Mac took Drive {name:?} over while this one could not renew its \
+             Writer Lease, so this mount is read-only now. What is still Pending here can't be \
+             Committed."
+        ),
+        LeaseEvent::RenewFailed(why) => eprintln!(
+            "slashfs: could not renew the Writer Lease of Drive {name:?} ({why}); trying again \
+             in {}.",
+            human_duration(LeaseConfig::default().renew_every)
+        ),
+        _ => {}
     }
 }
 
-/// Serves the Drive, mounts it, and waits until it is unmounted, then until nothing is
-/// Pending. `tag` names its NFS export and its status socket.
+/// Serves the Drive, mounts it (read-only if `read_only`), and waits until it is
+/// unmounted, then until nothing is Pending. `tag` names its NFS export and its status
+/// socket.
 async fn serve(
     view: &Arc<DriveView<ZeroGStorage>>,
     committer: &Committer<ZeroGStorage>,
     name: &str,
     tag: &str,
     mountpoint: &Path,
+    read_only: bool,
 ) -> Result<()> {
     let export = mount::export_name(tag);
     let source = mount::source(&export);
@@ -168,15 +283,23 @@ async fn serve(
     let port = listener.get_listen_port();
     let mut server = tokio::spawn(async move { listener.handle_forever().await });
 
-    if let Err(e) = mount::mount(&source, port, mountpoint).await {
+    if let Err(e) = mount::mount(&source, port, mountpoint, read_only).await {
         server.abort();
         return Err(e).with_context(|| format!("mounting the Drive at {}", mountpoint.display()));
     }
-    eprintln!(
-        "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few seconds \
-         after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
-        mountpoint.display()
-    );
+    if read_only {
+        eprintln!(
+            "slashfs: mounted Drive {name:?} read-only at {}. Unmount with `slashfs unmount` \
+             or Ctrl-C.",
+            mountpoint.display()
+        );
+    } else {
+        eprintln!(
+            "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few \
+             seconds after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
+            mountpoint.display()
+        );
+    }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("listening for SIGTERM")?;
@@ -231,10 +354,10 @@ async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorag
         }
         let at_risk = human_bytes(status.pending_bytes);
         if status.blocked {
-            bail!(
-                "{at_risk} of saved changes could not be Committed: another Commit moved the \
-                 Drive's Head while it was mounted, so they are lost"
-            );
+            let why = status
+                .last_error
+                .unwrap_or_else(|| "another Commit moved the Drive's Head".to_string());
+            bail!("{at_risk} of saved changes could not be Committed ({why}), so they are lost");
         }
         if noted.is_none_or(|at| at.elapsed() >= DRAIN_NOTE) {
             let why = status

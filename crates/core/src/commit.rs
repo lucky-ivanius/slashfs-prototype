@@ -19,8 +19,8 @@
 //!
 //! A failed Commit leaves its changes Pending and is tried again after a pause that grows
 //! from [`CommitConfig::retry`] to [`CommitConfig::max_retry`]. If another writer moved
-//! the Head, no Commit can succeed, so none is tried again (the Writer Lease, SPEC §5.6,
-//! keeps that from happening).
+//! the Head, or this device no longer holds the Writer Lease (SPEC §5.6), no Commit can
+//! succeed, so none is tried again. The lease keeps the first from happening.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,12 +41,14 @@ use crate::view::{DriveView, NodeId};
 /// Where a Drive's Head lives, and the only way to move it (SPEC §4.2).
 pub trait HeadStore: Send + Sync {
     /// Moves the Head of Drive `drive_id` from `expected` (`None` before the first
-    /// Commit) to `head`, if it is still `expected`.
+    /// Commit) to `head`, if it is still `expected` and this device holds the Writer
+    /// Lease.
     ///
     /// # Errors
     ///
     /// Returns [`Error::HeadMoved`] with the current Head if it is no longer `expected`,
-    /// or another [`Error`] if the Head could not be moved.
+    /// [`Error::LeaseLost`] if another device holds the Writer Lease, or another [`Error`]
+    /// if the Head could not be moved.
     fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
 }
 
@@ -86,6 +88,9 @@ const HEAD_RETRY: Duration = Duration::from_secs(1);
 /// What a Drive view has Pending, and how its Commits are going.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
+    /// Whether the view takes no changes, because another device holds the Writer Lease
+    /// (SPEC §5.6).
+    pub read_only: bool,
     /// The Pending bytes of file content. A change to folders only adds none.
     pub pending_bytes: u64,
     /// The most bytes that may be Pending now. Writes wait beyond it. It shrinks under
@@ -97,7 +102,8 @@ pub struct Status {
     pub pending: bool,
     /// Whether a Commit is running.
     pub committing: bool,
-    /// Whether Commits have stopped because another writer moved the Head.
+    /// Whether Commits have stopped because another writer moved the Head or took the
+    /// Writer Lease. [`last_error`](Self::last_error) says which.
     pub blocked: bool,
     /// The latest Commit that landed.
     pub last_commit: Option<CommitRecord>,
@@ -351,7 +357,7 @@ fn move_head(
         match heads.move_head(drive_id, expected, head) {
             Ok(()) => return Ok(()),
             Err(Error::HeadMoved { current }) if current == Some(head) => return Ok(()),
-            Err(err @ Error::HeadMoved { .. }) => return Err(err),
+            Err(err @ (Error::HeadMoved { .. } | Error::LeaseLost)) => return Err(err),
             Err(err) if attempt >= HEAD_ATTEMPTS => return Err(err),
             Err(_) => {
                 attempt += 1;

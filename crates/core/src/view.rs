@@ -26,6 +26,9 @@
 //!   already are (SPEC §5.3).
 //! - **Commits** run in the background on a [`Committer`](crate::commit::Committer).
 //!   Changes carry on while one runs, and collect for the next.
+//! - **Read-only.** While another device holds the Drive's Writer Lease, the view takes no
+//!   changes, and each fails with [`Error::ReadOnly`] (SPEC §5.6). A view that hands its
+//!   lease over turns read-only first, and still Commits what was Pending.
 //!
 //! Timestamps live in RAM only, because the Manifest stores none: after a remount every
 //! node shows the time the view was made.
@@ -222,6 +225,8 @@ struct State {
     last_change: Instant,
     /// The Head of the last Commit, or the one the view started from.
     head: Option<Head>,
+    /// Another device holds the Writer Lease, so the view takes no changes (SPEC §5.6).
+    read_only: bool,
     commit: CommitState,
 }
 
@@ -231,7 +236,7 @@ struct CommitState {
     /// Commit everything Pending as soon as possible, without waiting for idle.
     draining: bool,
     shutdown: bool,
-    /// Another writer moved the Head, so no Commit can succeed.
+    /// Another writer moved the Head, or took the Writer Lease, so no Commit can succeed.
     blocked: bool,
     retry_at: Option<Instant>,
     retry_delay: Option<Duration>,
@@ -319,6 +324,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 pressure: MemoryPressure::Normal,
                 last_change: Instant::now(),
                 head,
+                read_only: false,
                 commit: CommitState::default(),
             }),
             changed: Condvar::new(),
@@ -518,6 +524,10 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// `exclusive`), [`Error::InvalidName`] or [`Error::NameTooLong`] for a bad name, or
     /// the errors of [`lookup`](Self::lookup).
     pub fn create_file(&self, dir: NodeId, name: &str, exclusive: bool) -> Result<Attr> {
+        // Checked here too, since opening an existing file changes nothing.
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         check_name(name)?;
         let deadline = self.deadline();
         self.load_dir(dir, deadline)?;
@@ -691,11 +701,39 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         self.changed.notify_all();
     }
 
+    /// Stops taking changes, because another device holds the Writer Lease (SPEC §5.6).
+    /// Every call that would change the Drive fails with [`Error::ReadOnly`] from now on,
+    /// including a write waiting for room. What is already Pending stays, and is still
+    /// Committed.
+    pub fn set_read_only(&self) {
+        lock(&self.state).read_only = true;
+        self.changed.notify_all();
+    }
+
+    /// Records that another device took the Writer Lease over: the view turns read-only,
+    /// and no further Commit is tried, since none could move the Head now. What is Pending
+    /// stays, but can't be Committed.
+    pub fn lease_lost(&self) {
+        let mut state = lock(&self.state);
+        state.read_only = true;
+        state.commit.blocked = true;
+        state.commit.last_error = Some(Error::LeaseLost.to_string());
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Whether the view has stopped taking changes. See [`set_read_only`](Self::set_read_only).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        lock(&self.state).read_only
+    }
+
     /// How much is Pending, and how Commits are going.
     #[must_use]
     pub fn status(&self) -> Status {
         let state = lock(&self.state);
         Status {
+            read_only: state.read_only,
             pending_cap: self.pending_cap_now(&state),
             cache_capacity: self.fetcher.cache_capacity(),
             pending_bytes: state.pending_bytes,
@@ -814,13 +852,13 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
 
     /// Records a failed Commit. Its changes stay Pending, and the next try waits a little
     /// longer each time, up to `config.max_retry`. Once another writer has moved the
-    /// Head, no further Commit is tried.
+    /// Head or taken the Writer Lease, no further Commit is tried.
     pub(crate) fn fail(&self, err: &Error, config: &CommitConfig) {
         let mut state = lock(&self.state);
         let commit = &mut state.commit;
         commit.in_flight = false;
         commit.last_error = Some(crate::commit::describe(err));
-        if matches!(err, Error::HeadMoved { .. }) {
+        if matches!(err, Error::HeadMoved { .. } | Error::LeaseLost) {
             commit.blocked = true;
         } else {
             let delay = commit
@@ -892,6 +930,10 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         mut state: MutexGuard<'_, State>,
         f: impl FnOnce(&mut State, u64) -> Result<T>,
     ) -> Result<T> {
+        // Under the lock, so once `set_read_only` returns, nothing new becomes Pending.
+        if state.read_only {
+            return Err(Error::ReadOnly);
+        }
         let generation = state.next_gen();
         let result = f(&mut state, generation);
         drop(state);
@@ -923,6 +965,9 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         while state.pending_bytes > 0
             && state.pending_bytes.saturating_add(len) > self.pending_cap_now(&state)
         {
+            if state.read_only {
+                return Err(Error::ReadOnly);
+            }
             if state.commit.blocked || state.commit.shutdown {
                 return Err(Error::WritesStopped);
             }

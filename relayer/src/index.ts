@@ -12,7 +12,8 @@
  * Routes:
  * - `GET /health`: liveness and the configured 0G network.
  * - `POST /v1/commits`: pays for one Commit's Packs, to a Drive the caller owns.
- * - `/v1/drives`: creates and lists the caller's Drives, and moves their Heads.
+ * - `/v1/drives`: creates and lists the caller's Drives, moves their Heads, and claims,
+ *   renews and releases their Writer Leases.
  *
  * Every route but `/health` needs a Clerk sign-in token.
  *

@@ -1,6 +1,7 @@
 /**
- * A user's Drives (SPEC §4.2): creating them, listing them, and moving their Heads. Each
- * Drive's state lives in its own {@link DriveState}, which only acts for the Drive's owner.
+ * A user's Drives (SPEC §4.2): creating them, listing them, moving their Heads, and their
+ * Writer Leases (SPEC §5.6). Each Drive's state lives in its own {@link DriveState}, which
+ * only acts for the Drive's owner.
  *
  * A Drive another user owns answers exactly like a Drive that doesn't exist, so nobody
  * learns anything about Drives that aren't theirs.
@@ -8,9 +9,15 @@
 
 import type { Hex } from "viem";
 
-import type { DriveRecord } from "../durable-objects/drive-state.ts";
+import type { DriveRecord, LeaseClaim, ReleaseResult } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_USER } from "../durable-objects/user-drives.ts";
-import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
+import type {
+  ClaimLeaseRequest,
+  CreateDriveRequest,
+  Head,
+  LeaseHolder,
+  MoveHeadRequest,
+} from "../lib/drive-request.ts";
 import { RelayerError } from "../lib/errors.ts";
 
 /** What creating a Drive did: `created` is false when a retry found it already made. */
@@ -72,10 +79,11 @@ export async function getDrive(
 }
 
 /**
- * Moves the Head of `driveId` by compare-and-swap.
+ * Moves the Head of `driveId` by compare-and-swap, for the device holding its Writer Lease.
  *
- * @throws {RelayerError} 404 if `userId` owns no such Drive; 409 `head_moved`, with the
- *   current Head, if the Head is no longer the one the request expected.
+ * @throws {RelayerError} 404 if `userId` owns no such Drive; 409 `not_lease_holder` if the
+ *   request's holder does not hold the Writer Lease; 409 `head_moved`, with the current
+ *   Head, if the Head is no longer the one the request expected.
  */
 export async function moveHead(
   env: CloudflareBindings,
@@ -83,11 +91,7 @@ export async function moveHead(
   driveId: Hex,
   request: MoveHeadRequest,
 ): Promise<Head> {
-  const result = await env.DRIVE_STATE.getByName(driveId).moveHead(
-    userId,
-    request.expected,
-    request.head,
-  );
+  const result = await env.DRIVE_STATE.getByName(driveId).moveHead(userId, request);
   switch (result.outcome) {
     case "moved":
       return result.head;
@@ -98,9 +102,72 @@ export async function moveHead(
         "the Drive's Head moved since this Commit started; nothing was changed",
         { head: result.head },
       );
+    case "not_holder":
+      throw new RelayerError(
+        409,
+        "not_lease_holder",
+        "this device does not hold the Drive's Writer Lease, so it can't move the Head; " +
+          "nothing was changed",
+      );
     case "not_found":
       throw driveNotFound(driveId);
+    default: {
+      const _exhaustive: never = result;
+      return _exhaustive;
+    }
   }
+}
+
+/** The answer to a Writer Lease claim, as the client sees it. */
+export type LeaseAnswer = {
+  status: Exclude<LeaseClaim["outcome"], "not_found">;
+  /** Whether another device asked the caller, who holds the lease, to hand it over. */
+  handOver: boolean;
+  /** How long the current holder's lease has left. */
+  expiresInMs: number;
+  /** The Head as of the claim. */
+  head: Head | null;
+};
+
+/**
+ * Claims or renews the Writer Lease of `driveId`, or asks for a take-over.
+ *
+ * @throws {RelayerError} 404 if `userId` owns no such Drive.
+ */
+export async function claimLease(
+  env: CloudflareBindings,
+  userId: string,
+  driveId: Hex,
+  request: ClaimLeaseRequest,
+): Promise<LeaseAnswer> {
+  const claim = await env.DRIVE_STATE.getByName(driveId).claimLease(userId, request);
+  if (claim.outcome === "not_found") {
+    throw driveNotFound(driveId);
+  }
+  return {
+    status: claim.outcome,
+    handOver: claim.outcome === "held" && claim.handOver,
+    expiresInMs: claim.expiresInMs,
+    head: claim.head,
+  };
+}
+
+/**
+ * Lets go of the Writer Lease of `driveId`, if `holder` holds it.
+ *
+ * @throws {RelayerError} 404 if `userId` owns no such Drive.
+ */
+export async function releaseLease(
+  env: CloudflareBindings,
+  userId: string,
+  driveId: Hex,
+  holder: LeaseHolder,
+): Promise<Exclude<ReleaseResult["outcome"], "not_found">> {
+  const { outcome } = await env.DRIVE_STATE.getByName(driveId).releaseLease(userId, holder);
+  if (outcome === "not_found") {
+    throw driveNotFound(driveId);
+  }
+  return outcome;
 }
 
 function driveNotFound(driveId: Hex): RelayerError {

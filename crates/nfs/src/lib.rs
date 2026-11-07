@@ -7,6 +7,9 @@
 //! Committer carries them to 0G a few seconds later. [`mount`] holds the `mount_nfs` and
 //! `umount` side.
 //!
+//! While another Mac holds the Drive's Writer Lease the view is read-only (SPEC §5.6), and
+//! every change is answered `NFS3ERR_ROFS`, which apps see as `EROFS`.
+//!
 //! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
 //! which are stored like any other file. A listing leaves out the ones that belong to a
 //! file listed beside them, as a local disk would (SPEC §5.5, ADR-0010).
@@ -146,6 +149,7 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
         Error::InvalidName(_) | Error::InvalidMove => nfsstat3::NFS3ERR_INVAL,
         Error::NameTooLong => nfsstat3::NFS3ERR_NAMETOOLONG,
         Error::TooLarge => nfsstat3::NFS3ERR_FBIG,
+        Error::ReadOnly => nfsstat3::NFS3ERR_ROFS,
         Error::Timeout => {
             tracing::warn!(op, "0G did not answer in time; replying EIO");
             nfsstat3::NFS3ERR_IO
@@ -229,7 +233,14 @@ fn without_attached_appledouble(
 #[async_trait]
 impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     fn capabilities(&self) -> VFSCapabilities {
-        VFSCapabilities::ReadWrite
+        // Asked on every call that changes something, so a mount that hands its Writer
+        // Lease over turns read-only at once. The view refuses changes on its own too, for
+        // a call already past this check.
+        if self.view.is_read_only() {
+            VFSCapabilities::ReadOnly
+        } else {
+            VFSCapabilities::ReadWrite
+        }
     }
 
     fn root_dir(&self) -> fileid3 {

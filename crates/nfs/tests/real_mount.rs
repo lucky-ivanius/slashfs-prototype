@@ -119,7 +119,9 @@ impl Mount {
             listener.with_export_name(&export);
             let port = listener.get_listen_port();
             tokio::spawn(async move { listener.handle_forever().await });
-            mount::mount(&source, port, dir).await.expect("mount_nfs");
+            mount::mount(&source, port, dir, false)
+                .await
+                .expect("mount_nfs");
         });
         Self {
             view,

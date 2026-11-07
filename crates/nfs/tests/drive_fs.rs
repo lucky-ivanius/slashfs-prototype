@@ -39,6 +39,12 @@ impl Storage for Store {
 const HELLO: &[u8] = b"Hello from a slashfs Drive.\n";
 
 fn drive() -> (Arc<Store>, DriveFs<Store>) {
+    let (store, _, fs) = drive_and_view();
+    (store, fs)
+}
+
+/// [`drive`], with the view the file system serves.
+fn drive_and_view() -> (Arc<Store>, Arc<DriveView<Store>>, DriveFs<Store>) {
     let mut docs = SourceDir::new();
     docs.insert_file("notes.txt", b"notes".to_vec());
     let mut root = SourceDir::new();
@@ -54,8 +60,13 @@ fn drive() -> (Arc<Store>, DriveFs<Store>) {
         fetch_timeout: Duration::from_millis(200),
         ..ReaderConfig::default()
     };
-    let view = DriveView::new(Arc::clone(&store), &drive, Some(head), config);
-    (store, DriveFs::new(Arc::new(view)))
+    let view = Arc::new(DriveView::new(
+        Arc::clone(&store),
+        &drive,
+        Some(head),
+        config,
+    ));
+    (store, Arc::clone(&view), DriveFs::new(view))
 }
 
 /// The error code of a failed call, since `nfsserve`'s enums have no `PartialEq`.
@@ -411,6 +422,47 @@ async fn listing_pages_skip_hidden_appledouble_files_without_losing_entries() {
     }
     // docs, hello.txt and file-0 to file-4.
     assert_eq!(seen.len(), 7, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_read_only_drive_reads_as_before_and_refuses_every_change_as_a_read_only_file_system() {
+    // SPEC §5.6: another Mac holds the Writer Lease, or took it over from this one.
+    let (_, view, fs) = drive_and_view();
+    let root = fs.root_dir();
+    let hello = fs.lookup(root, &name("hello.txt")).await.unwrap();
+    let docs = fs.lookup(root, &name("docs")).await.unwrap();
+
+    view.set_read_only();
+
+    assert!(matches!(fs.capabilities(), VFSCapabilities::ReadOnly));
+    assert_eq!(
+        fs.read(hello, 0, 100).await.unwrap(),
+        (HELLO.to_vec(), true)
+    );
+    let rofs = code(nfsstat3::NFS3ERR_ROFS);
+    let truncate = sattr3 {
+        size: set_size3::size(0),
+        ..sattr3::default()
+    };
+    assert_eq!(err(fs.write(hello, 0, b"x").await), rofs);
+    assert_eq!(err(fs.setattr(hello, truncate).await), rofs);
+    assert_eq!(
+        err(fs.create(root, &name("new.txt"), sattr3::default()).await),
+        rofs
+    );
+    assert_eq!(err(fs.create_exclusive(root, &name("new.txt")).await), rofs);
+    assert_eq!(err(fs.mkdir(root, &name("dir")).await), rofs);
+    assert_eq!(err(fs.remove(root, &name("hello.txt")).await), rofs);
+    assert_eq!(
+        err(fs
+            .rename(root, &name("hello.txt"), docs, &name("moved.txt"))
+            .await),
+        rofs
+    );
+    assert_eq!(
+        fs.read(hello, 0, 100).await.unwrap(),
+        (HELLO.to_vec(), true)
+    );
 }
 
 #[tokio::test]

@@ -35,13 +35,18 @@ pub fn socket_path(tag: &str) -> PathBuf {
 pub struct Report {
     /// The Drive's name.
     pub drive: String,
+    /// Whether the mount is read-only, because another Mac holds the Writer Lease. Missing
+    /// from a mount of a slashfs that had no Writer Lease, which was always writable.
+    #[serde(default)]
+    pub read_only: bool,
     /// The Pending bytes of file content.
     pub pending_bytes: u64,
     /// Whether anything at all is Pending.
     pub pending: bool,
     /// Whether a Commit is running.
     pub committing: bool,
-    /// Whether Commits have stopped because another writer moved the Head.
+    /// Whether Commits have stopped because another writer moved the Head or took the
+    /// Writer Lease. `last_error` says which.
     pub blocked: bool,
     /// The latest Commit that landed.
     pub last_commit: Option<LastCommit>,
@@ -67,6 +72,7 @@ impl Report {
     pub fn new(drive: &str, status: &Status) -> Self {
         Self {
             drive: drive.to_string(),
+            read_only: status.read_only,
             pending_bytes: status.pending_bytes,
             pending: status.pending,
             committing: status.committing,
@@ -119,11 +125,17 @@ impl Report {
             }
         };
         out.push_str(&format!("  Last Commit: {last}\n"));
+        if self.read_only {
+            out.push_str("  Read-only:   another Mac holds the Drive's Writer Lease\n");
+        }
         if self.blocked {
-            out.push_str(
-                "  Commits stopped: another Commit moved the Drive's Head, so what is Pending \
-                 here cannot be Committed\n",
-            );
+            let why = self
+                .last_error
+                .as_deref()
+                .unwrap_or("another Commit moved the Drive's Head");
+            out.push_str(&format!(
+                "  Commits stopped: {why}, so what is Pending here cannot be Committed\n"
+            ));
         } else if let Some(error) = &self.last_error {
             out.push_str(&format!("  Last try failed, trying again: {error}\n"));
         }
@@ -226,7 +238,7 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 /// `d`, rounded for people.
-fn human_duration(d: Duration) -> String {
+pub fn human_duration(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {
         0..60 => format!("{secs} s"),
@@ -243,6 +255,7 @@ mod tests {
     fn report() -> Report {
         Report {
             drive: "Drive".to_string(),
+            read_only: false,
             pending_bytes: 3 * 1024 * 1024 / 2,
             pending: true,
             committing: true,
@@ -288,6 +301,51 @@ mod tests {
             shown.contains("trying again: storage error: offline"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn status_says_a_drive_is_read_only_because_another_mac_holds_the_writer_lease() {
+        let mut r = report();
+        r.read_only = true;
+
+        let shown = r.describe(Path::new("/m"), SystemTime::now());
+
+        assert!(
+            shown.contains("  Read-only:   another Mac holds the Drive's Writer Lease\n"),
+            "{shown}"
+        );
+        assert!(
+            !report()
+                .describe(Path::new("/m"), SystemTime::now())
+                .contains("Read-only")
+        );
+    }
+
+    #[test]
+    fn status_says_why_commits_stopped() {
+        let mut r = report();
+        r.blocked = true;
+        r.last_error = Some("this device no longer holds the Drive's Writer Lease".to_string());
+
+        let shown = r.describe(Path::new("/m"), SystemTime::now());
+
+        assert!(
+            shown.contains(
+                "  Commits stopped: this device no longer holds the Drive's Writer Lease, so \
+                 what is Pending here cannot be Committed\n"
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_report_from_a_mount_that_knows_no_writer_lease_reads_as_writable() {
+        let mut json = serde_json::to_value(report()).unwrap();
+        json.as_object_mut().unwrap().remove("read_only");
+
+        let read: Report = serde_json::from_value(json).unwrap();
+
+        assert!(!read.read_only);
     }
 
     #[test]

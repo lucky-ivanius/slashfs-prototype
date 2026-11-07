@@ -38,7 +38,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Drive names | Sealed with the wrapped Drive Key; ownership in the Drive's Durable Object | [ADR-0009](docs/adr/0009-drive-names-sealed-with-the-wrapped-drive-key.md) |
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
-| Concurrency | One Writer Lease per Drive; other Macs mount read-only | §5.6 |
+| Concurrency | One Writer Lease per Drive, held per mount and checked on every Head move; other Macs mount read-only | [ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md) |
 | Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
 ## 3. Architecture
@@ -131,9 +131,16 @@ sees plaintext or unwrapped keys. It provides:
   - `GET /v1/drives` lists the caller's Drives, each with its wrapped key and Head.
     `GET /v1/drives/:driveId` reads one.
   - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the
-    Head the Commit started from (`null` before the first Commit) and the new Head. If the
-    Head has moved on, the Relayer refuses with `head_moved` and the current Head, and changes
-    nothing.
+    Writer Lease holder, the Head the Commit started from (`null` before the first Commit)
+    and the new Head. If the holder does not hold the lease, the Relayer refuses with
+    `not_lease_holder`. If the Head has moved on, it refuses with `head_moved` and the
+    current Head. Either way it changes nothing.
+  - `PUT /v1/drives/:driveId/lease` claims or renews the Writer Lease for the holder in the
+    body, or with `takeOver` asks the device holding it to hand it over (§5.6). It answers
+    `held` (with `handOver` when another device is waiting), `elsewhere` or `waiting`, with
+    the time left on the holder's lease and the current Head.
+  - `DELETE /v1/drives/:driveId/lease/:holder` lets the lease go. A device waiting to take
+    it over gets it at once.
 
 ## 5. Data model and flows
 
@@ -248,15 +255,27 @@ files only.
 
 ### 5.6 More than one Mac
 
-- The **Writer Lease** for a Drive lives in its Durable Object.
+- The **Writer Lease** for a Drive lives in its Durable Object. Each mount claims it with a
+  random holder ID of its own, and the Relayer moves the Head only for the holder
+  ([ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md)).
 - The Mac holding it mounts read-write and renews it every 30 s. If renewals stop for 2 minutes,
-  the lease expires, so a crashed Mac doesn't lock the Drive forever.
-- Any other Mac mounts read-only and sees the Drive as of the Head it read at mount.
-- `slashfs mount --take-over` moves the lease. The old holder Commits what is Pending and
-  switches to read-only before the new holder gets the lease.
+  the lease expires, so a crashed Mac doesn't lock the Drive forever. An expired lease stays
+  its holder's until another device claims it. Unmounting lets the lease go once what is
+  Pending is Committed, or the user has given up on it.
+- Any other Mac mounts read-only (`rdonly`) and sees the Drive as of the Head it read at mount.
+  Writes on it fail with `EROFS`. It stays read-only until it is mounted again.
+- `slashfs mount --take-over` moves the lease. The old holder sees the request at its next
+  renewal, switches to read-only, Commits what is Pending, and only then lets the lease go
+  to the new holder, which starts from the Head that Commit made. If the old holder has
+  stopped, the new one gets the lease when it expires. The new holder asks every 2 s, and
+  its request lapses 10 s after it last asked.
+- A holder that finds another device holds the lease (its own expired while it was offline)
+  switches to read-only. What it has Pending can't be Committed.
+- `slashfs seed` holds and renews the lease while it runs, and refuses a Drive mounted for
+  writing elsewhere.
 - **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase with `slashfs recover`.
   The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
-  Durable Object.
+  Durable Object. A wrong phrase opens none of the account's Drives, so nothing is stored.
 
 ## 6. Defaults
 
