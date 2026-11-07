@@ -16,6 +16,11 @@ export function wrappedKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(96)}`;
 }
 
+/** A Writer Lease holder ID made from `n`: what one mount calls itself. */
+export function holder(n: number): Hex {
+  return `0x${n.toString(16).padStart(64, "f")}`;
+}
+
 /** A Head pointing at a root folder node in the Pack with sequence number `txSeq`. */
 export function head(txSeq: number, offset = 0, length = 120) {
   return { txSeq, offset, length };
@@ -38,6 +43,20 @@ export function call(
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
+}
+
+/** Claims a Drive's Writer Lease for `by`, and fails the test unless `by` then holds it. */
+export async function claimLease(authorization: string, id: Hex, by: Hex): Promise<void> {
+  const response = await call("PUT", `/v1/drives/${id}/lease`, {
+    authorization,
+    body: { holder: by },
+  });
+  const claim = (await response.json()) as { status?: string };
+  if (claim.status !== "held") {
+    throw new Error(
+      `claiming the lease of ${id} failed: ${response.status} ${JSON.stringify(claim)}`,
+    );
+  }
 }
 
 /** Creates a Drive for the signed-in caller, and fails the test if the Relayer refuses. */

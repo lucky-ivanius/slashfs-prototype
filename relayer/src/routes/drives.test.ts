@@ -1,6 +1,15 @@
+import type { Hex } from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { call, createDrive, driveId, head, wrappedKey } from "../test/drives.ts";
+import {
+  call,
+  claimLease,
+  createDrive,
+  driveId,
+  head,
+  holder,
+  wrappedKey,
+} from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
 beforeEach(() => {
@@ -128,11 +137,16 @@ describe("POST /v1/drives", () => {
   });
 });
 
-describe("PUT /v1/drives/:driveId/head", () => {
-  function moveHead(authorization: string, id: string, body: unknown): Promise<Response> {
-    return call("PUT", `/v1/drives/${id}/head`, { authorization, body });
-  }
+/** Moves a Head as the device `holder(1)`, which claims the Writer Lease first. */
+async function moveHead(authorization: string, id: Hex, body: object): Promise<Response> {
+  await claimLease(authorization, id, holder(1));
+  return call("PUT", `/v1/drives/${id}/head`, {
+    authorization,
+    body: { holder: holder(1), ...body },
+  });
+}
 
+describe("PUT /v1/drives/:driveId/head", () => {
   it("moves the Head from none to the first Commit, then on from there", async () => {
     const alice = await newUser();
     await createDrive(alice, driveId(10));
@@ -204,6 +218,20 @@ describe("PUT /v1/drives/:driveId/head", () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "bad_request" });
   });
+
+  it("refuses a body that names no Writer Lease holder", async () => {
+    const alice = await newUser();
+    await createDrive(alice, driveId(14));
+    await claimLease(alice, driveId(14), holder(1));
+
+    const response = await call("PUT", `/v1/drives/${driveId(14)}/head`, {
+      authorization: alice,
+      body: { expected: null, head: head(1) },
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "bad_request" });
+  });
 });
 
 describe("a Drive another user owns", () => {
@@ -211,15 +239,12 @@ describe("a Drive another user owns", () => {
     const alice = await newUser();
     const bob = await newUser();
     await createDrive(alice, driveId(20));
-    await call("PUT", `/v1/drives/${driveId(20)}/head`, {
-      authorization: alice,
-      body: { expected: null, head: head(80) },
-    });
+    await moveHead(alice, driveId(20), { expected: null, head: head(80) });
 
     const read = await call("GET", `/v1/drives/${driveId(20)}`, { authorization: bob });
     const moved = await call("PUT", `/v1/drives/${driveId(20)}/head`, {
       authorization: bob,
-      body: { expected: head(80), head: head(81) },
+      body: { holder: holder(1), expected: head(80), head: head(81) },
     });
     const missing = await call("GET", `/v1/drives/${driveId(21)}`, { authorization: bob });
 

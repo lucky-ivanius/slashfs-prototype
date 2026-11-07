@@ -108,11 +108,27 @@ pub enum Error {
     },
 
     /// A write was waiting for room in a full Pending buffer, but no Commit can ever free
-    /// any: another device moved the Head, or the view is shutting down (SPEC §5.5.2).
+    /// any: another device moved the Head or took the Writer Lease, or the view is shutting
+    /// down (SPEC §5.5.2).
     #[error("the Drive can take no more writes")]
     WritesStopped,
 
-    /// The Relayer could not move the Head, for a reason other than [`Error::HeadMoved`].
+    /// The Drive is read-only here, because another device holds its Writer Lease
+    /// (SPEC §5.6). A mount answers it as `EROFS`.
+    #[error("the Drive is read-only here: another device holds its Writer Lease")]
+    ReadOnly,
+
+    /// This device no longer holds the Drive's Writer Lease, so its Commit could not move
+    /// the Head (SPEC §5.6). Another device took the lease over.
+    #[error("this device no longer holds the Drive's Writer Lease: another device took it over")]
+    LeaseLost,
+
+    /// The Relayer could not claim, renew or release the Drive's Writer Lease.
+    #[error("could not reach the Relayer about the Drive's Writer Lease")]
+    Lease(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// The Relayer could not move the Head, for a reason other than [`Error::HeadMoved`] or
+    /// [`Error::LeaseLost`].
     #[error("could not move the Drive's Head")]
     Relayer(#[source] Box<dyn std::error::Error + Send + Sync>),
 

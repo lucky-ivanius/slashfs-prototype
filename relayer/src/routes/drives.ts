@@ -6,7 +6,13 @@
  * - `GET /v1/drives`: lists the caller's Drives, with the caller's Clerk user ID, which
  *   the client keeps each account's Master Key under.
  * - `GET /v1/drives/:driveId`: one of the caller's Drives.
- * - `PUT /v1/drives/:driveId/head`: moves a Drive's Head by compare-and-swap.
+ * - `PUT /v1/drives/:driveId/head`: moves a Drive's Head by compare-and-swap, for the
+ *   device holding its Writer Lease.
+ * - `PUT /v1/drives/:driveId/lease`: claims or renews the Writer Lease (SPEC §5.6), or asks
+ *   its holder to hand it over. Answers `{ "status": "held" | "elsewhere" | "waiting",
+ *   "handOver": bool, "expiresInMs": n, "head": … }`.
+ * - `DELETE /v1/drives/:driveId/lease/:holder`: lets go of the Writer Lease. Answers
+ *   `{ "status": "released" | "handed_over" | "not_held" }`.
  *
  * A Drive is `{ "driveId": "0x…", "wrappedKey": "0x…", "head": { txSeq, offset, length } }`,
  * with a `null` head until its first Commit.
@@ -14,10 +20,23 @@
 
 import { Hono } from "hono";
 
-import { parseCreateDrive, parseDriveId, parseMoveHead } from "../lib/drive-request.ts";
+import {
+  parseClaimLease,
+  parseCreateDrive,
+  parseDriveId,
+  parseHolder,
+  parseMoveHead,
+} from "../lib/drive-request.ts";
 import { readJson } from "../lib/validate.ts";
 import { requireSignIn } from "../middleware/auth.ts";
-import { createDrive, getDrive, listDrives, moveHead } from "../services/drives.ts";
+import {
+  claimLease,
+  createDrive,
+  getDrive,
+  listDrives,
+  moveHead,
+  releaseLease,
+} from "../services/drives.ts";
 import type { AppEnv } from "../types.ts";
 
 export const drives = new Hono<AppEnv>()
@@ -40,4 +59,14 @@ export const drives = new Hono<AppEnv>()
     const driveId = parseDriveId(c.req.param("driveId"));
     const request = parseMoveHead(await readJson(c.req));
     return c.json({ head: await moveHead(c.env, c.var.userId, driveId, request) });
+  })
+  .put("/v1/drives/:driveId/lease", async (c) => {
+    const driveId = parseDriveId(c.req.param("driveId"));
+    const request = parseClaimLease(await readJson(c.req));
+    return c.json(await claimLease(c.env, c.var.userId, driveId, request));
+  })
+  .delete("/v1/drives/:driveId/lease/:holder", async (c) => {
+    const driveId = parseDriveId(c.req.param("driveId"));
+    const holder = parseHolder(c.req.param("holder"));
+    return c.json({ status: await releaseLease(c.env, c.var.userId, driveId, holder) });
   });
