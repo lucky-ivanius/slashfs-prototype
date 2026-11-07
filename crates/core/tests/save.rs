@@ -774,6 +774,40 @@ fn a_write_that_would_pass_the_pending_cap_waits_until_a_commit_frees_room() {
 }
 
 #[test]
+fn several_writes_waiting_on_a_full_buffer_are_all_released_without_passing_the_cap() {
+    // Finder keeps many WRITEs in flight, so a full buffer holds more than one.
+    let cap = MIB as u64;
+    let m = mount_capped(cap);
+    m.store.permit(Some(0));
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(3, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    let writers: Vec<_> = (4..8)
+        .map(|i| {
+            let view = Arc::clone(&m.view);
+            let piece = piece.clone();
+            std::thread::spawn(move || view.write(id, (i * 256 * KIB) as u64, &piece))
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(writers.iter().all(|w| !w.is_finished()), "all four wait");
+
+    m.store.permit(None);
+    for writer in writers {
+        writer.join().unwrap().expect("released");
+        assert!(m.view.status().pending_bytes <= cap);
+    }
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    let m = m.remount();
+    assert_eq!(
+        m.view.getattr(m.path("big.bin")).unwrap().size,
+        (8 * 256 * KIB) as u64
+    );
+}
+
+#[test]
 fn a_long_copy_never_holds_more_than_the_cap_and_arrives_whole() {
     let cap = MIB as u64;
     let m = mount_capped(cap);

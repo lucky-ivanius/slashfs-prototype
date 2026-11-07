@@ -926,8 +926,13 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             if state.commit.blocked || state.commit.shutdown {
                 return Err(Error::WritesStopped);
             }
+            // Wake the Committer only for the first waiter. Every waiter shares this
+            // condvar, so a notification from each would have them wake one another in a
+            // loop for as long as the Commit runs.
+            if state.waiting_writers == 0 {
+                self.changed.notify_all();
+            }
             state.waiting_writers += 1;
-            self.changed.notify_all();
             state = self
                 .changed
                 .wait(state)
