@@ -165,7 +165,7 @@ struct State {
     generation: u64,
     /// The Pending plaintext bytes across every file.
     pending_bytes: u64,
-    /// When the last change happened.
+    /// When something last became Pending.
     last_change: Instant,
     /// The Head of the last Commit, or the one the view started from.
     head: Option<Head>,
@@ -643,6 +643,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// Waits until nothing is Pending and no Commit is running, for at most `timeout`.
     /// Returns whether that happened. It returns `false` straight away if Commits are
     /// blocked because another writer moved the Head.
+    #[must_use]
     pub fn wait_until_committed(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut state = lock(&self.state);
@@ -745,7 +746,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         let mut state = lock(&self.state);
         let commit = &mut state.commit;
         commit.in_flight = false;
-        commit.last_error = Some(err.to_string());
+        commit.last_error = Some(crate::commit::describe(err));
         if matches!(err, Error::HeadMoved { .. }) {
             commit.blocked = true;
         } else {
@@ -898,9 +899,10 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             // Under a gap lies the committed base, then zeros past where it was cut.
             let base_end = gap_end.min(content.base_len);
             if gap_start < base_end {
-                let base = content.base.as_ref().ok_or(Error::Internal(
-                    "a file with no committed content has a base",
-                ))?;
+                let base = content
+                    .base
+                    .as_ref()
+                    .ok_or(Error::Internal("a file has a base length but no base"))?;
                 for hit in base
                     .node
                     .chunks_for_range(gap_start, base_end - gap_start)?
@@ -1153,12 +1155,14 @@ impl State {
 
     fn next_gen(&mut self) -> u64 {
         self.generation += 1;
-        self.last_change = Instant::now();
         self.generation
     }
 
-    /// Marks node `id` and every folder above it as changed by `generation`.
+    /// Marks node `id` and every folder above it as changed by `generation`. Only a
+    /// change that leaves something Pending does this, so only such a change restarts
+    /// the idle wait before a Commit.
     fn touch(&mut self, mut id: NodeId, generation: u64) {
+        self.last_change = Instant::now();
         while let Ok(node) = self.node_mut(id) {
             node.dirty = Some(generation);
             if id == ROOT {

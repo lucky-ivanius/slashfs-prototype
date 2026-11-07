@@ -108,8 +108,8 @@ pub enum Error {
     },
 
     /// The Relayer could not move the Head, for a reason other than [`Error::HeadMoved`].
-    #[error("relayer error: {0}")]
-    Relayer(String),
+    #[error("could not move the Drive's Head")]
+    Relayer(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// Something that should be impossible happened inside the engine.
     #[error("internal error: {0}")]

@@ -42,6 +42,10 @@ const DRAIN_POLL: Duration = Duration::from_millis(250);
 /// How often they say what they are still waiting for.
 const DRAIN_NOTE: Duration = Duration::from_secs(10);
 
+/// How many status requests in a row may go unanswered before `unmount` stops waiting.
+/// Each waits up to 2 s, so this is about a minute.
+const UNANSWERED_LIMIT: u32 = 30;
+
 /// Mounts the Drive called `name` as of its Head and serves it until it is unmounted,
 /// then Commits whatever is still Pending. The Head comes from the Relayer and the Drive
 /// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty.
@@ -119,7 +123,7 @@ impl HeadStore for RelayerHeads {
                 Some(RelayerError::HeadMoved { current }) => {
                     slashfs_core::Error::HeadMoved { current: *current }
                 }
-                _ => slashfs_core::Error::Relayer(format!("{e:#}")),
+                _ => slashfs_core::Error::Relayer(e.into()),
             }
         })
     }
@@ -299,8 +303,27 @@ fn wait_for_commits(target: &Mounted) -> Result<()> {
     let socket = status::socket_path(tag);
     let mut last: Option<Report> = None;
     let mut noted: Option<Instant> = None;
-    // A server that answers with garbage is treated as gone.
-    while let Ok(Some(report)) = status::query(&socket) {
+    let mut unanswered = 0;
+    loop {
+        let report = match status::query(&socket) {
+            // The server has stopped and taken its socket with it.
+            Ok(None) => break,
+            Ok(Some(report)) => report,
+            // A server busy enough not to answer in time is still there, but one that
+            // never answers again has hung.
+            Err(e) => {
+                unanswered += 1;
+                if unanswered >= UNANSWERED_LIMIT {
+                    return Err(e.context(
+                        "the Drive's server stopped answering; run `slashfs status` to see \
+                         whether it is still Committing",
+                    ));
+                }
+                std::thread::sleep(DRAIN_POLL);
+                continue;
+            }
+        };
+        unanswered = 0;
         if report.busy() && noted.is_none_or(|at| at.elapsed() >= DRAIN_NOTE) {
             eprintln!(
                 "slashfs: waiting for {} still Pending on Drive {:?} to be Committed...",

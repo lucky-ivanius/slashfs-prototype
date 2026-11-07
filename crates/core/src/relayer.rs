@@ -327,7 +327,7 @@ impl RelayerClient {
         let token = Arc::clone(&self.token);
         let access_token = tokio::task::spawn_blocking(move || token.access_token())
             .await
-            .map_err(|e| RelayerError::NotSignedIn(e.to_string()))?
+            .map_err(|_| RelayerError::NotSignedIn("reading the sign-in session failed".into()))?
             .map_err(RelayerError::NotSignedIn)?;
         let mut request = self
             .http

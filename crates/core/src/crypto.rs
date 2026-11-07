@@ -303,10 +303,11 @@ impl Cipher {
 
 /// The key that seals Pending data while it waits in RAM for a Commit (ADR-0005).
 ///
-/// It is random and lives only in this process: it is never stored or sent anywhere, so
-/// Pending data cannot be read outside it, even from swap. Pending data is lost if the
-/// process stops before a Commit anyway, so nothing is lost with the key. Its `Debug`
-/// output leaves the key out.
+/// It is random and lives only in this process's RAM: it is never stored or sent
+/// anywhere. Like Pending data itself, it is not locked in RAM, so macOS can swap it out,
+/// and Apple Silicon encrypts swap with a key lost at reboot (SPEC §8). Pending data is
+/// lost if the process stops before a Commit anyway, so nothing is lost with the key. Its
+/// `Debug` output leaves the key out.
 pub struct PendingKey(Key);
 
 impl PendingKey {

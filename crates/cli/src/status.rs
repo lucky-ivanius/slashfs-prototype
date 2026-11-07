@@ -93,7 +93,7 @@ impl Report {
         let mut out = format!("Drive {:?} at {}\n", self.drive, mountpoint.display());
         let pending = match (self.pending, self.pending_bytes) {
             (false, _) => "nothing".to_string(),
-            (true, 0) => "folder changes only".to_string(),
+            (true, 0) => "no file content, only names or sizes".to_string(),
             (true, n) => human_bytes(n),
         };
         let running = if self.committing {

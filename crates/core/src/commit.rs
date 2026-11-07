@@ -188,12 +188,38 @@ fn run<S: Storage + Send + Sync + 'static>(
         match outcome {
             Ok(landed) => view.land(landed),
             Err(err) => {
-                // Commit errors name no files: they come from 0G and the Relayer.
-                tracing::warn!(error = %err, "Commit failed; its changes stay Pending");
+                tracing::warn!(
+                    error = %describe(&err),
+                    "Commit failed; its changes stay Pending"
+                );
                 view.fail(&err, config);
             }
         }
     }
+}
+
+/// A Commit error with its causes, for logs and `slashfs status`. Errors that carry a
+/// file or folder name can only come from a bug here, and are described without it
+/// (SPEC §10).
+pub(crate) fn describe(err: &Error) -> String {
+    if matches!(
+        err,
+        Error::NotFound(_)
+            | Error::WrongKind { .. }
+            | Error::Exists(_)
+            | Error::NotEmpty(_)
+            | Error::InvalidName(_)
+    ) {
+        return "internal error: the Commit met a file or folder it did not expect".to_string();
+    }
+    let mut out = err.to_string();
+    let mut cause = std::error::Error::source(err);
+    while let Some(source) = cause {
+        out.push_str(": ");
+        out.push_str(&source.to_string());
+        cause = source.source();
+    }
+    out
 }
 
 // --- One Commit --------------------------------------------------------------

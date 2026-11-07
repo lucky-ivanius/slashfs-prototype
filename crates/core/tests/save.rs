@@ -249,6 +249,27 @@ fn with_the_spec_defaults_a_commit_waits_for_two_idle_seconds() {
 }
 
 #[test]
+fn calls_that_leave_nothing_more_pending_do_not_hold_a_commit_off() {
+    let m = mount_new(CommitConfig {
+        idle: Duration::from_millis(300),
+        ..quick()
+    });
+    let id = m.save(ROOT, "a.txt", b"a");
+
+    // Setting a time and failing to make a taken name change nothing to Commit.
+    let busy_until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < busy_until {
+        m.view
+            .set_attr(id, None, Some(std::time::SystemTime::now()))
+            .unwrap();
+        assert!(m.view.create_file(ROOT, "a.txt", true).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(m.store.inner.commits().len(), 1);
+}
+
+#[test]
 fn a_commit_starts_once_enough_is_pending_without_waiting_for_idle() {
     let m = mount_new(CommitConfig {
         idle: Duration::from_secs(3600),
