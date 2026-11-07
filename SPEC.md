@@ -260,18 +260,19 @@ files only.
   ([ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md)).
 - The Mac holding it mounts read-write and renews it every 30 s. If renewals stop for 2 minutes,
   the lease expires, so a crashed Mac doesn't lock the Drive forever. An expired lease stays
-  its holder's until another device claims it. Unmounting lets the lease go, once nothing is
-  Pending.
+  its holder's until another device claims it. Unmounting lets the lease go once what is
+  Pending is Committed, or the user has given up on it.
 - Any other Mac mounts read-only (`rdonly`) and sees the Drive as of the Head it read at mount.
   Writes on it fail with `EROFS`. It stays read-only until it is mounted again.
 - `slashfs mount --take-over` moves the lease. The old holder sees the request at its next
   renewal, switches to read-only, Commits what is Pending, and only then lets the lease go
   to the new holder, which starts from the Head that Commit made. If the old holder has
-  stopped, the new one gets the lease when it expires.
+  stopped, the new one gets the lease when it expires. The new holder asks every 2 s, and
+  its request lapses 10 s after it last asked.
 - A holder that finds another device holds the lease (its own expired while it was offline)
   switches to read-only. What it has Pending can't be Committed.
-- `slashfs seed` holds the lease while it runs, and refuses a Drive mounted for writing
-  elsewhere.
+- `slashfs seed` holds and renews the lease while it runs, and refuses a Drive mounted for
+  writing elsewhere.
 - **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase with `slashfs recover`.
   The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
   Durable Object. A wrong phrase opens none of the account's Drives, so nothing is stored.

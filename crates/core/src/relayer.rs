@@ -343,7 +343,7 @@ impl RelayerClient {
         let claim: LeaseBody = self
             .call(Method::PUT, &path, Some(&body), DRIVE_TIMEOUT)
             .await?;
-        claim.parse()
+        Ok(claim.into())
     }
 
     /// Lets go of the Drive's Writer Lease, if `holder` holds it. A device waiting to take
@@ -521,31 +521,35 @@ struct ClaimLease {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LeaseBody {
-    status: String,
+    status: LeaseStatusBody,
     hand_over: bool,
     expires_in_ms: u64,
     head: Option<HeadBody>,
 }
 
-impl LeaseBody {
-    fn parse(self) -> Result<LeaseClaim, RelayerError> {
-        let expires_in = Duration::from_millis(self.expires_in_ms);
-        let status = match self.status.as_str() {
-            "held" => LeaseStatus::Held {
-                hand_over: self.hand_over,
+/// Who holds the lease, on the wire. Any other value is a bad response.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LeaseStatusBody {
+    Held,
+    Elsewhere,
+    Waiting,
+}
+
+impl From<LeaseBody> for LeaseClaim {
+    fn from(body: LeaseBody) -> Self {
+        let expires_in = Duration::from_millis(body.expires_in_ms);
+        let status = match body.status {
+            LeaseStatusBody::Held => LeaseStatus::Held {
+                hand_over: body.hand_over,
             },
-            "elsewhere" => LeaseStatus::Elsewhere { expires_in },
-            "waiting" => LeaseStatus::Waiting { expires_in },
-            other => {
-                return Err(RelayerError::BadResponse(format!(
-                    "{other:?} is not a Writer Lease status"
-                )));
-            }
+            LeaseStatusBody::Elsewhere => LeaseStatus::Elsewhere { expires_in },
+            LeaseStatusBody::Waiting => LeaseStatus::Waiting { expires_in },
         };
-        Ok(LeaseClaim {
+        Self {
             status,
-            head: self.head.map(Head::from),
-        })
+            head: body.head.map(Head::from),
+        }
     }
 }
 

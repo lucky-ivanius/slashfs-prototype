@@ -2,6 +2,7 @@
 //! through its own view and Committer, against one in-RAM fake 0G and a fake Relayer that
 //! keeps the Head and the Writer Lease the way the Drive's Durable Object does.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ struct Relayer {
     /// How long a lease lasts without renewal. SPEC's is 2 minutes.
     ttl: Duration,
     state: Mutex<RelayerState>,
+    /// While set, moving the Head fails as if the Relayer could not be reached.
+    heads_unreachable: AtomicBool,
 }
 
 #[derive(Default)]
@@ -36,6 +39,7 @@ impl Relayer {
         Arc::new(Self {
             ttl,
             state: Mutex::default(),
+            heads_unreachable: AtomicBool::new(false),
         })
     }
 
@@ -103,6 +107,9 @@ impl Relayer {
     }
 
     fn move_head(&self, holder: LeaseHolder, expected: Option<Head>, head: Head) -> Result<()> {
+        if self.heads_unreachable.load(Ordering::SeqCst) {
+            return Err(Error::Storage("the Relayer is unreachable".to_string()));
+        }
         let mut state = self.state.lock().unwrap();
         if state.lease.as_ref().is_none_or(|l| l.holder != holder) {
             return Err(Error::LeaseLost);
@@ -502,4 +509,63 @@ fn unmounting_lets_go_of_the_lease_so_another_mac_writes_at_once() {
 
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(!b.view.is_read_only());
+}
+
+#[test]
+fn quitting_during_a_hand_over_does_not_wait_out_a_renewal_for_commits_that_cannot_land() {
+    let (store, relayer, drive) = drive();
+    let device = Arc::new(Device {
+        relayer: Arc::clone(&relayer),
+        holder: LeaseHolder::generate(),
+    });
+    device.claim(false).unwrap();
+    let view = Arc::new(DriveView::new(
+        Arc::clone(&store),
+        &drive,
+        None,
+        ReaderConfig::default(),
+    ));
+    let _committer = Committer::start(
+        Arc::clone(&view),
+        Arc::clone(&device) as Arc<dyn HeadStore>,
+        CommitConfig {
+            idle: Duration::from_secs(60),
+            retry: Duration::from_millis(30),
+            ..CommitConfig::default()
+        },
+    )
+    .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let keeper = {
+        let events = Arc::clone(&events);
+        LeaseKeeper::start(
+            Arc::clone(&view),
+            Arc::clone(&device) as Arc<dyn LeaseStore>,
+            LeaseConfig {
+                renew_every: Duration::from_secs(2),
+                ..lease_config()
+            },
+            move |event| events.lock().unwrap().push(event),
+        )
+        .unwrap()
+    };
+    let id = view.create_file(ROOT, "stuck.txt", false).unwrap().id;
+    view.write(id, 0, b"can't reach the Relayer").unwrap();
+    relayer.heads_unreachable.store(true, Ordering::SeqCst);
+    let other = LeaseHolder::generate();
+    relayer.claim(other, true);
+    assert!(eventually(Duration::from_secs(5), || events
+        .lock()
+        .unwrap()
+        .contains(&LeaseEvent::HandingOver)));
+
+    let started = Instant::now();
+    keeper.release().unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(view.status().pending);
 }

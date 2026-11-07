@@ -18,12 +18,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use slashfs_core::crypto::MasterKey;
-use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
+use slashfs_core::lease::{LEASE_EXPIRY, LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
 use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::keys::{KeychainMasterKey, MasterKeyStore};
 use crate::sign_in::{self, SessionStore};
+use crate::status::human_duration;
 use crate::storage_backend::{Network, Services};
 
 /// The name `slashfs init` gives a Drive when the user names none.
@@ -210,6 +211,16 @@ pub fn open_signed_in(network: Network, name: &str) -> Result<NamedDrive> {
     check_name(name)?;
     let (directory, keys) = signed_in(network)?;
     open(&directory, &keys, name)
+}
+
+/// Tells the user that the Writer Lease of Drive `name` could not be let go, so another Mac
+/// waits until it expires.
+pub fn warn_lease_kept(name: &str, err: &anyhow::Error) {
+    eprintln!(
+        "slashfs: could not let go of the Writer Lease of Drive {name:?} ({err:#}); another \
+         Mac can write to it within {}",
+        human_duration(LEASE_EXPIRY)
+    );
 }
 
 /// The Head of a Drive that has something in it.
@@ -466,8 +477,10 @@ pub fn open(
 /// In-memory stand-ins for the Relayer and the Keychain, for tests.
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use anyhow::{Result, anyhow};
@@ -479,18 +492,24 @@ pub(crate) mod testing {
     use super::DriveDirectory;
     use crate::keys::MasterKeyStore;
 
-    /// A Drive's Writer Lease holder, and the device waiting to take it over.
-    type FakeLease = (LeaseHolder, Option<LeaseHolder>);
+    /// A Drive's Writer Lease, as the Relayer keeps it.
+    #[derive(Clone, Copy)]
+    struct FakeLease {
+        holder: LeaseHolder,
+        /// The device waiting to take it over.
+        take_over: Option<LeaseHolder>,
+    }
 
     /// One account's Drives, kept the way the Relayer keeps them. Writer Leases never
     /// expire here.
     pub struct FakeDirectory {
         user_id: String,
-        drives: RefCell<Vec<DriveRecord>>,
-        /// Each Drive's lease holder, and the device waiting to take it over.
-        leases: RefCell<HashMap<[u8; 32], FakeLease>>,
+        drives: Mutex<Vec<DriveRecord>>,
+        leases: Mutex<HashMap<[u8; 32], FakeLease>>,
+        /// How many claims of a Writer Lease there have been, renewals included.
+        claims: AtomicUsize,
         /// How many of the next `create` calls fail as if the Relayer were down.
-        pub failing_creates: Cell<usize>,
+        pub failing_creates: AtomicUsize,
     }
 
     impl Default for FakeDirectory {
@@ -504,35 +523,40 @@ pub(crate) mod testing {
         pub fn for_user(user_id: &str) -> Self {
             Self {
                 user_id: user_id.to_string(),
-                drives: RefCell::default(),
-                leases: RefCell::default(),
-                failing_creates: Cell::new(0),
+                drives: Mutex::default(),
+                leases: Mutex::default(),
+                claims: AtomicUsize::new(0),
+                failing_creates: AtomicUsize::new(0),
             }
         }
 
         pub fn drives(&self) -> Vec<DriveRecord> {
-            self.drives.borrow().clone()
+            self.drives.lock().unwrap().clone()
         }
 
         /// Who holds a Drive's Writer Lease.
         pub fn lease_holder(&self, drive_id: &[u8; 32]) -> Option<LeaseHolder> {
-            self.leases
-                .borrow()
-                .get(drive_id)
-                .map(|&(holder, _)| holder)
+            self.leases.lock().unwrap().get(drive_id).map(|l| l.holder)
+        }
+
+        /// How many claims of a Writer Lease there have been, renewals included.
+        pub fn lease_claims(&self) -> usize {
+            self.claims.load(Ordering::SeqCst)
         }
 
         /// Gives a Drive's Writer Lease to another device, as a mount on another Mac would
         /// take it.
         pub fn lease_to_another_device(&self, drive_id: &[u8; 32]) {
-            self.leases
-                .borrow_mut()
-                .insert(*drive_id, (LeaseHolder::generate(), None));
+            let lease = FakeLease {
+                holder: LeaseHolder::generate(),
+                take_over: None,
+            };
+            self.leases.lock().unwrap().insert(*drive_id, lease);
         }
 
         /// Moves a Drive's Head as another Commit would, whoever holds the Writer Lease.
         pub fn move_behind_the_clients_back(&self, drive_id: &[u8; 32], head: Head) {
-            let mut drives = self.drives.borrow_mut();
+            let mut drives = self.drives.lock().unwrap();
             let drive = drives.iter_mut().find(|d| d.drive_id == *drive_id).unwrap();
             drive.head = Some(head);
         }
@@ -547,11 +571,13 @@ pub(crate) mod testing {
         }
 
         fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()> {
-            if self.failing_creates.get() > 0 {
-                self.failing_creates.set(self.failing_creates.get() - 1);
+            let failing =
+                self.failing_creates
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
                 return Err(anyhow!("the Relayer is unreachable"));
             }
-            let mut drives = self.drives.borrow_mut();
+            let mut drives = self.drives.lock().unwrap();
             if drives.iter().any(|d| d.drive_id == *drive_id) {
                 return Err(RelayerError::DriveExists("taken".into()).into());
             }
@@ -570,7 +596,7 @@ pub(crate) mod testing {
             expected: Option<Head>,
             head: Head,
         ) -> Result<()> {
-            let mut drives = self.drives.borrow_mut();
+            let mut drives = self.drives.lock().unwrap();
             let drive = drives
                 .iter_mut()
                 .find(|d| d.drive_id == *drive_id)
@@ -602,26 +628,28 @@ pub(crate) mod testing {
                 .find(|d| d.drive_id == *drive_id)
                 .ok_or_else(|| RelayerError::DriveNotFound("no such Drive".into()))?
                 .head;
-            let mut leases = self.leases.borrow_mut();
-            let forever = Duration::from_secs(120);
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            // Leases never expire here, so the holder always has the full time left.
+            let expires_in = Duration::from_secs(120);
+            let mut leases = self.leases.lock().unwrap();
             let status = match leases.get_mut(drive_id) {
-                Some((current, request)) if current != holder => {
+                Some(lease) if lease.holder != *holder => {
                     if take_over {
-                        *request = Some(*holder);
-                        LeaseStatus::Waiting {
-                            expires_in: forever,
-                        }
+                        lease.take_over = Some(*holder);
+                        LeaseStatus::Waiting { expires_in }
                     } else {
-                        LeaseStatus::Elsewhere {
-                            expires_in: forever,
-                        }
+                        LeaseStatus::Elsewhere { expires_in }
                     }
                 }
-                Some((_, request)) => LeaseStatus::Held {
-                    hand_over: request.is_some(),
+                Some(lease) => LeaseStatus::Held {
+                    hand_over: lease.take_over.is_some(),
                 },
                 None => {
-                    leases.insert(*drive_id, (*holder, None));
+                    let lease = FakeLease {
+                        holder: *holder,
+                        take_over: None,
+                    };
+                    leases.insert(*drive_id, lease);
                     LeaseStatus::Held { hand_over: false }
                 }
             };
@@ -629,14 +657,22 @@ pub(crate) mod testing {
         }
 
         fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()> {
-            let mut leases = self.leases.borrow_mut();
-            if let Some(&(current, request)) = leases.get(drive_id)
-                && current == *holder
+            let mut leases = self.leases.lock().unwrap();
+            if let Some(&lease) = leases.get(drive_id)
+                && lease.holder == *holder
             {
-                match request {
-                    Some(next) => leases.insert(*drive_id, (next, None)),
-                    None => leases.remove(drive_id),
-                };
+                match lease.take_over {
+                    Some(next) => {
+                        let handed = FakeLease {
+                            holder: next,
+                            take_over: None,
+                        };
+                        leases.insert(*drive_id, handed);
+                    }
+                    None => {
+                        leases.remove(drive_id);
+                    }
+                }
             }
             Ok(())
         }
@@ -830,7 +866,9 @@ mod tests {
     #[test]
     fn if_making_the_first_drive_fails_the_retry_still_shows_the_recovery_phrase() {
         let (directory, keys) = (FakeDirectory::default(), MemoryKeys::default());
-        directory.failing_creates.set(1);
+        directory
+            .failing_creates
+            .store(1, std::sync::atomic::Ordering::SeqCst);
         assert!(init(&directory, &keys, "Drive").is_err());
 
         let made = init(&directory, &keys, "Drive").unwrap();

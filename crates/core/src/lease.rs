@@ -21,7 +21,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 
@@ -108,6 +108,14 @@ pub trait LeaseStore: Send + Sync {
     /// Returns an [`Error`] if the Relayer could not be asked.
     fn release(&self) -> Result<()>;
 }
+
+/// How long the Relayer lets a lease go without renewal before another device may claim
+/// it (SPEC §6). The Relayer keeps the time; this is for telling the user.
+pub const LEASE_EXPIRY: Duration = Duration::from_secs(120);
+
+/// How often a hand-over that is waiting for its Commits checks whether the mount is
+/// quitting.
+const STOP_POLL: Duration = Duration::from_millis(250);
 
 /// How often a holder renews its lease, and how often a take-over asks again. The defaults
 /// are SPEC §6's.
@@ -336,16 +344,24 @@ impl<S: Storage + Send + Sync + 'static> Keeper<'_, S> {
         (self.events)(LeaseEvent::HandingOver);
         self.view.set_read_only();
         self.view.drain();
-        while !self.view.wait_until_committed(self.config.renew_every) {
+        let mut renewed = Instant::now();
+        while !self
+            .view
+            .wait_until_committed(STOP_POLL.min(self.config.renew_every))
+        {
             if self.view.status().blocked {
                 // Nothing more can be Committed; holding on would only keep the other
                 // device waiting.
                 break;
             }
             if self.shared.stopping() {
-                // The mount is quitting; `release` lets go once it has Committed.
+                // The mount is quitting; `release` lets go once it is done.
                 return;
             }
+            if renewed.elapsed() < self.config.renew_every {
+                continue;
+            }
+            renewed = Instant::now();
             match self.leases.claim(false) {
                 Ok(LeaseClaim {
                     status: LeaseStatus::Held { .. },

@@ -33,7 +33,7 @@ use slashfs_core::{CommitConfig, Committer, Drive, HeadStore};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
-use crate::drives::{self, DriveLease};
+use crate::drives::{self, DriveLease, RelayerDirectory};
 use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes, human_duration};
 use crate::storage_backend::{self, Access, Network};
@@ -116,31 +116,12 @@ pub fn mount(
         view.set_read_only();
     }
     memory_pressure::watch(&view);
-    let started = Committer::start(
-        Arc::clone(&view),
-        Arc::clone(&lease) as Arc<dyn HeadStore>,
-        CommitConfig::default(),
-    )
-    .map_err(anyhow::Error::from)
-    .and_then(|committer| {
-        let keeper = writable
-            .then(|| {
-                LeaseKeeper::start(
-                    Arc::clone(&view),
-                    Arc::clone(&lease) as Arc<dyn LeaseStore>,
-                    LeaseConfig::default(),
-                    report_lease(name),
-                )
-            })
-            .transpose()?;
-        Ok((committer, keeper))
-    });
-    let (committer, keeper) = match started {
+    let (committer, keeper) = match start_background(&view, &lease, writable, name) {
         Ok(started) => started,
         Err(e) => {
-            if writable {
-                // Nothing was saved yet, so another Mac may have the Drive at once.
-                let _ = lease.release();
+            // Nothing was saved yet, so another Mac may have the Drive at once.
+            if writable && let Err(released) = lease.release() {
+                drives::warn_lease_kept(name, &released.into());
             }
             return Err(e);
         }
@@ -168,19 +149,40 @@ pub fn mount(
         // Nothing is Pending, so this returns at once.
         committer.stop();
     }
-    // Last, once what was saved is Committed, so another Mac can write at once. If it
-    // fails, the lease expires on its own.
+    // Last, once what was saved is Committed (or given up on), so another Mac can write at
+    // once. If it fails, the lease expires on its own.
     if let Some(keeper) = keeper
         && let Err(e) = keeper.release()
     {
-        eprintln!(
-            "slashfs: could not let go of the Writer Lease of Drive {name:?} ({:#}); another \
-             Mac can write to it within 2 minutes",
-            anyhow::Error::from(e)
-        );
+        drives::warn_lease_kept(name, &e.into());
     }
     drop(view);
     served
+}
+
+/// Starts Committing the mount's changes and, if it holds the Writer Lease, renewing the
+/// lease.
+fn start_background(
+    view: &Arc<DriveView<ZeroGStorage>>,
+    lease: &Arc<DriveLease<RelayerDirectory>>,
+    writable: bool,
+    name: &str,
+) -> Result<(Committer<ZeroGStorage>, Option<LeaseKeeper>)> {
+    let committer = Committer::start(
+        Arc::clone(view),
+        Arc::clone(lease) as Arc<dyn HeadStore>,
+        CommitConfig::default(),
+    )?;
+    if !writable {
+        return Ok((committer, None));
+    }
+    let keeper = LeaseKeeper::start(
+        Arc::clone(view),
+        Arc::clone(lease) as Arc<dyn LeaseStore>,
+        LeaseConfig::default(),
+        report_lease(name),
+    )?;
+    Ok((committer, Some(keeper)))
 }
 
 /// Claims the Writer Lease of Drive `name` for this mount, waiting for the Mac that holds
@@ -235,7 +237,8 @@ fn report_lease(name: &str) -> impl Fn(LeaseEvent) + Send + 'static {
         ),
         LeaseEvent::RenewFailed(why) => eprintln!(
             "slashfs: could not renew the Writer Lease of Drive {name:?} ({why}); trying again \
-             in 30 s."
+             in {}.",
+            human_duration(LeaseConfig::default().renew_every)
         ),
         _ => {}
     }

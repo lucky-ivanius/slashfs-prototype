@@ -39,7 +39,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
-use slashfs_core::lease::{LeaseHolder, LeaseStatus};
+use slashfs_core::lease::{LeaseConfig, LeaseHolder, LeaseStatus};
 use slashfs_core::relayer::RelayerError;
 use slashfs_core::{Head, SourceDir, Storage};
 
@@ -314,15 +314,35 @@ fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
 /// lets go of the lease. Returns the new Head.
 fn seed_into<S: Storage>(
     store: &S,
-    directory: &dyn DriveDirectory,
+    directory: &(dyn DriveDirectory + Sync),
     keys: &dyn MasterKeyStore,
     name: &str,
     source: &SourceDir,
 ) -> anyhow::Result<Head> {
+    seed_renewing_every(
+        store,
+        directory,
+        keys,
+        name,
+        source,
+        &LeaseConfig::default(),
+    )
+}
+
+/// [`seed_into`], renewing the Writer Lease every `lease.renew_every` while it runs.
+fn seed_renewing_every<S: Storage>(
+    store: &S,
+    directory: &(dyn DriveDirectory + Sync),
+    keys: &dyn MasterKeyStore,
+    name: &str,
+    source: &SourceDir,
+    lease: &LeaseConfig,
+) -> anyhow::Result<Head> {
     let target = drives::open(directory, keys, name)?;
     let holder = LeaseHolder::generate();
+    let drive_id = &target.drive.id;
     let claim = directory
-        .claim_lease(&target.drive.id, &holder, false)
+        .claim_lease(drive_id, &holder, false)
         .with_context(|| format!("claiming the Writer Lease of Drive {name:?}"))?;
     if !matches!(claim.status, LeaseStatus::Held { .. }) {
         bail!(
@@ -330,12 +350,24 @@ fn seed_into<S: Storage>(
              unmount it there first"
         );
     }
-    let seeded = seed_holding_lease(store, directory, &target, &holder, claim.head, source);
-    if let Err(e) = directory.release_lease(&target.drive.id, &holder) {
-        eprintln!(
-            "slashfs: could not let go of the Writer Lease of Drive {name:?} ({e:#}); it frees \
-             itself within 2 minutes"
-        );
+    let (done, stopped) = std::sync::mpsc::channel::<()>();
+    let seeded = std::thread::scope(|scope| {
+        // Renews until the seed is done. A take-over waits for the seed to let go, and a
+        // lease lost anyway shows when the seed moves the Head.
+        scope.spawn(move || {
+            while stopped.recv_timeout(lease.renew_every)
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                // A failed renewal is tried again at the next one.
+                let _ = directory.claim_lease(drive_id, &holder, false);
+            }
+        });
+        let seeded = seed_holding_lease(store, directory, &target, &holder, claim.head, source);
+        drop(done);
+        seeded
+    });
+    if let Err(e) = directory.release_lease(drive_id, &holder) {
+        drives::warn_lease_kept(name, &e);
     }
     seeded
 }
@@ -391,7 +423,9 @@ fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use slashfs_core::lease::{LeaseClaim, LeaseHolder};
+    use std::time::Duration;
+
+    use slashfs_core::lease::{LeaseClaim, LeaseConfig, LeaseHolder};
     use slashfs_core::manifest::Location;
     use slashfs_core::storage::TxSeq;
     use slashfs_core::storage::fake::FakeStorage;
@@ -492,6 +526,60 @@ mod tests {
         );
         assert!(store.commits().is_empty(), "nothing was uploaded");
         assert_eq!(directory.drives()[0].head, None);
+    }
+
+    /// The fake 0G, taking its time over each Commit as a large upload does.
+    struct SlowStorage(FakeStorage);
+
+    impl Storage for SlowStorage {
+        fn commit(
+            &self,
+            drive_id: &[u8; 32],
+            packs: &[slashfs_core::pack::Pack],
+        ) -> slashfs_core::Result<Vec<TxSeq>> {
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.commit(drive_id, packs)
+        }
+
+        fn read_range(
+            &self,
+            tx_seq: TxSeq,
+            offset: u64,
+            length: u64,
+        ) -> slashfs_core::Result<Vec<u8>> {
+            self.0.read_range(tx_seq, offset, length)
+        }
+    }
+
+    #[test]
+    fn a_seed_renews_its_writer_lease_for_as_long_as_it_runs() {
+        let (store, directory, keys) = (
+            SlowStorage(FakeStorage::new()),
+            FakeDirectory::default(),
+            MemoryKeys::default(),
+        );
+        drives::init(&directory, &keys, "Drive").unwrap();
+        let lease = LeaseConfig {
+            renew_every: Duration::from_millis(50),
+            ..LeaseConfig::default()
+        };
+
+        seed_renewing_every(
+            &store,
+            &directory,
+            &keys,
+            "Drive",
+            &folder(&[("a.txt", b"one")]),
+            &lease,
+        )
+        .unwrap();
+
+        // The claim it started with, and a renewal every 50 ms of the 300 ms upload.
+        assert!(
+            directory.lease_claims() >= 4,
+            "{}",
+            directory.lease_claims()
+        );
     }
 
     #[test]

@@ -16,7 +16,8 @@
  * stays its holder's, so a holder that was offline for a while can still Commit if nobody
  * took it. A take-over is a request the holder sees when it next renews: it Commits what is
  * Pending and releases the lease, which then goes straight to the device that asked. The
- * request lapses if that device stops asking for {@link LEASE_TTL_MS}.
+ * request lapses if that device stops asking for {@link TAKE_OVER_TTL_MS}, and so does a
+ * lease handed to it that it never claims.
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -26,6 +27,13 @@ import { type Head, sameHead } from "../lib/drive-request.ts";
 
 /** How long a Writer Lease lasts without renewal: 2 minutes (SPEC §6). */
 export const LEASE_TTL_MS = 120_000;
+
+/**
+ * How long a take-over request lasts unless the device waiting asks again. It asks every
+ * 2 s, so this outlives a few lost calls, and a device that gave up stops blocking the Drive
+ * soon after.
+ */
+export const TAKE_OVER_TTL_MS = 10_000;
 
 /** A Drive as its owner sees it. */
 export type DriveRecord = { driveId: Hex; wrappedKey: Hex; head: Head | null };
@@ -156,7 +164,7 @@ export class DriveState extends DurableObject<CloudflareBindings> {
       };
     }
     if (takeOver) {
-      this.#putLease({ ...lease, takeOver: { by: holder, expiresAt: now + LEASE_TTL_MS } });
+      this.#putLease({ ...lease, takeOver: { by: holder, expiresAt: now + TAKE_OVER_TTL_MS } });
     }
     return {
       outcome: takeOver ? "waiting" : "elsewhere",
@@ -179,7 +187,9 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     }
     const request = lease.takeOver;
     if (request !== null && request.expiresAt > now) {
-      this.#putLease({ holder: request.by, expiresAt: now + LEASE_TTL_MS, takeOver: null });
+      // Only as long as the request had left: the device that asked gets the full lease
+      // when it next claims, and one that has gone frees the Drive as soon.
+      this.#putLease({ holder: request.by, expiresAt: request.expiresAt, takeOver: null });
       return { outcome: "handed_over" };
     }
     this.ctx.storage.kv.delete(LEASE_KEY);

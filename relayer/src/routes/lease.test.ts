@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { LEASE_TTL_MS } from "../durable-objects/drive-state.ts";
+import { LEASE_TTL_MS, TAKE_OVER_TTL_MS } from "../durable-objects/drive-state.ts";
 import { call, createDrive, driveId, head, holder } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
@@ -237,10 +237,36 @@ describe("a Writer Lease over time", () => {
     await state.claimLease(owner, holder(1), false, t0);
     await state.claimLease(owner, holder(2), true, t0 + 1_000);
 
-    const renewed = await state.claimLease(owner, holder(1), false, t0 + 1_000 + LEASE_TTL_MS);
-    const released = await state.releaseLease(owner, holder(1), t0 + 1_000 + LEASE_TTL_MS);
+    const lapsed = t0 + 1_000 + TAKE_OVER_TTL_MS;
+    const renewed = await state.claimLease(owner, holder(1), false, lapsed);
+    const released = await state.releaseLease(owner, holder(1), lapsed);
 
     expect(renewed).toMatchObject({ outcome: "held", handOver: false });
     expect(released).toEqual({ outcome: "released" });
+  });
+
+  it("frees a handed-over lease soon if the device that asked for it has gone", async () => {
+    const { owner, state } = await drive(115);
+    await state.claimLease(owner, holder(1), false, t0);
+    await state.claimLease(owner, holder(2), true, t0 + 1_000);
+    // The device asking pressed Ctrl-C just after this, and never claims again.
+    await state.releaseLease(owner, holder(1), t0 + 2_000);
+
+    const soon = await state.claimLease(owner, holder(3), false, t0 + 1_000 + TAKE_OVER_TTL_MS);
+
+    expect(soon).toMatchObject({ outcome: "held" });
+  });
+
+  it("gives the device that took the lease over the full lease once it claims it", async () => {
+    const { owner, state } = await drive(116);
+    await state.claimLease(owner, holder(1), false, t0);
+    await state.claimLease(owner, holder(2), true, t0 + 1_000);
+    await state.releaseLease(owner, holder(1), t0 + 2_000);
+
+    const taken = await state.claimLease(owner, holder(2), true, t0 + 3_000);
+    const other = await state.claimLease(owner, holder(3), false, t0 + 3_000 + TAKE_OVER_TTL_MS);
+
+    expect(taken).toMatchObject({ outcome: "held", expiresInMs: LEASE_TTL_MS });
+    expect(other).toMatchObject({ outcome: "elsewhere" });
   });
 });

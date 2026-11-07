@@ -9,7 +9,7 @@
 
 import type { Hex } from "viem";
 
-import type { DriveRecord } from "../durable-objects/drive-state.ts";
+import type { DriveRecord, LeaseClaim, ReleaseResult } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_USER } from "../durable-objects/user-drives.ts";
 import type {
   ClaimLeaseRequest,
@@ -120,7 +120,7 @@ export async function moveHead(
 
 /** The answer to a Writer Lease claim, as the client sees it. */
 export type LeaseAnswer = {
-  status: "held" | "elsewhere" | "waiting";
+  status: Exclude<LeaseClaim["outcome"], "not_found">;
   /** Whether another device asked the caller, who holds the lease, to hand it over. */
   handOver: boolean;
   /** How long the current holder's lease has left. */
@@ -166,7 +166,7 @@ export async function releaseLease(
   userId: string,
   driveId: Hex,
   holder: Hex,
-): Promise<"released" | "handed_over" | "not_held"> {
+): Promise<Exclude<ReleaseResult["outcome"], "not_found">> {
   const { outcome } = await env.DRIVE_STATE.getByName(driveId).releaseLease(userId, holder);
   if (outcome === "not_found") {
     throw driveNotFound(driveId);
