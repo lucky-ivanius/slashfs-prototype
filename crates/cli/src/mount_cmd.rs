@@ -19,12 +19,13 @@ use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use slashfs_core::relayer::RelayerError;
 use slashfs_core::storage::zero_g::ZeroGStorage;
-use slashfs_core::view::{DriveView, ReaderConfig, read_cache_capacity};
+use slashfs_core::view::{DriveView, ReaderConfig, pending_cap, read_cache_capacity};
 use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
 use crate::drives::{self, DriveDirectory, RelayerDirectory};
+use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes};
 use crate::storage_backend::{self, Access, Network};
 
@@ -76,8 +77,10 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
 
     raise_open_file_limit();
     let store = storage_backend::connect(network, Access::Write)?;
+    let ram = total_ram()?;
     let config = ReaderConfig {
-        cache_bytes: read_cache_capacity(total_ram()?),
+        cache_bytes: read_cache_capacity(ram),
+        pending_cap: pending_cap(ram),
         ..ReaderConfig::default()
     };
     let view = Arc::new(DriveView::new(
@@ -86,6 +89,7 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         target.head,
         config,
     ));
+    memory_pressure::watch(&view);
     let committer = Committer::start(
         Arc::clone(&view),
         Arc::new(RelayerHeads(directory)),

@@ -24,6 +24,7 @@
 
 mod drives;
 mod keys;
+mod memory_pressure;
 mod mount_cmd;
 mod sign_in;
 mod source_walk;

@@ -88,6 +88,11 @@ const HEAD_RETRY: Duration = Duration::from_secs(1);
 pub struct Status {
     /// The Pending bytes of file content. A change to folders only adds none.
     pub pending_bytes: u64,
+    /// The most bytes that may be Pending now. Writes wait beyond it. It shrinks under
+    /// memory pressure.
+    pub pending_cap: u64,
+    /// The read cache's capacity now, in bytes. It shrinks under memory pressure.
+    pub cache_capacity: u64,
     /// Whether anything at all is Pending, file content or not.
     pub pending: bool,
     /// Whether a Commit is running.

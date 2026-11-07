@@ -9,7 +9,7 @@ use nfsserve::nfs::{ftype3, nfsstat3, nfstime3, sattr3, set_mtime, set_size3};
 use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
 use slashfs_core::view::{DriveView, ReaderConfig};
-use slashfs_core::{Drive, SourceDir, seed};
+use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore, SourceDir, seed};
 use slashfs_nfs::DriveFs;
 
 /// The fake 0G, with a switch that makes every read hang for longer than the deadline.
@@ -432,4 +432,82 @@ async fn a_read_0g_does_not_answer_in_time_fails_with_an_io_error() {
 
     assert_eq!(err(result), code(nfsstat3::NFS3ERR_IO));
     assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+/// The Drive's Head as its Durable Object keeps it: moved only by compare-and-swap.
+#[derive(Default)]
+struct Heads(std::sync::Mutex<Option<Head>>);
+
+impl HeadStore for Heads {
+    fn move_head(
+        &self,
+        _drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+    ) -> slashfs_core::Result<()> {
+        let mut current = self.0.lock().unwrap();
+        if *current != expected {
+            return Err(slashfs_core::Error::HeadMoved { current: *current });
+        }
+        *current = Some(head);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_full_buffer_holds_the_write_reply_back_and_then_answers_it_normally() {
+    // SPEC §5.5.2: a full Pending buffer delays the WRITE reply. It never answers
+    // JUKEBOX or NOSPC, so the caller just sees `write()` take longer.
+    let store = Arc::new(Store::default());
+    let config = ReaderConfig {
+        pending_cap: 256 * 1024,
+        pending_floor: 64 * 1024,
+        ..ReaderConfig::default()
+    };
+    let view = Arc::new(DriveView::new(
+        Arc::clone(&store),
+        &Drive::generate(),
+        None,
+        config,
+    ));
+    let fs = Arc::new(DriveFs::new(Arc::clone(&view)));
+    let (id, _) = fs
+        .create(fs.root_dir(), &name("big.bin"), sattr3::default())
+        .await
+        .unwrap();
+    let piece = vec![7_u8; 128 * 1024];
+    fs.write(id, 0, &piece).await.expect("fits");
+    fs.write(id, 128 * 1024, &piece)
+        .await
+        .expect("fits, now full");
+
+    let mut third = tokio::spawn({
+        let fs = Arc::clone(&fs);
+        let piece = piece.clone();
+        async move { fs.write(id, 256 * 1024, &piece).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut third)
+            .await
+            .is_err(),
+        "the reply is held back: neither an error nor a result yet"
+    );
+
+    // The uploader starts, a Commit lands, and the held reply is released.
+    let committer = Committer::start(
+        Arc::clone(&view),
+        Arc::new(Heads::default()),
+        CommitConfig {
+            idle: Duration::from_millis(50),
+            ..CommitConfig::default()
+        },
+    )
+    .unwrap();
+    let attr = tokio::time::timeout(Duration::from_secs(10), third)
+        .await
+        .expect("released once there is room")
+        .unwrap()
+        .expect("an ordinary reply, not JUKEBOX or NOSPC");
+    assert_eq!(attr.size, 384 * 1024);
+    committer.stop();
 }

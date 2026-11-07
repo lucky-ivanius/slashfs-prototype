@@ -75,6 +75,16 @@ impl<S: Storage + Send + Sync + 'static> Fetcher<S> {
         }
     }
 
+    /// The read cache's capacity in bytes.
+    pub(crate) fn cache_capacity(&self) -> u64 {
+        lock(&self.inner.chunks).capacity
+    }
+
+    /// Resizes the read cache, evicting down to the new size if it shrank.
+    pub(crate) fn set_cache_capacity(&self, capacity: u64) {
+        lock(&self.inner.chunks).set_capacity(capacity);
+    }
+
     /// The Drive's cipher.
     pub(crate) fn cipher(&self) -> &Cipher {
         &self.inner.cipher
@@ -369,7 +379,23 @@ impl ChunkCache {
         if size > self.capacity || self.entries.contains_key(&id) {
             return;
         }
-        while self.used + size > self.capacity {
+        self.evict_down_to(self.capacity - size);
+        self.tick += 1;
+        self.used += size;
+        self.entries.insert(id, (plain, self.tick));
+        self.by_use.insert(self.tick, id);
+    }
+
+    /// Changes the capacity, evicting the least recently used Chunks until what is left
+    /// fits.
+    fn set_capacity(&mut self, capacity: u64) {
+        self.capacity = capacity;
+        self.evict_down_to(capacity);
+    }
+
+    /// Evicts the least recently used Chunks until at most `limit` bytes are held.
+    fn evict_down_to(&mut self, limit: u64) {
+        while self.used > limit {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
@@ -377,10 +403,6 @@ impl ChunkCache {
                 self.used -= evicted.len() as u64;
             }
         }
-        self.tick += 1;
-        self.used += size;
-        self.entries.insert(id, (plain, self.tick));
-        self.by_use.insert(self.tick, id);
     }
 }
 

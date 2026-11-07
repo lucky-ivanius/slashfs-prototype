@@ -2,12 +2,13 @@
 //! §5.5). They change a Drive through its view, let the Committer carry the changes to
 //! the in-RAM fake 0G, then open the Drive again from its new Head, as a remount would.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use slashfs_core::pack::Pack;
 use slashfs_core::storage::{SEGMENT_SIZE, Storage, TxSeq, fake::FakeStorage};
-use slashfs_core::view::{DriveView, ROOT, ReaderConfig};
+use slashfs_core::view::{DriveView, MemoryPressure, ROOT, ReaderConfig, pending_cap};
 use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Result};
 
 const MIB: usize = 1024 * 1024;
@@ -32,6 +33,8 @@ struct Store {
     /// How many more Commits may go through; `None` for any number.
     permits: Mutex<Option<usize>>,
     opened: Condvar,
+    /// While set, every Commit fails as if the network were down.
+    offline: AtomicBool,
 }
 
 impl Store {
@@ -44,6 +47,9 @@ impl Store {
 
 impl Storage for Store {
     fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(Error::Storage("network unreachable".to_string()));
+        }
         let mut permits = self.permits.lock().unwrap();
         while *permits == Some(0) {
             permits = self.opened.wait(permits).unwrap();
@@ -107,11 +113,21 @@ fn mount_new(config: CommitConfig) -> Mounted {
 }
 
 fn mount(store: Arc<Store>, heads: Arc<Heads>, drive: Drive, config: CommitConfig) -> Mounted {
+    mount_with(store, heads, drive, config, ReaderConfig::default())
+}
+
+fn mount_with(
+    store: Arc<Store>,
+    heads: Arc<Heads>,
+    drive: Drive,
+    config: CommitConfig,
+    reader: ReaderConfig,
+) -> Mounted {
     let view = Arc::new(DriveView::new(
         Arc::clone(&store),
         &drive,
         heads.get(),
-        ReaderConfig::default(),
+        reader,
     ));
     let committer = Committer::start(
         Arc::clone(&view),
@@ -139,6 +155,14 @@ impl Mounted {
         );
         self.committer.stop();
         mount(self.store, self.heads, self.drive, quick())
+    }
+
+    /// [`remount`](Self::remount) with `reader` limits.
+    fn remount_with(self, reader: ReaderConfig) -> Self {
+        self.store.permit(None);
+        assert!(self.view.wait_until_committed(Duration::from_secs(10)));
+        self.committer.stop();
+        mount_with(self.store, self.heads, self.drive, quick(), reader)
     }
 
     fn path(&self, path: &str) -> u64 {
@@ -690,4 +714,230 @@ fn a_git_style_burst_of_lock_files_and_object_folders_survives_a_remount() {
     for (path, content) in expected {
         assert_eq!(m.contents(&path), content, "{path}");
     }
+}
+
+// --- Buffer cap, backpressure and memory pressure (issue #11, SPEC §5.5.2) --------
+
+const KIB: usize = 1024;
+
+/// Reader limits with a Pending cap of `cap` bytes, small enough to reach in a test. Its
+/// floor, for memory pressure, is a quarter of it.
+fn capped(cap: u64) -> ReaderConfig {
+    ReaderConfig {
+        pending_cap: cap,
+        pending_floor: cap / 4,
+        ..ReaderConfig::default()
+    }
+}
+
+fn mount_capped(cap: u64) -> Mounted {
+    mount_with(
+        Arc::new(Store::default()),
+        Arc::new(Heads::default()),
+        Drive::generate(),
+        quick(),
+        capped(cap),
+    )
+}
+
+#[test]
+fn a_write_that_would_pass_the_pending_cap_waits_until_a_commit_frees_room() {
+    let m = mount_capped(MIB as u64);
+    m.store.permit(Some(0));
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(7, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    assert_eq!(
+        m.view.status().pending_bytes,
+        MIB as u64,
+        "the buffer is full"
+    );
+
+    let writer = {
+        let view = Arc::clone(&m.view);
+        let piece = piece.clone();
+        std::thread::spawn(move || view.write(id, (4 * 256 * KIB) as u64, &piece))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!writer.is_finished(), "the write should wait for room");
+    assert_eq!(m.view.status().pending_bytes, MIB as u64, "and add nothing");
+
+    m.store.permit(None);
+    writer
+        .join()
+        .unwrap()
+        .expect("the write goes through once there is room");
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    assert_eq!(m.view.getattr(id).unwrap().size, (5 * 256 * KIB) as u64);
+}
+
+#[test]
+fn a_long_copy_never_holds_more_than_the_cap_and_arrives_whole() {
+    let cap = MIB as u64;
+    let m = mount_capped(cap);
+    let content = bytes(11, 12 * MIB + 5);
+    let id = m.view.create_file(ROOT, "movie.bin", false).unwrap().id;
+
+    let mut most = 0;
+    for (i, piece) in content.chunks(256 * KIB).enumerate() {
+        m.view.write(id, (i * 256 * KIB) as u64, piece).unwrap();
+        most = most.max(m.view.status().pending_bytes);
+    }
+
+    assert!(most <= cap, "{most} bytes were Pending, over the {cap} cap");
+    assert!(most > cap / 2, "the copy should have filled the buffer");
+    let m = m.remount();
+    assert_eq!(m.contents("movie.bin"), content);
+}
+
+#[test]
+fn a_full_buffer_while_offline_pauses_the_write_and_it_resumes_when_the_network_returns() {
+    let m = mount_capped(MIB as u64);
+    m.store.offline.store(true, Ordering::SeqCst);
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(5, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    let writer = {
+        let view = Arc::clone(&m.view);
+        let piece = piece.clone();
+        std::thread::spawn(move || view.write(id, (4 * 256 * KIB) as u64, &piece))
+    };
+
+    assert!(eventually(Duration::from_secs(5), || {
+        m.view.status().last_error.is_some()
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !writer.is_finished(),
+        "offline, the write waits and does not fail"
+    );
+    assert_eq!(m.view.status().pending_bytes, MIB as u64);
+
+    m.store.offline.store(false, Ordering::SeqCst);
+    writer.join().unwrap().expect("the write resumes");
+    let m = m.remount();
+    assert_eq!(
+        m.view.getattr(m.path("big.bin")).unwrap().size,
+        (5 * 256 * KIB) as u64
+    );
+}
+
+#[test]
+fn a_write_waiting_on_a_full_buffer_fails_once_another_writer_has_moved_the_head() {
+    let m = mount_capped(MIB as u64);
+    *m.heads.head.lock().unwrap() = Some(Head {
+        root: slashfs_core::manifest::Location {
+            tx_seq: TxSeq(999),
+            offset: 0,
+            length: 100,
+        },
+    });
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(5, 256 * KIB);
+    for i in 0..4 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+
+    let err = m
+        .view
+        .write(id, (4 * 256 * KIB) as u64, &piece)
+        .expect_err("no Commit can ever make room");
+
+    assert!(matches!(err, Error::WritesStopped), "{err:?}");
+}
+
+#[test]
+fn memory_pressure_lowers_the_pending_cap_and_calm_restores_it() {
+    let m = mount_capped(MIB as u64);
+    m.store.permit(Some(0));
+    let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
+    let piece = bytes(9, 256 * KIB);
+    for i in 0..3 {
+        m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
+    }
+    assert_eq!(m.view.status().pending_cap, MIB as u64);
+
+    m.view.set_memory_pressure(MemoryPressure::Warn);
+    assert_eq!(m.view.status().pending_cap, (512 * KIB) as u64, "halved");
+    let writer = {
+        let view = Arc::clone(&m.view);
+        let piece = piece.clone();
+        std::thread::spawn(move || view.write(id, (3 * 256 * KIB) as u64, &piece))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !writer.is_finished(),
+        "768 KiB are Pending, so a write that fit under 1 MiB now waits"
+    );
+
+    m.view.set_memory_pressure(MemoryPressure::Critical);
+    assert_eq!(m.view.status().pending_cap, (256 * KIB) as u64, "the floor");
+
+    m.view.set_memory_pressure(MemoryPressure::Normal);
+    writer
+        .join()
+        .unwrap()
+        .expect("room again, so the write goes through");
+    assert_eq!(m.view.status().pending_cap, MIB as u64);
+    m.store.permit(None);
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+}
+
+#[test]
+fn memory_pressure_shrinks_the_read_cache_and_the_drive_keeps_working() {
+    let reader = ReaderConfig {
+        cache_bytes: 16 * MIB as u64,
+        cache_floor: 0,
+        ..capped(MIB as u64)
+    };
+    let m = mount_new(quick());
+    let content = bytes(21, 3 * MIB + 99);
+    m.save(ROOT, "film.bin", &content);
+    let m = m.remount_with(reader);
+    assert_eq!(m.contents("film.bin"), content);
+    assert_eq!(m.view.status().cache_capacity, 16 * MIB as u64);
+
+    // Read again: every Chunk comes from the cache.
+    m.store.inner.reset_fetch_log();
+    assert_eq!(m.contents("film.bin"), content);
+    assert!(
+        m.store.inner.fetched_segments().is_empty(),
+        "a warm read fetches nothing"
+    );
+
+    m.view.set_memory_pressure(MemoryPressure::Warn);
+    assert_eq!(m.view.status().cache_capacity, 8 * MIB as u64, "halved");
+    m.view.set_memory_pressure(MemoryPressure::Critical);
+    assert_eq!(m.view.status().cache_capacity, 0, "the floor");
+
+    m.store.inner.reset_fetch_log();
+    assert_eq!(m.contents("film.bin"), content, "reads still work");
+    assert!(
+        !m.store.inner.fetched_segments().is_empty(),
+        "the Chunks were evicted, so this read went back to 0G"
+    );
+    m.save(ROOT, "after.txt", b"still saving");
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    assert_eq!(m.contents("after.txt"), b"still saving");
+}
+
+#[test]
+fn the_pending_cap_is_an_eighth_of_ram_between_256_mib_and_1_gib() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(
+        pending_cap(4 * GIB),
+        512 * MIB as u64,
+        "RAM/8 inside the range"
+    );
+    assert_eq!(pending_cap(8 * GIB), GIB, "8 GiB gives exactly 1 GiB");
+    assert_eq!(
+        pending_cap(2 * GIB),
+        256 * MIB as u64,
+        "a small Mac gets the floor"
+    );
+    assert_eq!(pending_cap(64 * GIB), GIB, "a big Mac gets the ceiling");
 }

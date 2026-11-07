@@ -33,7 +33,7 @@
 //! Nothing here touches local disk (SPEC §1).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commit::{CommitConfig, Landed, SnapDir, SnapEntry, Snapshot, Status};
@@ -59,6 +59,12 @@ pub const READ_CACHE_MIN: u64 = 256 * MIB;
 /// The largest read cache, whatever the RAM (SPEC §6).
 pub const READ_CACHE_MAX: u64 = 2048 * MIB;
 
+/// The smallest Pending buffer cap, whatever the RAM (SPEC §6). Also its floor under
+/// critical memory pressure.
+pub const PENDING_CAP_MIN: u64 = 256 * MIB;
+/// The largest Pending buffer cap, whatever the RAM (SPEC §6).
+pub const PENDING_CAP_MAX: u64 = 1024 * MIB;
+
 /// The longest name a file or folder can have, in bytes of UTF-8.
 pub const MAX_NAME_BYTES: usize = 255;
 
@@ -75,6 +81,39 @@ pub fn read_cache_capacity(ram_bytes: u64) -> u64 {
     (ram_bytes / 8).clamp(READ_CACHE_MIN, READ_CACHE_MAX)
 }
 
+/// The Pending buffer cap for a Mac with `ram_bytes` of RAM: RAM/8, clamped to
+/// 256 MiB–1 GiB (SPEC §5.5, §6).
+#[must_use]
+pub fn pending_cap(ram_bytes: u64) -> u64 {
+    (ram_bytes / 8).clamp(PENDING_CAP_MIN, PENDING_CAP_MAX)
+}
+
+/// How tight the Mac is on memory. macOS reports WARN and CRITICAL; a mount feeds them to
+/// [`DriveView::set_memory_pressure`] (SPEC §5.4.6, §5.5.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryPressure {
+    /// No pressure: the Pending cap and the read cache have their full size.
+    #[default]
+    Normal,
+    /// WARN: both halve, but stay above their floors.
+    Warn,
+    /// CRITICAL: both drop to their floors.
+    Critical,
+}
+
+impl MemoryPressure {
+    /// A limit of `full` bytes under this pressure, never below `floor` (or `full`, if
+    /// that is smaller).
+    fn scale(self, full: u64, floor: u64) -> u64 {
+        let floor = floor.min(full);
+        match self {
+            Self::Normal => full,
+            Self::Warn => (full / 2).max(floor),
+            Self::Critical => floor,
+        }
+    }
+}
+
 /// How many fetches run at once. Listing a folder of thousands of files queues one fetch
 /// per file instead of starting a thread each. On Galileo, a cold read of an 86 MiB video
 /// took 21–22 s with 32 workers and no reply ran out of time; with 64 the storage nodes
@@ -86,11 +125,18 @@ pub const FETCH_WORKERS: usize = 32;
 /// of order.
 const SEQUENTIAL_SLACK: u64 = MIB;
 
-/// Tunables for a [`DriveView`]'s reads. The defaults are SPEC §6's.
+/// Tunables for a [`DriveView`]. The defaults are SPEC §6's.
 #[derive(Debug, Clone, Copy)]
 pub struct ReaderConfig {
     /// The read cache's capacity in bytes of decrypted Chunks.
     pub cache_bytes: u64,
+    /// The least the read cache drops to under memory pressure.
+    pub cache_floor: u64,
+    /// How many bytes may be Pending at once. A write that would pass it waits until a
+    /// Commit frees room (SPEC §5.5.2). Size it with [`pending_cap`].
+    pub pending_cap: u64,
+    /// The least the Pending cap drops to under memory pressure.
+    pub pending_floor: u64,
     /// How long one call may wait for 0G before failing with [`Error::Timeout`].
     pub fetch_timeout: Duration,
     /// How many Chunks to fetch ahead of a sequential read.
@@ -103,6 +149,9 @@ impl Default for ReaderConfig {
     fn default() -> Self {
         Self {
             cache_bytes: READ_CACHE_MIN,
+            cache_floor: READ_CACHE_MIN,
+            pending_cap: PENDING_CAP_MIN,
+            pending_floor: PENDING_CAP_MIN,
             fetch_timeout: Duration::from_secs(4),
             read_ahead: 4,
             fetch_workers: FETCH_WORKERS,
@@ -165,6 +214,10 @@ struct State {
     generation: u64,
     /// The Pending plaintext bytes across every file.
     pending_bytes: u64,
+    /// How many writes are waiting for room under the Pending cap.
+    waiting_writers: usize,
+    /// How tight memory is, which scales the Pending cap and the read cache.
+    pressure: MemoryPressure,
     /// When something last became Pending.
     last_change: Instant,
     /// The Head of the last Commit, or the one the view started from.
@@ -262,6 +315,8 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 nodes: vec![Some(root)],
                 generation: 0,
                 pending_bytes: 0,
+                waiting_writers: 0,
+                pressure: MemoryPressure::Normal,
                 last_change: Instant::now(),
                 head,
                 commit: CommitState::default(),
@@ -395,7 +450,8 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         }
         // Encrypt before taking the lock, so other calls do not wait on it.
         let sealed = Sealed::new(&self.pending_key, data)?;
-        self.change(|state, generation| {
+        let state = self.wait_for_room(data.len() as u64)?;
+        self.change_locked(state, |state, generation| {
             let file = state.file_mut(id)?;
             let before = file.content.overlay.bytes();
             file.content
@@ -620,11 +676,28 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         })
     }
 
+    /// Tells the view how tight memory is. Under WARN the Pending cap and the read cache
+    /// halve; under CRITICAL they drop to their floors; back to normal they regain their
+    /// full size. The cache evicts at once to fit, while Pending bytes already over a
+    /// lowered cap stay (they are the user's unsaved data) and only make later writes
+    /// wait until a Commit brings them under it.
+    pub fn set_memory_pressure(&self, pressure: MemoryPressure) {
+        // Both change under the lock, so two calls at once cannot leave them disagreeing.
+        let mut state = lock(&self.state);
+        state.pressure = pressure;
+        self.fetcher
+            .set_cache_capacity(self.cache_capacity_for(pressure));
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// How much is Pending, and how Commits are going.
     #[must_use]
     pub fn status(&self) -> Status {
         let state = lock(&self.state);
         Status {
+            pending_cap: self.pending_cap_now(&state),
+            cache_capacity: self.fetcher.cache_capacity(),
             pending_bytes: state.pending_bytes,
             pending: state.pending(),
             committing: state.commit.in_flight,
@@ -810,12 +883,58 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
 
     /// Runs one change under the lock as generation `generation`, then wakes the Committer.
     fn change<T>(&self, f: impl FnOnce(&mut State, u64) -> Result<T>) -> Result<T> {
-        let mut state = lock(&self.state);
+        self.change_locked(lock(&self.state), f)
+    }
+
+    /// [`change`](Self::change) for a caller that already holds the lock.
+    fn change_locked<T>(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        f: impl FnOnce(&mut State, u64) -> Result<T>,
+    ) -> Result<T> {
         let generation = state.next_gen();
         let result = f(&mut state, generation);
         drop(state);
         self.changed.notify_all();
         result
+    }
+
+    /// The Pending cap under the current memory pressure.
+    fn pending_cap_now(&self, state: &State) -> u64 {
+        state
+            .pressure
+            .scale(self.config.pending_cap, self.config.pending_floor)
+    }
+
+    /// The read cache size under `pressure`.
+    fn cache_capacity_for(&self, pressure: MemoryPressure) -> u64 {
+        pressure.scale(self.config.cache_bytes, self.config.cache_floor)
+    }
+
+    /// Waits until `len` more bytes fit under the Pending cap, and returns the lock still
+    /// held, so the write that follows cannot be beaten to the room. While it waits, a
+    /// Commit is due at once, and the wait ends when one lands. An empty buffer always
+    /// takes a write, so one bigger than the cap cannot wait forever.
+    ///
+    /// Offline, Commits keep failing and the wait goes on until the network returns: the
+    /// app's `write()` just takes longer (SPEC §5.5.8).
+    fn wait_for_room(&self, len: u64) -> Result<MutexGuard<'_, State>> {
+        let mut state = lock(&self.state);
+        while state.pending_bytes > 0
+            && state.pending_bytes.saturating_add(len) > self.pending_cap_now(&state)
+        {
+            if state.commit.blocked || state.commit.shutdown {
+                return Err(Error::WritesStopped);
+            }
+            state.waiting_writers += 1;
+            self.changed.notify_all();
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.waiting_writers -= 1;
+        }
+        Ok(state)
     }
 
     /// Adds a new child to loaded folder `dir`.
@@ -1198,7 +1317,10 @@ impl State {
         if !self.pending() || self.commit.blocked || self.commit.in_flight {
             return None;
         }
-        let earliest = if self.commit.draining || self.pending_bytes >= config.max_pending {
+        let earliest = if self.commit.draining
+            || self.pending_bytes >= config.max_pending
+            || self.waiting_writers > 0
+        {
             Instant::now()
         } else {
             self.last_change + config.idle
