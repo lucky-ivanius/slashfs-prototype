@@ -158,6 +158,12 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
             tracing::error!(op, "a Chunk or Manifest node failed to decrypt");
             nfsstat3::NFS3ERR_IO
         }
+        Error::WritesStopped => {
+            // The only case where a full buffer is not simply waited out: no Commit can
+            // ever make room, so waiting would hang the app for good.
+            tracing::warn!(op, "the Pending buffer is full and no Commit can free it");
+            nfsstat3::NFS3ERR_IO
+        }
         _ => {
             tracing::error!(op, error = err_kind(err), "view error");
             nfsstat3::NFS3ERR_IO

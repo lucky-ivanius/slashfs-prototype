@@ -19,12 +19,13 @@ use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use slashfs_core::relayer::RelayerError;
 use slashfs_core::storage::zero_g::ZeroGStorage;
-use slashfs_core::view::{DriveView, ReaderConfig, read_cache_capacity};
+use slashfs_core::view::{DriveView, ReaderConfig, pending_cap, read_cache_capacity};
 use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
 use crate::drives::{self, DriveDirectory, RelayerDirectory};
+use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes};
 use crate::storage_backend::{self, Access, Network};
 
@@ -76,8 +77,10 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
 
     raise_open_file_limit();
     let store = storage_backend::connect(network, Access::Write)?;
+    let ram = total_ram()?;
     let config = ReaderConfig {
-        cache_bytes: read_cache_capacity(total_ram()?),
+        cache_bytes: read_cache_capacity(ram),
+        pending_cap: pending_cap(ram),
         ..ReaderConfig::default()
     };
     let view = Arc::new(DriveView::new(
@@ -86,6 +89,7 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         target.head,
         config,
     ));
+    memory_pressure::watch(&view);
     let committer = Committer::start(
         Arc::clone(&view),
         Arc::new(RelayerHeads(directory)),
@@ -97,10 +101,20 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
         .build()
         .context("starting the NFS server runtime")?;
     let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint));
+    // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
+    // for room in a full Pending buffer; dropping the runtime waits for it, and nothing
+    // would ever make room. Stopping fails that write. Dropping the Committer does not
+    // wait for a Commit in flight.
+    let committer = if served.is_ok() {
+        Some(committer)
+    } else {
+        drop(committer);
+        None
+    };
     // Shut the server down before the view goes: the 0G backend owns a runtime of its
     // own, which must not be dropped from inside this one.
     drop(runtime);
-    if served.is_ok() {
+    if let Some(committer) = committer {
         // Nothing is Pending, so this returns at once.
         committer.stop();
     }

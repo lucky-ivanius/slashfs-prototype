@@ -209,8 +209,19 @@ files only.
    keeps every committed Chunk whose bytes did not change, and only the rest is cut again.
 2. **Pending buffer cap:** RAM/8, clamped to 256 MiB–1 GiB, not locked in RAM. When the buffer
    is full, the server delays WRITE replies so the app's `write()` waits. It never answers with
-   `JUKEBOX` or `NOSPC` for this. Delayed replies are released at the upload rate, so the server
-   always answers something within about 2 s and macOS never sees a stalled server. On memory-pressure WARN the cap halves; on CRITICAL it drops to the floor.
+   `JUKEBOX` or `NOSPC` for this. A delayed write makes a Commit due at once, unless a failed
+   Commit is waiting out its retry delay (5 s up to 60 s), and is released when a Commit lands
+   and frees room, so a long copy runs at the upload rate. Pending bytes count until their
+   Commit lands, so the cap includes the Commit in flight. A Commit frees its bytes all at
+   once, so at a slow upload a reply can wait longer than the roughly 2 s ADR-0001 measured as
+   safe; freeing bytes Pack by Pack would shorten that and is not built yet. The count is of
+   Pending bytes, not of RAM: if a file is overwritten, cut or deleted while its Commit is in
+   flight, the Commit still holds its copy of those bytes until it lands, so RAM can briefly
+   pass the cap by that much. If another device has moved the Head, or the mount is quitting,
+   no Commit can make room, and the waiting write fails with `EIO` instead of hanging. On memory-pressure WARN the cap and the read cache halve; on
+   CRITICAL they drop to their floors (256 MiB each). Bytes already Pending stay when the cap
+   drops. Only later writes wait, until Commits bring the buffer under the new cap. The mount
+   reads the macOS level (`kern.memorystatus_vm_pressure_level`) once a second.
 3. **A Commit starts** when Pending data has been idle for 2 s, or when it reaches 64 MiB. At
    most one Commit per Drive is in flight; new writes collect for the next one.
 4. **The Commit pipeline:**
@@ -232,7 +243,8 @@ files only.
    no garbage collection.
 7. `slashfs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
    is Pending.
-8. **While offline,** writes stay Pending up to the cap; then writes wait.
+8. **While offline,** writes stay Pending up to the cap; then writes wait. Failed Commits retry
+   with a growing delay (5 s up to 60 s), and the waiting writes go through once one lands.
 
 ### 5.6 More than one Mac
 

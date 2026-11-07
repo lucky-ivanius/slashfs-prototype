@@ -5,6 +5,6 @@ The NFS server answers an app's `close()` and `fsync()` as soon as the data sits
 ## Consequences
 
 - Data is Pending between save and Commit. A crash, kill, or power loss in that window loses it, without warning the app.
-- The amount at risk is capped by the write buffer: RAM/8, clamped to 256 MiB–1 GiB. When the buffer is full, the server delays WRITE replies; it never sends `JUKEBOX` or `NOSPC` for this.
+- The amount at risk is capped by the write buffer: RAM/8, clamped to 256 MiB–1 GiB. When the buffer is full, the server delays WRITE replies; it never sends `JUKEBOX` or `NOSPC` for this. Under macOS memory pressure the cap and the read cache shrink: halved on WARN, to their floors on CRITICAL (SPEC §5.5.2).
 - `proofs status` shows how much data is Pending, and unmount or quit blocks until nothing is Pending.
 - The stock `nfsserve` behavior (every WRITE replied as `FILE_SYNC`) fits this model. A future "durable save" mode would need UNSTABLE writes and a real COMMIT handler.
