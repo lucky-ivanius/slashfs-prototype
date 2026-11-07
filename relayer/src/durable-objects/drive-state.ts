@@ -23,7 +23,13 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Hex } from "viem";
 
-import { type Head, sameHead } from "../lib/drive-request.ts";
+import {
+  type ClaimLeaseRequest,
+  type Head,
+  type LeaseHolder,
+  type MoveHeadRequest,
+  sameHead,
+} from "../lib/drive-request.ts";
 
 /** How long a Writer Lease lasts without renewal: 2 minutes (SPEC §6). */
 export const LEASE_TTL_MS = 120_000;
@@ -87,11 +93,11 @@ export type ReleaseResult = { outcome: "released" | "handed_over" | "not_held" |
 type Stored = DriveRecord & { owner: string };
 
 type StoredLease = {
-  holder: Hex;
+  holder: LeaseHolder;
   /** When it expires, in milliseconds since the Unix epoch. */
   expiresAt: number;
   /** A device's request to take it over, and when that lapses. */
-  takeOver: { by: Hex; expiresAt: number } | null;
+  takeOver: { by: LeaseHolder; expiresAt: number } | null;
 };
 
 const KEY = "drive";
@@ -123,7 +129,7 @@ export class DriveState extends DurableObject<CloudflareBindings> {
    * Moves the Head from `expected` to `head`, if it is still at `expected` and `holder`
    * holds the Writer Lease.
    */
-  moveHead(owner: string, holder: Hex, expected: Head | null, head: Head): MoveResult {
+  moveHead(owner: string, { holder, expected, head }: MoveHeadRequest): MoveResult {
     const stored = this.#owned(owner);
     if (stored === undefined) {
       return { outcome: "not_found" };
@@ -140,9 +146,14 @@ export class DriveState extends DurableObject<CloudflareBindings> {
 
   /**
    * Claims or renews the Writer Lease for `holder`, or with `takeOver` asks its holder to
-   * hand it over. `now` is the time in milliseconds since the Unix epoch.
+   * hand it over. `now` is the time in milliseconds since the Unix epoch; the routes leave
+   * it to the Durable Object's clock, and tests pass their own.
    */
-  claimLease(owner: string, holder: Hex, takeOver: boolean, now: number = Date.now()): LeaseClaim {
+  claimLease(
+    owner: string,
+    { holder, takeOver }: ClaimLeaseRequest,
+    now: number = Date.now(),
+  ): LeaseClaim {
     const stored = this.#owned(owner);
     if (stored === undefined) {
       return { outcome: "not_found" };
@@ -177,7 +188,7 @@ export class DriveState extends DurableObject<CloudflareBindings> {
    * Lets go of the Writer Lease, if `holder` holds it. A device waiting to take it over
    * gets it at once.
    */
-  releaseLease(owner: string, holder: Hex, now: number = Date.now()): ReleaseResult {
+  releaseLease(owner: string, holder: LeaseHolder, now: number = Date.now()): ReleaseResult {
     if (this.#owned(owner) === undefined) {
       return { outcome: "not_found" };
     }

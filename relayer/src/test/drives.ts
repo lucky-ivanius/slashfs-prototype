@@ -3,6 +3,9 @@
 import { exports } from "cloudflare:workers";
 import type { Hex } from "viem";
 
+import { type LeaseHolder, parseHolder } from "../lib/drive-request.ts";
+import { isObject } from "../lib/validate.ts";
+
 /** A Drive ID made from `n`. Tests pick numbers no other test in the file uses. */
 export function driveId(n: number): Hex {
   return `0x${n.toString(16).padStart(64, "0")}`;
@@ -17,8 +20,8 @@ export function wrappedKey(n: number): Hex {
 }
 
 /** A Writer Lease holder ID made from `n`: what one mount calls itself. */
-export function holder(n: number): Hex {
-  return `0x${n.toString(16).padStart(64, "f")}`;
+export function holder(n: number): LeaseHolder {
+  return parseHolder(`0x${n.toString(16).padStart(64, "f")}`);
 }
 
 /** A Head pointing at a root folder node in the Pack with sequence number `txSeq`. */
@@ -46,13 +49,13 @@ export function call(
 }
 
 /** Claims a Drive's Writer Lease for `by`, and fails the test unless `by` then holds it. */
-export async function claimLease(authorization: string, id: Hex, by: Hex): Promise<void> {
+export async function claimLease(authorization: string, id: Hex, by: LeaseHolder): Promise<void> {
   const response = await call("PUT", `/v1/drives/${id}/lease`, {
     authorization,
     body: { holder: by },
   });
-  const claim = (await response.json()) as { status?: string };
-  if (claim.status !== "held") {
+  const claim: unknown = await response.json();
+  if (!isObject(claim) || claim.status !== "held") {
     throw new Error(
       `claiming the lease of ${id} failed: ${response.status} ${JSON.stringify(claim)}`,
     );

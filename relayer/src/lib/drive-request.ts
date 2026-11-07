@@ -43,9 +43,15 @@ export type Head = { txSeq: number; offset: number; length: number };
 
 export type CreateDriveRequest = { driveId: Hex; wrappedKey: Hex };
 
-export type MoveHeadRequest = { holder: Hex; expected: Head | null; head: Head };
+/**
+ * A Writer Lease holder ID: the random 32 bytes one mount names itself with, in lowercase
+ * hex. Branded so it can't be passed where a Drive ID is expected, or the reverse.
+ */
+export type LeaseHolder = Hex & { readonly __brand: "LeaseHolder" };
 
-export type ClaimLeaseRequest = { holder: Hex; takeOver: boolean };
+export type MoveHeadRequest = { holder: LeaseHolder; expected: Head | null; head: Head };
+
+export type ClaimLeaseRequest = { holder: LeaseHolder; takeOver: boolean };
 
 /**
  * Validates a Drive ID from a path or a body, and returns it in lowercase.
@@ -79,11 +85,16 @@ export function parseCreateDrive(body: unknown): CreateDriveRequest {
  *
  * @throws {RelayerError} 400 if it is not 32 bytes of hex.
  */
-export function parseHolder(value: unknown): Hex {
-  if (!isBytes32(value)) {
+export function parseHolder(value: unknown): LeaseHolder {
+  const holder = typeof value === "string" ? value.toLowerCase() : value;
+  if (!isLeaseHolder(holder)) {
     throw badRequest("holder must be 32 bytes of 0x-prefixed hex");
   }
-  return value.toLowerCase() as Hex;
+  return holder;
+}
+
+function isLeaseHolder(value: unknown): value is LeaseHolder {
+  return isBytes32(value) && value === value.toLowerCase();
 }
 
 /** @throws {RelayerError} 400 naming the first problem found. */

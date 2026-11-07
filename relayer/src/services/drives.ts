@@ -15,6 +15,7 @@ import type {
   ClaimLeaseRequest,
   CreateDriveRequest,
   Head,
+  LeaseHolder,
   MoveHeadRequest,
 } from "../lib/drive-request.ts";
 import { RelayerError } from "../lib/errors.ts";
@@ -90,12 +91,7 @@ export async function moveHead(
   driveId: Hex,
   request: MoveHeadRequest,
 ): Promise<Head> {
-  const result = await env.DRIVE_STATE.getByName(driveId).moveHead(
-    userId,
-    request.holder,
-    request.expected,
-    request.head,
-  );
+  const result = await env.DRIVE_STATE.getByName(driveId).moveHead(userId, request);
   switch (result.outcome) {
     case "moved":
       return result.head;
@@ -115,6 +111,10 @@ export async function moveHead(
       );
     case "not_found":
       throw driveNotFound(driveId);
+    default: {
+      const _exhaustive: never = result;
+      return _exhaustive;
+    }
   }
 }
 
@@ -140,11 +140,7 @@ export async function claimLease(
   driveId: Hex,
   request: ClaimLeaseRequest,
 ): Promise<LeaseAnswer> {
-  const claim = await env.DRIVE_STATE.getByName(driveId).claimLease(
-    userId,
-    request.holder,
-    request.takeOver,
-  );
+  const claim = await env.DRIVE_STATE.getByName(driveId).claimLease(userId, request);
   if (claim.outcome === "not_found") {
     throw driveNotFound(driveId);
   }
@@ -165,7 +161,7 @@ export async function releaseLease(
   env: CloudflareBindings,
   userId: string,
   driveId: Hex,
-  holder: Hex,
+  holder: LeaseHolder,
 ): Promise<Exclude<ReleaseResult["outcome"], "not_found">> {
   const { outcome } = await env.DRIVE_STATE.getByName(driveId).releaseLease(userId, holder);
   if (outcome === "not_found") {
