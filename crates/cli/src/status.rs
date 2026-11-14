@@ -25,9 +25,32 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the mount of the Drive with export tag `tag` answers.
 pub fn socket_path(tag: &str) -> PathBuf {
-    std::env::temp_dir()
-        .join("slashfs")
-        .join(format!("{tag}.sock"))
+    user_temp_dir().join("slashfs").join(format!("{tag}.sock"))
+}
+
+/// The user's private temporary folder, as macOS names it (`_CS_DARWIN_USER_TEMP_DIR`),
+/// whatever `TMPDIR` says. A mount the launchd agent runs may have no `TMPDIR`, and it
+/// must answer where `slashfs status` in a terminal looks.
+fn user_temp_dir() -> PathBuf {
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: `buf` is writable for `buf.len()` bytes, which is the length passed.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    // `len` counts the NUL; 0 means macOS has no answer, and more than fits means it did
+    // not fit.
+    if len == 0 || len > buf.len() {
+        return std::env::temp_dir();
+    }
+    buf.truncate(len - 1);
+    match String::from_utf8(buf) {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => std::env::temp_dir(),
+    }
 }
 
 /// What a mount says about itself.
@@ -251,6 +274,23 @@ pub fn human_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_is_in_the_users_temp_folder_whatever_tmpdir_says() {
+        // What macOS itself names that folder, from a process with no TMPDIR, as a launchd
+        // agent may run.
+        let output = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .env_remove("TMPDIR")
+            .output()
+            .unwrap();
+        let expected = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+
+        assert_eq!(
+            socket_path("ab12cd34"),
+            expected.join("slashfs").join("ab12cd34.sock")
+        );
+    }
 
     fn report() -> Report {
         Report {

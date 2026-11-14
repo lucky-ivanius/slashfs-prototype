@@ -147,10 +147,16 @@ pub struct DriveLease<D> {
 impl<D: DriveDirectory> DriveLease<D> {
     /// The lease of Drive `drive_id`, held by a new, random holder.
     pub fn new(directory: Arc<D>, drive_id: [u8; 32]) -> Self {
+        Self::with_holder(directory, drive_id, LeaseHolder::generate())
+    }
+
+    /// The lease of Drive `drive_id`, held by `holder`. The launchd agent keeps its holder
+    /// across restarts, so a restart gets back the lease it held (ADR-0012).
+    pub fn with_holder(directory: Arc<D>, drive_id: [u8; 32], holder: LeaseHolder) -> Self {
         Self {
             directory,
             drive_id,
-            holder: LeaseHolder::generate(),
+            holder,
         }
     }
 }
@@ -440,16 +446,7 @@ pub fn open(
     keys: &dyn MasterKeyStore,
     name: &str,
 ) -> Result<NamedDrive> {
-    let DriveListing { user_id, drives } = directory.list()?;
-    let Some(master) = keys.load(&user_id)? else {
-        if drives.is_empty() {
-            bail!("slashfs is not set up yet; run `slashfs init` to make your first Drive");
-        }
-        return Err(run_recover(
-            "this Mac has no Master Key to open your Drives",
-        ));
-    };
-    let mut unlocked = Unlocked::new(&master, drives);
+    let mut unlocked = unlock(directory, keys)?;
     if let Some(i) = unlocked.drives.iter().position(|d| d.name == name) {
         return Ok(unlocked.drives.swap_remove(i));
     }
@@ -472,6 +469,42 @@ pub fn open(
         "you have no Drive named {name:?}; your Drives are {}",
         names.join(", ")
     )
+}
+
+/// The user's Drive with ID `drive_id`, with its name, Drive Key and Head. The launchd
+/// agent opens its Drive this way, so its job file names no Drive.
+///
+/// # Errors
+///
+/// Returns an error saying what to do if this Mac has no Master Key, the account has no
+/// Drive with that ID that this Master Key opens, or the Relayer or the Keychain fails.
+pub fn open_by_id(
+    directory: &dyn DriveDirectory,
+    keys: &dyn MasterKeyStore,
+    drive_id: &[u8; 32],
+) -> Result<NamedDrive> {
+    let mut unlocked = unlock(directory, keys)?;
+    match unlocked.drives.iter().position(|d| d.drive.id == *drive_id) {
+        Some(i) => Ok(unlocked.drives.swap_remove(i)),
+        None if unlocked.unopened > 0 => Err(run_recover(
+            "this Drive does not open with the Master Key on this Mac",
+        )),
+        None => bail!("this Drive is not one of your Drives on this network"),
+    }
+}
+
+/// The account's Drives that this Mac's Master Key opens.
+fn unlock(directory: &dyn DriveDirectory, keys: &dyn MasterKeyStore) -> Result<Unlocked> {
+    let DriveListing { user_id, drives } = directory.list()?;
+    let Some(master) = keys.load(&user_id)? else {
+        if drives.is_empty() {
+            bail!("slashfs is not set up yet; run `slashfs init` to make your first Drive");
+        }
+        return Err(run_recover(
+            "this Mac has no Master Key to open your Drives",
+        ));
+    };
+    Ok(Unlocked::new(&master, drives))
 }
 
 /// In-memory stand-ins for the Relayer and the Keychain, for tests.
@@ -891,6 +924,30 @@ mod tests {
         assert_eq!(opened.drive.id, photos.drive.id);
         assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
         assert_eq!(opened.head, Some(head(42)));
+    }
+
+    #[test]
+    fn open_by_id_finds_a_drive_with_its_name_key_and_head() {
+        let (directory, keys) = (FakeDirectory::default(), MemoryKeys::default());
+        init(&directory, &keys, "Drive").unwrap();
+        let photos = init(&directory, &keys, "Photos").unwrap().drive;
+        directory.move_behind_the_clients_back(&photos.drive.id, head(7));
+
+        let opened = open_by_id(&directory, &keys, &photos.drive.id).unwrap();
+
+        assert_eq!(opened.name, "Photos");
+        assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
+        assert_eq!(opened.head, Some(head(7)));
+    }
+
+    #[test]
+    fn opening_an_id_the_account_does_not_have_says_so() {
+        let (directory, keys) = (FakeDirectory::default(), MemoryKeys::default());
+        init(&directory, &keys, "Drive").unwrap();
+
+        let err = message(open_by_id(&directory, &keys, &[9; 32]));
+
+        assert!(err.contains("not one of your Drives"), "{err}");
     }
 
     #[test]

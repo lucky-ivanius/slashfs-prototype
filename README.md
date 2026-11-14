@@ -86,6 +86,19 @@ cargo run -q --release -p slashfs-cli -- status         # from another terminal
 cargo run -q --release -p slashfs-cli -- unmount
 ```
 
+To have a Drive mounted at every login, with no terminal open, install the launchd agent.
+It starts the client again if it is killed, and at logout or shutdown it Commits what is
+Pending first, or tells you at the next login that it couldn't. One command removes it:
+
+```sh
+cargo run -q --release -p slashfs-cli -- agent install Drive
+cargo run -q --release -p slashfs-cli -- agent uninstall
+```
+
+The agent runs the binary you installed it with, so reinstall it after moving or rebuilding
+that binary. A rebuilt binary is a new app to the Keychain, which may ask again before it
+lets the agent read your session and Master Key.
+
 The mount is read-write. A new Drive mounts empty, so you can fill it by saving into it
 instead of seeding it. A save returns as soon as it is encrypted in RAM, and is Committed to 0G
 a few seconds after the last change. `slashfs status` shows how much is Pending and when the

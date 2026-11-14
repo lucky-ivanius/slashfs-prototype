@@ -81,9 +81,9 @@ One Cargo workspace:
   Packs, Drives or the Relayer.
 - `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
 - `crates/cli`: the `slashfs` binary (`login`, `init`, `recover`, `mount`, `unmount`,
-  `status`, and the development commands `seed` and `cat`) and the `launchd` agent that keeps
-  a Drive mounted. Commands name a Drive; the Head comes from the Relayer and the keys from the
-  Keychain.
+  `status`, `agent`, and the development commands `seed` and `cat`) and the `launchd` agent
+  that keeps a Drive mounted (§5.7). Commands name a Drive; the Head comes from the Relayer and
+  the keys from the Keychain.
 
 The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official
 Rust SDK and `ethers` ([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)). The client signs
@@ -277,6 +277,27 @@ files only.
   The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
   Durable Object. A wrong phrase opens none of the account's Drives, so nothing is stored.
 
+### 5.7 Mounting at login
+
+- `slashfs agent install <drive>` writes a launchd job to `~/Library/LaunchAgents` and loads
+  it. launchd runs the client at every login, and it mounts the Drive at
+  `~/slashfs/<Drive name>` with the Master Key from the Keychain. The job names the Drive by
+  its ID only. `slashfs agent uninstall` unloads and deletes every slashfs job.
+- launchd starts the client again if it fails, crashes or is killed, but not after a clean
+  unmount (`slashfs unmount`, or Eject in Finder): that Drive stays unmounted until the next
+  login. A killed client leaves a `hard` mount on a dead server; the restart force-unmounts it
+  first. The agent keeps its Writer Lease holder ID in the Keychain, so a restart gets back the
+  lease it held and mounts read-write
+  ([ADR-0012](docs/adr/0012-launchd-agent-keeps-its-lease-holder-across-restarts.md)).
+- At logout and shutdown launchd sends SIGTERM and kills the client 60 s later (`ExitTimeOut`;
+  macOS may allow less at shutdown). The client unmounts, even with files open, and has 45 s
+  to Commit what is Pending. While it Commits, a record of the Pending byte count sits in
+  `~/Library/Application Support/slashfs/agent`. If the Commit fails, runs out of time or is
+  killed, the next start finds the record and tells the user, in a notification, how much was
+  lost on which Drive. `slashfs agent uninstall` reports such a loss too.
+- The job writes no log file, since messages name Drives. What the user must see goes to a
+  notification.
+
 ## 6. Defaults
 
 | Setting | Default |
@@ -289,6 +310,7 @@ files only.
 | Read-ahead | 4 Chunks when reads are sequential |
 | Chunk fetch timeout | 4 s, then `EIO` |
 | Writer Lease | renewed every 30 s, expires after 2 min |
+| Quitting at logout or shutdown | 45 s to Commit, killed by launchd after 60 s |
 | Quota | 100 GiB uploaded per user |
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
@@ -329,6 +351,8 @@ Checked against 0G source and mainnet in November 2026:
   (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
   data, up to the Pending buffer cap. `slashfs status` shows how much is at risk.
+  Logging out or shutting down gives the launchd agent at most 45 s to Commit; what it can't
+  Commit in that time is lost, and the next login says so.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and

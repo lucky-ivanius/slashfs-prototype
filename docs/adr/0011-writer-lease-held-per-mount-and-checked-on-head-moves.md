@@ -16,7 +16,7 @@ A take-over is a hand-over, not a seizure. `slashfs mount --take-over` records a
 
 - A take-over waits for the holder's next renewal, up to 30 s, plus its Commit. If the holder can never Commit (offline, or over quota) but keeps renewing, the take-over waits until the user stops it with Ctrl-C.
 - A take-over abandoned after the holder saw it still leaves the old holder read-only; it has to be mounted again to write.
-- After a crash, mounting again on the same Mac is read-only until the old lease expires; `--take-over` waits for that, up to 2 minutes.
+- After a crash, mounting again on the same Mac is read-only until the old lease expires; `--take-over` waits for that, up to 2 minutes. The launchd agent keeps its holder ID across restarts, so it gets its lease back at once (ADR-0012).
 - A device that lost the lease while offline keeps its Pending changes in RAM but can't Commit them. Its mount turns read-only, and `slashfs status` and unmount say why.
 - A mount that is read-only from the start is mounted `rdonly`, so macOS refuses writes with `EROFS` at once. A mount that hands its lease over stays mounted read-write as far as macOS knows; the server answers every change with `NFS3ERR_ROFS`.
 - A read-only mount stays read-only and keeps the Head it started from, even after the lease frees up. Remounting picks up later Commits and the lease.
