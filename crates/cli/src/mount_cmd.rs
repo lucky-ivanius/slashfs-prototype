@@ -17,6 +17,11 @@
 //! the lease over and waits until it has Committed what it had Pending. While mounted, a
 //! [`LeaseKeeper`] renews the lease, and hands it over if another Mac asks; this mount is
 //! read-only from then on. Unmounting lets go of the lease.
+//!
+//! The launchd agent mounts through [`mount_for_agent`] (issue #13): it opens the Drive by
+//! ID, clears a mount left by a killed server, keeps its lease holder across restarts
+//! (ADR-0012), and on launchd's SIGTERM unmounts even with files open and gives up on what
+//! is Pending after [`QUIT_DEADLINE`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,15 +30,16 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use slashfs_core::lease::{
-    self, LeaseClaim, LeaseConfig, LeaseEvent, LeaseKeeper, LeaseStatus, LeaseStore,
+    self, LeaseClaim, LeaseConfig, LeaseEvent, LeaseHolder, LeaseKeeper, LeaseStatus, LeaseStore,
 };
 use slashfs_core::storage::zero_g::ZeroGStorage;
 use slashfs_core::view::{DriveView, ReaderConfig, pending_cap, read_cache_capacity};
-use slashfs_core::{CommitConfig, Committer, Drive, HeadStore};
+use slashfs_core::{CommitConfig, Committer, HeadStore, Storage};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount::{self, Mounted};
 
-use crate::drives::{self, DriveLease, RelayerDirectory};
+use crate::agent::QUIT_DEADLINE;
+use crate::drives::{self, DriveLease, NamedDrive, RelayerDirectory};
 use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes, human_duration};
 use crate::storage_backend::{self, Access, Network};
@@ -86,13 +92,146 @@ pub fn mount(
 
     let (directory, keys) = drives::signed_in(network)?;
     let target = drives::open(&directory, &keys, name)?;
-    let tag = drive_tag(&target.drive);
     // Two mounts of one Drive would be two writers racing for its Head. `serve` checks
     // again, in case one starts in the meantime.
-    if let Ok(Some(_)) = status::query(&status::socket_path(&tag)) {
+    if is_mounted_here(&target.drive.id) {
         bail!("Drive {name:?} is already mounted on this Mac; see `slashfs status`");
     }
+    let lease = DriveLease::new(Arc::new(directory), target.drive.id);
+    run(
+        &target,
+        &mountpoint,
+        network,
+        lease,
+        &Runner::Terminal { take_over },
+    )
+}
 
+/// Mounts `target` at `~/slashfs/<Drive name>` for the launchd agent (issue #13), and
+/// serves it as [`mount`] does, with these differences:
+///
+/// - If the Drive is already mounted and served on this Mac, this does nothing.
+/// - A mount of the Drive left behind by a server that stopped is force-unmounted first.
+/// - The Writer Lease is claimed as `holder`, which the agent keeps across restarts.
+/// - On SIGTERM (logout, shutdown, or `slashfs agent uninstall`) the Drive is unmounted
+///   even if files are open, and what is Pending has [`QUIT_DEADLINE`] to be Committed.
+///   `record` hears how much was Pending when the mount began to quit, and whether it was
+///   all Committed.
+///
+/// # Errors
+///
+/// As [`mount`]. Changes given up on when quitting are a [`ChangesLost`] error.
+pub fn mount_for_agent(
+    directory: RelayerDirectory,
+    target: &NamedDrive,
+    network: Network,
+    holder: LeaseHolder,
+    record: &dyn QuitRecord,
+) -> Result<()> {
+    let name = &target.name;
+    let tag = drive_tag(&target.drive.id);
+    match status::query(&status::socket_path(&tag)) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            eprintln!("slashfs: Drive {name:?} is already mounted on this Mac; leaving it be.");
+            return Ok(());
+        }
+        Err(e) => return Err(e.context(format!("checking whether Drive {name:?} is mounted"))),
+    }
+    let mountpoint = default_mountpoint(name)?;
+    clear_dead_mount(&mountpoint, &tag, name)?;
+    let mountpoint = prepare_mountpoint(&mountpoint)?;
+    let lease = DriveLease::with_holder(Arc::new(directory), target.drive.id, holder);
+    run(
+        target,
+        &mountpoint,
+        network,
+        lease,
+        &Runner::Agent { record },
+    )
+}
+
+/// Who runs a mount, which decides how it quits.
+enum Runner<'a> {
+    /// Someone at a terminal, with `slashfs mount`.
+    Terminal {
+        /// Whether to take the Writer Lease over from the Mac holding it.
+        take_over: bool,
+    },
+    /// The launchd agent.
+    Agent {
+        /// Hears how much is Pending when the mount quits.
+        record: &'a dyn QuitRecord,
+    },
+}
+
+impl Runner<'_> {
+    fn take_over(&self) -> bool {
+        matches!(self, Self::Terminal { take_over: true })
+    }
+
+    fn record(&self) -> Option<&dyn QuitRecord> {
+        match self {
+            Self::Terminal { .. } => None,
+            Self::Agent { record } => Some(*record),
+        }
+    }
+}
+
+/// Remembers, outside the process, that a mount began to quit with changes still to
+/// Commit, so that if it is killed before they land, the next run can say they were lost.
+pub trait QuitRecord: Sync {
+    /// The mount began to quit with `pending_bytes` of file content still Pending (0 when
+    /// only names or folders changed).
+    fn quitting(&self, pending_bytes: u64);
+    /// Everything was Committed after all.
+    fn committed(&self);
+}
+
+/// Saved changes a quitting mount gave up on: they could not be Committed in time, or at
+/// all.
+#[derive(Debug, thiserror::Error)]
+#[error("{} could not be Committed ({why}), so they are lost", lost_changes(*pending_bytes))]
+pub struct ChangesLost {
+    /// The Pending bytes of file content given up on.
+    pub pending_bytes: u64,
+    /// Why they could not be Committed.
+    pub why: String,
+}
+
+/// A mount the launchd agent runs was stopped by SIGTERM, not unmounted by the user. It
+/// may wrap a [`ChangesLost`].
+#[derive(Debug, thiserror::Error)]
+#[error("stopped by SIGTERM")]
+pub struct Terminated;
+
+/// How [`ChangesLost`] names `pending_bytes` of changes.
+pub fn lost_changes(pending_bytes: u64) -> String {
+    match pending_bytes {
+        0 => "changes to file names or folders".to_string(),
+        n => format!("{} of saved changes", human_bytes(n)),
+    }
+}
+
+/// Whether Drive `drive_id` is mounted and served on this Mac now.
+pub fn is_mounted_here(drive_id: &[u8; 32]) -> bool {
+    matches!(
+        status::query(&status::socket_path(&drive_tag(drive_id))),
+        Ok(Some(_))
+    )
+}
+
+/// Mounts `target` at `mountpoint`, which [`prepare_mountpoint`] checked, and serves it
+/// with `lease` until it is unmounted.
+fn run(
+    target: &NamedDrive,
+    mountpoint: &Path,
+    network: Network,
+    lease: DriveLease<RelayerDirectory>,
+    runner: &Runner<'_>,
+) -> Result<()> {
+    let name = &target.name;
+    let tag = drive_tag(&target.drive.id);
     raise_open_file_limit();
     let store = storage_backend::connect(network, Access::Write)?;
     let ram = total_ram()?;
@@ -103,8 +242,8 @@ pub fn mount(
     };
 
     // Claimed last before mounting, so the Head it reads is the one the mount starts from.
-    let lease = Arc::new(DriveLease::new(Arc::new(directory), target.drive.id));
-    let claim = claim_writer_lease(lease.as_ref(), name, take_over)?;
+    let lease = Arc::new(lease);
+    let claim = claim_writer_lease(lease.as_ref(), name, runner.take_over())?;
     let writable = matches!(claim.status, LeaseStatus::Held { .. });
     let view = Arc::new(DriveView::new(
         Arc::new(store),
@@ -143,12 +282,23 @@ pub fn mount(
             return Err(e).context("starting the NFS server runtime");
         }
     };
-    let served = runtime.block_on(serve(&view, &committer, name, &tag, &mountpoint, !writable));
-    // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
+    let mounted = Mount {
+        name,
+        tag: &tag,
+        mountpoint,
+        read_only: !writable,
+    };
+    let served = runtime.block_on(serve(&view, &committer, &mounted, runner));
+    // After a failure, stop the Committer before the runtime goes (a SIGTERM that let
+    // everything be Committed is not one). A WRITE may be waiting
     // for room in a full Pending buffer; dropping the runtime waits for it, and nothing
     // would ever make room. Stopping fails that write. Dropping the Committer does not
     // wait for a Commit in flight.
-    let committer = if served.is_ok() {
+    let committer = if served
+        .as_ref()
+        .err()
+        .is_none_or(|e| e.root_cause().is::<Terminated>())
+    {
         Some(committer)
     } else {
         drop(committer);
@@ -256,19 +406,35 @@ fn report_lease(name: &str) -> impl Fn(LeaseEvent) + Send + 'static {
     }
 }
 
-/// Serves the Drive, mounts it (read-only if `read_only`), and waits until it is
-/// unmounted, then until nothing is Pending. `tag` names its NFS export and its status
-/// socket.
+/// A Drive being mounted: its name, its export tag (which also names its status socket),
+/// where it goes, and whether it is read-only.
+struct Mount<'a> {
+    name: &'a str,
+    tag: &'a str,
+    mountpoint: &'a Path,
+    read_only: bool,
+}
+
+/// Serves the Drive, mounts it, and waits until it is unmounted, then until nothing is
+/// Pending.
 async fn serve(
     view: &Arc<DriveView<ZeroGStorage>>,
     committer: &Committer<ZeroGStorage>,
-    name: &str,
-    tag: &str,
-    mountpoint: &Path,
-    read_only: bool,
+    drive: &Mount<'_>,
+    runner: &Runner<'_>,
 ) -> Result<()> {
+    let Mount {
+        name,
+        tag,
+        mountpoint,
+        read_only,
+    } = *drive;
     let export = mount::export_name(tag);
     let source = mount::source(&export);
+    // Before mounting: a SIGTERM that killed the process once the Drive is mounted would
+    // leave a hard mount on a dead server.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("listening for SIGTERM")?;
     let _status = status::serve(status::socket_path(tag), {
         let view = Arc::clone(view);
         let name = name.to_string();
@@ -287,27 +453,40 @@ async fn serve(
         server.abort();
         return Err(e).with_context(|| format!("mounting the Drive at {}", mountpoint.display()));
     }
+    let how_to_unmount = match runner {
+        Runner::Terminal { .. } => "Unmount with `slashfs unmount` or Ctrl-C.",
+        Runner::Agent { .. } => "Unmount with `slashfs unmount` or Eject in Finder.",
+    };
     if read_only {
         eprintln!(
-            "slashfs: mounted Drive {name:?} read-only at {}. Unmount with `slashfs unmount` \
-             or Ctrl-C.",
+            "slashfs: mounted Drive {name:?} read-only at {}. {how_to_unmount}",
             mountpoint.display()
         );
     } else {
         eprintln!(
             "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few \
-             seconds after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
+             seconds after the last change. {how_to_unmount}",
             mountpoint.display()
         );
     }
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("listening for SIGTERM")?;
+    // launchd's SIGTERM (logout, shutdown) comes with a time limit; Ctrl-C does not.
+    let agent = matches!(runner, Runner::Agent { .. });
+    let mut deadline = None;
     let mut poll = tokio::time::interval(MOUNT_POLL);
     let served = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => try_unmount(mountpoint).await,
-            _ = sigterm.recv() => try_unmount(mountpoint).await,
+            _ = tokio::signal::ctrl_c() => try_unmount(mountpoint, false).await,
+            _ = sigterm.recv() => {
+                if agent {
+                    deadline.get_or_insert_with(|| Instant::now() + QUIT_DEADLINE);
+                    // Before unmounting: launchd may kill the mount while it unmounts.
+                    note_quitting(runner.record(), view);
+                }
+                // launchd kills the agent soon after, which would leave a hard mount on a
+                // dead server, so the agent unmounts even with files open.
+                try_unmount(mountpoint, agent).await;
+            }
             _ = poll.tick() => {
                 let still = mount::mounted_at(mountpoint).context("reading the mount table")?;
                 if still.is_none_or(|m| m.source != source) {
@@ -329,19 +508,47 @@ async fn serve(
         }
     };
     // Whatever stopped the mount, what was saved still goes to 0G.
-    let drained = drain(view, committer).await;
+    let mut quit = Quit {
+        record: runner.record(),
+        deadline,
+        sigterm: agent.then_some(&mut sigterm),
+    };
+    let drained = drain(view, committer, &mut quit).await;
     if drained.is_ok() {
         // Keep answering a little longer, so a waiting `slashfs unmount` sees that
         // nothing is Pending before the status socket goes.
         tokio::time::sleep(DRAIN_POLL * 3).await;
     }
-    served.and(drained)
+    // A SIGTERM ends an agent's run with an error, which launchd restarts after a stray
+    // `kill`.
+    match served.and(drained) {
+        Ok(()) if quit.deadline.is_some() => Err(Terminated.into()),
+        Err(e) if quit.deadline.is_some() => Err(e.context(Terminated)),
+        quitted => quitted,
+    }
+}
+
+/// How a mount quits once it is unmounted.
+struct Quit<'a> {
+    /// Hears how much was Pending when the mount began to quit, and whether it landed.
+    record: Option<&'a dyn QuitRecord>,
+    /// When to give up on what is still Pending, once launchd has asked the mount to quit.
+    deadline: Option<Instant>,
+    /// launchd's SIGTERM, which sets the deadline if it comes while Committing. `None`
+    /// when no deadline applies.
+    sigterm: Option<&'a mut tokio::signal::unix::Signal>,
 }
 
 /// Commits everything still Pending, and waits for it (SPEC §5.5: unmount and quit wait
-/// until nothing is Pending). Ctrl-C gives up, losing what is Pending.
-async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorage>) -> Result<()> {
+/// until nothing is Pending). Ctrl-C gives up, losing what is Pending, and so does
+/// running past `quit`'s deadline.
+async fn drain<S: Storage + Send + Sync + 'static>(
+    view: &DriveView<S>,
+    committer: &Committer<S>,
+    quit: &mut Quit<'_>,
+) -> Result<()> {
     committer.drain();
+    note_quitting(quit.record, view);
     let mut poll = tokio::time::interval(DRAIN_POLL);
     let mut noted: Option<Instant> = None;
     loop {
@@ -350,14 +557,35 @@ async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorag
             if noted.is_some() {
                 eprintln!("slashfs: everything saved is Committed.");
             }
+            // Also clears a note taken at SIGTERM for changes that landed since.
+            if let Some(record) = quit.record {
+                record.committed();
+            }
             return Ok(());
         }
         let at_risk = human_bytes(status.pending_bytes);
-        if status.blocked {
-            let why = status
-                .last_error
-                .unwrap_or_else(|| "another Commit moved the Drive's Head".to_string());
-            bail!("{at_risk} of saved changes could not be Committed ({why}), so they are lost");
+        let gave_up = if status.blocked {
+            Some(
+                status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "another Commit moved the Drive's Head".to_string()),
+            )
+        } else if quit.deadline.is_some_and(|at| Instant::now() >= at) {
+            let out_of_time = "there was no time left to finish";
+            Some(match &status.last_error {
+                Some(e) => format!("{out_of_time}; the last try failed: {e}"),
+                None => out_of_time.to_string(),
+            })
+        } else {
+            None
+        };
+        if let Some(why) = gave_up {
+            return Err(ChangesLost {
+                pending_bytes: status.pending_bytes,
+                why,
+            }
+            .into());
         }
         if noted.is_none_or(|at| at.elapsed() >= DRAIN_NOTE) {
             let why = status
@@ -370,8 +598,17 @@ async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorag
             );
             noted = Some(Instant::now());
         }
+        let sigterm = async {
+            match quit.sigterm.as_deref_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = poll.tick() => {}
+            _ = sigterm => {
+                quit.deadline.get_or_insert_with(|| Instant::now() + QUIT_DEADLINE);
+            }
             _ = tokio::signal::ctrl_c() => {
                 bail!("quit with {at_risk} of saved changes not Committed; they are lost");
             }
@@ -379,12 +616,33 @@ async fn drain(view: &DriveView<ZeroGStorage>, committer: &Committer<ZeroGStorag
     }
 }
 
+/// Tells `record` how much `view` has Pending as the mount quits, if anything is.
+fn note_quitting<S: Storage + Send + Sync + 'static>(
+    record: Option<&dyn QuitRecord>,
+    view: &DriveView<S>,
+) {
+    let status = view.status();
+    if let Some(record) = record
+        && (status.pending || status.committing)
+    {
+        record.quitting(status.pending_bytes);
+    }
+}
+
 /// Unmounts on Ctrl-C or SIGTERM. If files are open the unmount fails, so the server
-/// keeps serving and the user is told how to finish.
-async fn try_unmount(mountpoint: &Path) {
+/// keeps serving and the user is told how to finish, unless `force`, which then unmounts
+/// anyway: reads of open files fail from then on.
+async fn try_unmount(mountpoint: &Path, force: bool) {
     let path = mountpoint.to_path_buf();
     // `umount` waits on this server, so it must not block the runtime's threads.
-    let result = tokio::task::spawn_blocking(move || mount::unmount(&path, false)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let gentle = mount::unmount(&path, false);
+        match gentle {
+            Err(_) if force => unmount_patiently(&path, true),
+            other => other,
+        }
+    })
+    .await;
     match result {
         Ok(Ok(())) => {} // The next mount-table poll sees it go and returns.
         Ok(Err(e)) => eprintln!(
@@ -394,6 +652,32 @@ async fn try_unmount(mountpoint: &Path) {
         ),
         Err(e) => eprintln!("slashfs: could not unmount: {e}"),
     }
+}
+
+/// Force-unmounts the Drive with export tag `tag` from `mountpoint` if it is still
+/// mounted there from a server that stopped, as one killed while serving leaves it. Its
+/// calls hang (the mount is `hard`) until then. Call it only once no server answers on
+/// the Drive's status socket.
+///
+/// # Errors
+///
+/// Returns an error if the mount table can't be read or the unmount fails.
+fn clear_dead_mount(mountpoint: &Path, tag: &str, name: &str) -> Result<()> {
+    let wanted = resolve_mountpoint(mountpoint)?;
+    let Some(left) = mount::mounted_at(&wanted).context("reading the mount table")? else {
+        return Ok(());
+    };
+    // Anything else mounted there is for `prepare_mountpoint` to refuse.
+    if mount::drive_tag_of(&left.source) != Some(tag) {
+        return Ok(());
+    }
+    eprintln!(
+        "slashfs: Drive {name:?} is still mounted at {} from a server that stopped; \
+         unmounting it first.",
+        mountpoint.display()
+    );
+    unmount_patiently(&wanted, true)
+        .with_context(|| format!("force-unmounting {}", mountpoint.display()))
 }
 
 /// Unmounts the Drive at `mountpoint`, or every mounted Drive when it is `None`.
@@ -527,12 +811,16 @@ fn unmount_patiently(mountpoint: &Path, force: bool) -> std::io::Result<()> {
 /// A short, non-secret name for a Drive's NFS export: the first 4 bytes of its Drive ID,
 /// in hex. The Drive ID is already public in every Pack's 0G tag (SPEC §8), while its name
 /// is not.
-fn drive_tag(drive: &Drive) -> String {
-    drive.id[..4].iter().map(|b| format!("{b:02x}")).collect()
+pub fn drive_tag(drive_id: &[u8; 32]) -> String {
+    drive_id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `~/slashfs/<Drive name>`; `/Volumes` would need root (SPEC §10).
-fn default_mountpoint(name: &str) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
+pub fn default_mountpoint(name: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set; pass a mountpoint")?;
     Ok(PathBuf::from(home).join("slashfs").join(name))
 }
@@ -633,7 +921,153 @@ fn total_ram() -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use slashfs_core::Drive;
+    use slashfs_core::storage::fake::FakeStorage;
+    use slashfs_core::view::ROOT;
+
     use super::*;
+
+    /// The Relayer, moving the Head whenever it is asked.
+    struct Heads;
+
+    impl HeadStore for Heads {
+        fn move_head(
+            &self,
+            _drive_id: &[u8; 32],
+            _expected: Option<slashfs_core::Head>,
+            _head: slashfs_core::Head,
+        ) -> slashfs_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The fake 0G, reachable or not at all.
+    struct FlakyStorage {
+        inner: FakeStorage,
+        reachable: bool,
+    }
+
+    impl Storage for FlakyStorage {
+        fn commit(
+            &self,
+            drive_id: &[u8; 32],
+            packs: &[slashfs_core::pack::Pack],
+        ) -> slashfs_core::Result<Vec<slashfs_core::storage::TxSeq>> {
+            if !self.reachable {
+                return Err(slashfs_core::Error::Storage("the network is down".into()));
+            }
+            self.inner.commit(drive_id, packs)
+        }
+
+        fn read_range(
+            &self,
+            tx_seq: slashfs_core::storage::TxSeq,
+            offset: u64,
+            length: u64,
+        ) -> slashfs_core::Result<Vec<u8>> {
+            self.inner.read_range(tx_seq, offset, length)
+        }
+    }
+
+    /// What a [`QuitRecord`] was told, in order.
+    #[derive(Default)]
+    struct QuitLog(Mutex<Vec<String>>);
+
+    impl QuitRecord for QuitLog {
+        fn quitting(&self, pending_bytes: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("quitting {pending_bytes}"));
+        }
+
+        fn committed(&self) {
+            self.0.lock().unwrap().push("committed".to_string());
+        }
+    }
+
+    /// A mount with `hello` saved in a file and not Committed yet.
+    fn mount_with_hello_pending(
+        reachable: bool,
+    ) -> (Arc<DriveView<FlakyStorage>>, Committer<FlakyStorage>) {
+        let store = FlakyStorage {
+            inner: FakeStorage::new(),
+            reachable,
+        };
+        let view = Arc::new(DriveView::new(
+            Arc::new(store),
+            &Drive::generate(),
+            None,
+            ReaderConfig::default(),
+        ));
+        let file = view.create_file(ROOT, "a.txt", false).unwrap();
+        view.write(file.id, 0, b"hello").unwrap();
+        let quick = CommitConfig {
+            idle: Duration::from_millis(10),
+            retry: Duration::from_millis(10),
+            max_retry: Duration::from_millis(10),
+            ..CommitConfig::default()
+        };
+        let committer = Committer::start(Arc::clone(&view), Arc::new(Heads), quick).unwrap();
+        (view, committer)
+    }
+
+    #[tokio::test]
+    async fn a_quit_that_runs_out_of_time_gives_up_and_leaves_the_record() {
+        let (view, committer) = mount_with_hello_pending(false);
+        let told = QuitLog::default();
+        let mut quit = Quit {
+            record: Some(&told),
+            deadline: Some(Instant::now() + Duration::from_millis(300)),
+            sigterm: None,
+        };
+
+        let err = drain(&view, &committer, &mut quit).await.unwrap_err();
+
+        let lost = err.downcast_ref::<ChangesLost>().expect("a ChangesLost");
+        assert_eq!(lost.pending_bytes, 5);
+        assert!(lost.why.contains("the network is down"), "{}", lost.why);
+        assert_eq!(*told.0.lock().unwrap(), ["quitting 5"]);
+    }
+
+    #[tokio::test]
+    async fn a_quit_that_commits_in_time_clears_the_record() {
+        let (view, committer) = mount_with_hello_pending(true);
+        let told = QuitLog::default();
+        let mut quit = Quit {
+            record: Some(&told),
+            deadline: Some(Instant::now() + Duration::from_secs(10)),
+            sigterm: None,
+        };
+
+        drain(&view, &committer, &mut quit).await.unwrap();
+
+        assert_eq!(*told.0.lock().unwrap(), ["quitting 5", "committed"]);
+        assert!(!view.status().pending);
+    }
+
+    #[tokio::test]
+    async fn a_quit_with_nothing_pending_notes_no_loss() {
+        let (view, committer) = mount_with_hello_pending(true);
+        let mut first = Quit {
+            record: None,
+            deadline: None,
+            sigterm: None,
+        };
+        drain(&view, &committer, &mut first).await.unwrap();
+        let told = QuitLog::default();
+        let mut quit = Quit {
+            record: Some(&told),
+            deadline: None,
+            sigterm: None,
+        };
+
+        drain(&view, &committer, &mut quit).await.unwrap();
+
+        assert_eq!(*told.0.lock().unwrap(), ["committed"]);
+    }
 
     #[test]
     fn a_missing_mountpoint_is_created() {
