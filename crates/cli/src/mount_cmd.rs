@@ -199,6 +199,12 @@ pub struct ChangesLost {
     pub why: String,
 }
 
+/// A mount the launchd agent runs was stopped by SIGTERM, not unmounted by the user. It
+/// may wrap a [`ChangesLost`].
+#[derive(Debug, thiserror::Error)]
+#[error("stopped by SIGTERM")]
+pub struct Terminated;
+
 /// How [`ChangesLost`] names `pending_bytes` of changes.
 pub fn lost_changes(pending_bytes: u64) -> String {
     match pending_bytes {
@@ -283,11 +289,16 @@ fn run(
         read_only: !writable,
     };
     let served = runtime.block_on(serve(&view, &committer, &mounted, runner));
-    // After a failure, stop the Committer before the runtime goes. A WRITE may be waiting
+    // After a failure, stop the Committer before the runtime goes (a SIGTERM that let
+    // everything be Committed is not one). A WRITE may be waiting
     // for room in a full Pending buffer; dropping the runtime waits for it, and nothing
     // would ever make room. Stopping fails that write. Dropping the Committer does not
     // wait for a Commit in flight.
-    let committer = if served.is_ok() {
+    let committer = if served
+        .as_ref()
+        .err()
+        .is_none_or(|e| e.root_cause().is::<Terminated>())
+    {
         Some(committer)
     } else {
         drop(committer);
@@ -420,6 +431,10 @@ async fn serve(
     } = *drive;
     let export = mount::export_name(tag);
     let source = mount::source(&export);
+    // Before mounting: a SIGTERM that killed the process once the Drive is mounted would
+    // leave a hard mount on a dead server.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("listening for SIGTERM")?;
     let _status = status::serve(status::socket_path(tag), {
         let view = Arc::clone(view);
         let name = name.to_string();
@@ -455,8 +470,6 @@ async fn serve(
         );
     }
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("listening for SIGTERM")?;
     // launchd's SIGTERM (logout, shutdown) comes with a time limit; Ctrl-C does not.
     let agent = matches!(runner, Runner::Agent { .. });
     let mut deadline = None;
@@ -506,7 +519,13 @@ async fn serve(
         // nothing is Pending before the status socket goes.
         tokio::time::sleep(DRAIN_POLL * 3).await;
     }
-    served.and(drained)
+    // A SIGTERM ends an agent's run with an error, which launchd restarts after a stray
+    // `kill`.
+    match served.and(drained) {
+        Ok(()) if quit.deadline.is_some() => Err(Terminated.into()),
+        Err(e) if quit.deadline.is_some() => Err(e.context(Terminated)),
+        quitted => quitted,
+    }
 }
 
 /// How a mount quits once it is unmounted.

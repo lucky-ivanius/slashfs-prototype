@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use slashfs_core::lease::LeaseHolder;
 
 use crate::drives;
-use crate::mount_cmd::{self, ChangesLost, QuitRecord};
+use crate::mount_cmd::{self, ChangesLost, QuitRecord, Terminated};
 use crate::sign_in::ERR_SEC_ITEM_NOT_FOUND;
 use crate::storage_backend::{CLERK_CLIENT_ID_ENV, CLERK_ISSUER_ENV, Network, RELAYER_URL_ENV};
 
@@ -488,11 +488,12 @@ pub fn uninstall(
     labels.sort();
     let remove = |label: &str| -> Result<Removed> {
         launchd.bootout(label)?;
-        let path = dir.join(format!("{label}.plist"));
-        std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
         holders.forget(label)?;
         // Read after the job has quit: it is there if its last Commit did not land.
         let lost = PendingRecord::in_dir(state, label).take()?;
+        // Last: the job file is how the next uninstall finds what is left if this fails.
+        let path = dir.join(format!("{label}.plist"));
+        std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
         Ok(Removed {
             label: label.to_string(),
             lost,
@@ -583,9 +584,9 @@ pub fn cmd_uninstall() -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error, so launchd starts it again, if the Drive can't be mounted or its
-/// server fails. Changes that could not be Committed when it quit are told to the user
-/// instead, since the Drive was unmounted on purpose.
+/// Returns an error, so launchd starts it again, if the Drive can't be mounted, its
+/// server fails, or a SIGTERM stopped it. Changes that could not be Committed after the
+/// Drive was unmounted on purpose are told to the user instead.
 pub fn cmd_run(drive_id: &str, network: Network) -> Result<()> {
     let drive_id = parse_drive_id(drive_id)?;
     let label = label(&drive_id);
@@ -598,16 +599,26 @@ pub fn cmd_run(drive_id: &str, network: Network) -> Result<()> {
         Err(e) => eprintln!("slashfs: {e:#}"),
     }
     let holder = KeychainHolders.holder(&label)?;
-    let mounted = mount_cmd::mount_for_agent(directory, &target, network, holder, &record);
-    if let Err(e) = &mounted
-        && let Some(lost) = e.downcast_ref::<ChangesLost>()
-    {
-        warn(&format!("Drive {:?}: {lost}.", target.name));
-        // The Drive was unmounted on purpose, so launchd must not mount it again before
-        // the next login: what failed was its last Commit, not the mount.
+    let Err(e) = mount_cmd::mount_for_agent(directory, &target, network, holder, &record) else {
         return Ok(());
+    };
+    // A SIGTERM ends the run with an error, so launchd starts it again if it came from a
+    // stray `kill`. At logout, shutdown or uninstall launchd starts nothing.
+    let terminated = e.downcast_ref::<Terminated>().is_some();
+    if let Some(lost) = e.downcast_ref::<ChangesLost>() {
+        warn(&format!("Drive {:?}: {lost}.", target.name));
+        if !terminated {
+            // Told now, so the next start need not tell it again. A notification at
+            // logout may never show, so a SIGTERM run keeps its record.
+            if let Err(e) = record.delete() {
+                eprintln!("slashfs: {e:#}");
+            }
+            // The Drive was unmounted on purpose, so launchd must not mount it again
+            // before the next login: what failed was its last Commit, not the mount.
+            return Ok(());
+        }
     }
-    mounted
+    Err(e)
 }
 
 /// What the agent tells the user at its next start when its last run quit before
@@ -960,6 +971,41 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["com.slashfs.agent.12121212.plist"]);
+    }
+
+    /// Holder IDs the Keychain will not delete, as when it is locked.
+    struct LockedHolders;
+
+    impl HolderStore for LockedHolders {
+        fn holder(&self, _label: &str) -> Result<LeaseHolder> {
+            Ok(LeaseHolder::generate())
+        }
+
+        fn forget(&self, _label: &str) -> Result<()> {
+            bail!("the Keychain is locked")
+        }
+    }
+
+    #[test]
+    fn an_uninstall_that_cannot_forget_the_holder_keeps_the_job_file_to_try_again() {
+        let (dir, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let launchd = FakeLaunchd::default();
+        let path = install(dir.path(), &launchd, &job()).unwrap();
+
+        let err = uninstall(dir.path(), state.path(), &launchd, &LockedHolders).unwrap_err();
+
+        assert!(format!("{err:#}").contains("locked"), "{err:#}");
+        // The next uninstall finds the job by its file, and removes what is left.
+        assert!(path.exists());
+        let removed = uninstall(
+            dir.path(),
+            state.path(),
+            &launchd,
+            &MemoryHolders::default(),
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!path.exists());
     }
 
     #[test]
