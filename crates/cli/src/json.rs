@@ -31,8 +31,6 @@ pub enum ErrorCode {
     JsonUnsupported,
     /// `login` gave up: nobody finished signing in in the browser in time.
     SignInTimedOut,
-    /// The account signing in is not on the invite list.
-    NotInvited,
     /// Any failure with no code of its own. The message says what went wrong.
     Other,
 }

@@ -128,38 +128,6 @@ fn as_recorded(stream: &str, url: &url::Url, recording: &str) -> String {
     )
 }
 
-/// Comes back from the browser to the sign-in at `url`, with `query` and the sign-in's
-/// state.
-fn come_back(url: &url::Url, query: &str) {
-    let callback = format!(
-        "{}?{query}&state={}",
-        query_param(url, "redirect_uri"),
-        query_param(url, "state")
-    );
-    let page = reqwest::blocking::get(callback).unwrap();
-    assert!(page.status().is_success(), "{}", page.status());
-}
-
-#[test]
-fn login_with_json_for_an_account_that_is_not_invited_ends_with_its_own_error() {
-    let recording = include_str!("../../../fixtures/cli-json/login-not-invited.jsonl");
-    let mut login = Login::start(&["--json", "login"]);
-    let first = login.next_line();
-    let url = sign_in_url(&first);
-
-    // What Clerk's restricted sign-up mode says when someone without an invite signs up.
-    come_back(
-        &url,
-        "error=sign_up_mode_restricted&error_description=New+sign-ups+are+currently+restricted.",
-    );
-
-    let opened = login.opened();
-    let (rest, status) = login.finish();
-    assert_eq!(status.code(), Some(1));
-    assert_eq!(as_recorded(&(first + &rest), &url, recording), recording);
-    assert_eq!(opened, None, "slashfs opened a browser itself");
-}
-
 #[test]
 fn a_killed_login_with_json_leaves_nothing_listening() {
     let recording = include_str!("../../../fixtures/cli-json/login-cancelled.jsonl");

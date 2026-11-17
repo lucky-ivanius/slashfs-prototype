@@ -52,24 +52,18 @@ struct AppModelSignInTests {
         #expect(model.signIn == .signedIn)
     }
 
-    @Test(arguments: [
-        (Recording.loginTimedOut, SignInFailure.timedOut),
-        (.loginNotInvited, .notInvited),
-    ])
-    func aSignInThatFailsSaysWhyAndStaysInTheBackground(
-        recording: Recording, failure: SignInFailure
-    ) async throws {
-        try fake.replay(recording, then: .exit(1))
+    @Test func aSignInThatTimesOutSaysSoAndStaysInTheBackground() async throws {
+        try fake.replay(.loginTimedOut, then: .exit(1))
 
         await model.signInWithBrowser()
 
-        #expect(model.signIn == .failed(failure))
+        #expect(model.signIn == .failed(.timedOut))
         #expect(desktop.openedURLs == [Self.recordedURL])
         #expect(desktop.timesBroughtToFront == 0)
     }
 
     @Test func aFailedSignInCanBeTriedAgain() async throws {
-        try fake.replay(.loginNotInvited, then: .exit(1))
+        try fake.replay(.loginTimedOut, then: .exit(1))
         await model.signInWithBrowser()
 
         try fake.replay(.loginSignedIn)
@@ -97,7 +91,7 @@ struct AppModelSignInTests {
 
     @Test(arguments: [
         (SignInState.notRead, false), (.signedOut, true), (.openingBrowser, false),
-        (.waitingForBrowser, false), (.signedIn, false), (.failed(.notInvited), true),
+        (.waitingForBrowser, false), (.signedIn, false), (.failed(.timedOut), true),
     ])
     func onlyASignedOutMacOrAFailedSignInNeedsSignIn(state: SignInState, needsSignIn: Bool) {
         #expect(state.needsSignIn == needsSignIn)

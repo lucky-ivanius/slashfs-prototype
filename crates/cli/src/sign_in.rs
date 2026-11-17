@@ -125,6 +125,10 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 
 /// Signs in through the browser and stores the session.
 ///
+/// Clerk turns away an account that isn't invited on its own sign-in page ("New sign-ups
+/// are currently restricted") and never redirects back, so to `login` that is a sign-in
+/// nobody finished, which ends when `timeout` passes.
+///
 /// `open` is handed the sign-in URL; it should show it to the user. The sign-in listens on
 /// its loopback callback until the browser comes back or `timeout` passes, and stops
 /// listening when it returns.
@@ -170,16 +174,8 @@ pub fn login(
                 .map(|(_, v)| v.as_str())
         };
         if let Some(error) = param("error") {
-            let description = param("error_description");
-            if is_not_invited(error, description) {
-                return Err(CodedError::new(
-                    ErrorCode::NotInvited,
-                    "this account is not on the slashfs invite list; sign in with the account \
-                     your invite was sent to",
-                )
-                .into());
-            }
-            bail!("sign-in did not complete: {}", description.unwrap_or(error));
+            let detail = param("error_description").unwrap_or(error);
+            bail!("sign-in did not complete: {detail}");
         }
         if param("state") != Some(state.as_str()) {
             bail!("the sign-in redirect does not belong to this login; run `slashfs login` again");
@@ -247,22 +243,6 @@ pub fn session_json(
     let signed_in = is_signed_in(app, store)?;
     events.result(json::SessionResult { signed_in });
     Ok(())
-}
-
-/// The error codes of Clerk's sign-up restrictions, which turn away an account that isn't
-/// invited: restricted sign-up mode, waitlist mode, and the allowlist.
-const NOT_INVITED_CODES: [&str; 3] = [
-    "sign_up_mode_restricted",
-    "sign_up_restricted_waitlist",
-    "not_allowed_access",
-];
-
-/// Whether the redirect's OAuth `error`, with its `description`, says Clerk turned the
-/// account away for not being invited.
-fn is_not_invited(error: &str, description: Option<&str>) -> bool {
-    NOT_INVITED_CODES
-        .iter()
-        .any(|code| error == *code || description.is_some_and(|d| d.contains(code)))
 }
 
 /// The access token for `app`, refreshed first if it is about to expire.
@@ -740,11 +720,6 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("The user denied access"), "{err}");
-        assert_eq!(
-            ErrorCode::of(&err),
-            ErrorCode::Other,
-            "only an uninvited account is not_invited"
-        );
         assert_eq!(store.only(), None);
     }
 

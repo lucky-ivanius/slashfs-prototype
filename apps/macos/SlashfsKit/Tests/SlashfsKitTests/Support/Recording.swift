@@ -11,7 +11,6 @@ enum Recording: String {
     case sessionSignedOut = "session-signed-out"
     case loginSignedIn = "login-signed-in"
     case loginTimedOut = "login-timed-out"
-    case loginNotInvited = "login-not-invited"
     case loginCancelled = "login-cancelled"
 
     /// `fixtures/cli-json/`, found from this file's place in the repo:

@@ -27,7 +27,6 @@ struct SignInFailedView: View {
     private var title: LocalizedStringResource {
         switch failure {
         case .timedOut: "Sign-in timed out"
-        case .notInvited: "Your account isn't on the invite list"
         case .other: "Sign-in didn't complete"
         }
     }
@@ -40,8 +39,6 @@ struct SignInFailedView: View {
                 Nobody finished signing in in the browser within 5 minutes. If your account \
                 isn't on the invite list, the sign-in page won't let you finish.
                 """)
-        case .notInvited:
-            Text("slashfs is invite-only for now. Sign in with the account your invite was sent to.")
         case .other(let error):
             // The CLI's own message, shown as it is.
             Text(verbatim: error.localizedDescription)

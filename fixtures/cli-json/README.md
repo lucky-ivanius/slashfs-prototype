@@ -20,7 +20,6 @@ Two test suites read these files:
 | `error-json-unsupported.jsonl` | `cat`, which has no `--json` output yet | `crates/cli/tests/json.rs`, running the binary |
 | `login-signed-in.jsonl` | `login`: the sign-in URL, then a sign-in that succeeds | `crates/cli/src/sign_in.rs`'s unit tests, against a fake Clerk and session store |
 | `login-timed-out.jsonl` | `login` when nobody finishes signing in within 5 minutes | `crates/cli/src/sign_in.rs`'s unit tests, with a shorter wait |
-| `login-not-invited.jsonl` | `login` for an account Clerk turns away for not being invited | `crates/cli/tests/login.rs`, running the binary |
 | `login-cancelled.jsonl` | `login` killed while it waits, as Cancel in the App does. It has no final event | `crates/cli/tests/login.rs`, running the binary |
 | `session-signed-in.jsonl` | `session` on a Mac with a session | `crates/cli/src/sign_in.rs`'s unit tests |
 | `session-signed-out.jsonl` | `session` on a Mac with none | `crates/cli/tests/json.rs`, running the binary |
