@@ -40,6 +40,7 @@ use slashfs_nfs::mount::{self, Mounted};
 
 use crate::agent::QUIT_DEADLINE;
 use crate::drives::{self, DriveLease, NamedDrive, RelayerDirectory};
+use crate::json;
 use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes, human_duration};
 use crate::storage_backend::{self, Access, Network};
@@ -773,18 +774,16 @@ fn wait_for_commits(target: &Mounted) -> Result<()> {
 ///
 /// Returns an error if the mount table cannot be read.
 pub fn status() -> Result<()> {
-    let mounted = mount::slashfs_mounts().context("reading the mount table")?;
+    let mounted = mounted_drives()?;
     if mounted.is_empty() {
         println!("No slashfs Drive is mounted.");
         return Ok(());
     }
     let now = SystemTime::now();
-    for target in mounted {
-        let report =
-            mount::drive_tag_of(&target.source).map(|tag| status::query(&status::socket_path(tag)));
+    for (target, report) in mounted {
         match report {
-            Some(Ok(Some(report))) => print!("{}", report.describe(&target.mountpoint, now)),
-            _ => println!(
+            Some(report) => print!("{}", report.describe(&target.mountpoint, now)),
+            None => println!(
                 "A Drive at {} is mounted, but its server is not answering. If it stopped, \
                  unmount it with `slashfs unmount --force {}`.",
                 target.mountpoint.display(),
@@ -793,6 +792,37 @@ pub fn status() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// [`status`] under `--json`: one `result` event listing every mounted Drive.
+///
+/// # Errors
+///
+/// Returns an error if the mount table cannot be read.
+pub fn status_json() -> Result<()> {
+    let mounted = mounted_drives()?;
+    json::result(json::StatusResult {
+        drives: mounted
+            .iter()
+            .map(|(target, report)| json::MountedDrive::new(&target.mountpoint, report.as_ref()))
+            .collect(),
+    });
+    Ok(())
+}
+
+/// Every mounted slashfs Drive, with the report its server sends, or `None` if its server
+/// does not answer.
+fn mounted_drives() -> Result<Vec<(Mounted, Option<Report>)>> {
+    let mounted = mount::slashfs_mounts().context("reading the mount table")?;
+    Ok(mounted
+        .into_iter()
+        .map(|target| {
+            // A server whose report can't be read counts as not answering.
+            let report = mount::drive_tag_of(&target.source)
+                .and_then(|tag| status::query(&status::socket_path(tag)).ok().flatten());
+            (target, report)
+        })
+        .collect())
 }
 
 /// Unmounts, retrying for up to [`UNMOUNT_PATIENCE`] in case macOS is briefly busy with

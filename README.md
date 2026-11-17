@@ -45,6 +45,7 @@ Because old manifests are never changed, every commit is a complete version of t
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
 | `crates/cli` | The `slashfs` binary, the CLI. |
 | `apps/macos` | The macOS App (SwiftUI). It wraps the CLI bundled inside it (ADR-0013). |
+| `fixtures/cli-json` | Recorded `--json` event streams, read by the CLI's tests and the App's tests. |
 | `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 

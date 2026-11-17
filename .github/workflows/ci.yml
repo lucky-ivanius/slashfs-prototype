@@ -45,6 +45,34 @@ jobs:
       - run: cargo test --locked -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
         timeout-minutes: 5
 
+  # The macOS App (ADR-0013): generates the Xcode project, builds the App with the CLI
+  # inside it, and runs the Swift tests against the recordings in fixtures/cli-json/.
+  app:
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/macos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - run: xcodebuild -version
+      - run: xcodegen generate
+      # The AGENTS.md check, with a known build folder for the step after it.
+      - run: xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64' -derivedDataPath build test
+      # The test run built the App. Check that the CLI inside it is the one Cargo just built
+      # from this checkout: re-signing keeps a binary's Mach-O UUID.
+      - name: Check the bundled CLI
+        run: |
+          app=build/Build/Products/Debug/slashfs.app
+          bundled="$(dwarfdump --uuid "$app/Contents/MacOS/slashfs" | awk '{print $2}')"
+          built="$(dwarfdump --uuid ../../target/release/slashfs | awk '{print $2}')"
+          test "$bundled" = "$built"
+          "$app/Contents/MacOS/slashfs" --json status
+          codesign --verify --strict "$app"
+
   relayer:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15

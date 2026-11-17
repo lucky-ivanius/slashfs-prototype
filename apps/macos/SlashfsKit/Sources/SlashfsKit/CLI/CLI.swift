@@ -1,0 +1,121 @@
+import Foundation
+import os
+
+/// Runs the `slashfs` CLI and reads its `--json` output. This is the only place in the App
+/// that starts a process (ADR-0013).
+///
+/// Every command runs as `slashfs --json --network <network> <arguments>`. The CLI writes
+/// one JSON event per line on stdout, ending with one `result` or `error` event. Its stderr
+/// is left to the App's own.
+public struct CLI: Sendable {
+    /// The `slashfs` binary to run.
+    public let executable: URL
+    /// The network every command works on.
+    public let network: Network
+
+    public init(executable: URL, network: Network) {
+        self.executable = executable
+        self.network = network
+    }
+
+    /// Runs the command `arguments`, waits for it to exit, and returns its `result` event,
+    /// decoded as `Value`.
+    ///
+    /// Cancelling the calling task kills the CLI's process, waits for it to exit, and then
+    /// throws `CancellationError`.
+    ///
+    /// - Throws: A ``CLIError`` if the command fails or its output can't be read, or
+    ///   `CancellationError` if the task is cancelled.
+    func result<Value: Decodable & Sendable>(
+        of arguments: [String], as _: Value.Type = Value.self
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["--json", "--network", network.rawValue] + arguments
+        process.standardInput = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+        let (exitStatuses, exited) = AsyncStream.makeStream(
+            of: Int32.self, bufferingPolicy: .bufferingNewest(1))
+        // Whether the process has exited. Once it has, its ID may be reused, so it is no
+        // longer signalled.
+        let hasExited = OSAllocatedUnfairLock(initialState: false)
+        process.terminationHandler = { process in
+            hasExited.withLock { $0 = true }
+            exited.yield(process.terminationStatus)
+            exited.finish()
+        }
+        do {
+            try process.run()
+        } catch {
+            throw CLIError.couldNotStart(error.localizedDescription)
+        }
+        // The process itself isn't Sendable, so the cancellation handler kills it by ID.
+        let processID = process.processIdentifier
+
+        let (final, exitStatus) = try await withTaskCancellationHandler {
+            let final: Event?
+            do {
+                final = try await finalEvent(in: output.fileHandleForReading)
+            } catch {
+                // Don't leave a process running whose output nobody reads.
+                kill(processID, SIGTERM, unless: hasExited)
+                for await _ in exitStatuses {}
+                throw error
+            }
+            var exitStatus: Int32 = -1
+            for await status in exitStatuses {
+                exitStatus = status
+            }
+            return (final, exitStatus)
+        } onCancel: {
+            kill(processID, SIGTERM, unless: hasExited)
+        }
+        try Task.checkCancellation()
+
+        switch final {
+        case .result(let line):
+            guard let value = try? JSONDecoder().decode(Value.self, from: line) else {
+                throw CLIError.unreadableOutput
+            }
+            return value
+        case .error(let code, let message):
+            throw CLIError.command(code: code, message: message)
+        case .other, nil:
+            throw CLIError.noFinalEvent(exitStatus: exitStatus)
+        }
+    }
+
+    /// Reads events from `output` until it closes, and returns the final one, if any.
+    private func finalEvent(in output: FileHandle) async throws -> Event? {
+        var final: Event?
+        do {
+            for try await line in output.bytes.lines {
+                let event = try Event(line: line)
+                guard event.isFinal else { continue }
+                // A command ends with exactly one final event.
+                guard final == nil else { throw CLIError.unreadableOutput }
+                final = event
+            }
+        } catch let error as CLIError {
+            throw error
+        } catch {
+            // Cancelled while waiting, or stdout couldn't be read.
+            try Task.checkCancellation()
+            throw CLIError.unreadableOutput
+        }
+        return final
+    }
+}
+
+/// Sends `signal` to process `processID`, unless `hasExited` says it has exited.
+private func kill(
+    _ processID: pid_t, _ signal: Int32, unless hasExited: OSAllocatedUnfairLock<Bool>
+) {
+    hasExited.withLock { exited in
+        if exited == false {
+            _ = Darwin.kill(processID, signal)
+        }
+    }
+}

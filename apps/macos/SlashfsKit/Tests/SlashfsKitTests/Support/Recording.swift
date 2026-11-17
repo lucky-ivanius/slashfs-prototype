@@ -1,0 +1,20 @@
+import Foundation
+
+/// A recorded event stream in `fixtures/cli-json/` at the repo root. The CLI's Rust tests
+/// compare its output with the same files.
+enum Recording: String {
+    case statusDrives = "status-drives"
+    case statusEmpty = "status-empty"
+    case errorJSONUnsupported = "error-json-unsupported"
+    case unknownVersion = "unknown-version"
+
+    /// `fixtures/cli-json/`, found from this file's place in the repo:
+    /// `apps/macos/SlashfsKit/Tests/SlashfsKitTests/Support/Recording.swift`.
+    private static let folder = (0..<7)
+        .reduce(URL(filePath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        .appending(path: "fixtures/cli-json")
+
+    var url: URL {
+        Self.folder.appending(path: "\(rawValue).jsonl")
+    }
+}

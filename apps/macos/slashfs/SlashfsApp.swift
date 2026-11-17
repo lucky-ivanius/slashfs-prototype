@@ -1,0 +1,16 @@
+import SlashfsKit
+import SwiftUI
+
+/// The slashfs menu bar App. It wraps the CLI inside its bundle and renders what the CLI
+/// reports (ADR-0013).
+@main
+struct SlashfsApp: App {
+    @State private var model = AppModel(cli: CLI(executable: .bundledCLI, network: .thisBuild))
+
+    var body: some Scene {
+        MenuBarExtra("slashfs", systemImage: "externaldrive") {
+            DrivesMenu(model: model)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
