@@ -255,14 +255,14 @@ pub fn access_token(app: &ClerkApp, store: &dyn SessionStore) -> Result<String> 
     let key = app.session_key();
     let session = store
         .load(&key)?
-        .ok_or_else(|| anyhow!("you are not signed in; run `slashfs login`"))?;
+        .ok_or_else(|| not_signed_in("you are not signed in; run `slashfs login`"))?;
     let now = now();
     if session.expires_at > now + REFRESH_MARGIN_SECS {
         return Ok(session.access_token);
     }
     let refresh_token = session
         .refresh_token
-        .ok_or_else(|| anyhow!("your sign-in has expired; run `slashfs login`"))?;
+        .ok_or_else(|| not_signed_in("your sign-in has expired; run `slashfs login`"))?;
     let tokens = token_request(
         app,
         &[
@@ -272,12 +272,17 @@ pub fn access_token(app: &ClerkApp, store: &dyn SessionStore) -> Result<String> 
         ],
     )
     .map_err(|e| match e.downcast_ref::<Refused>() {
-        Some(_) => anyhow!("your sign-in has expired or was revoked; run `slashfs login`"),
+        Some(_) => not_signed_in("your sign-in has expired or was revoked; run `slashfs login`"),
         None => e,
     })?;
     let session = tokens.into_session(Some(refresh_token), now);
     store.save(&key, &session)?;
     Ok(session.access_token)
+}
+
+/// A failure that signing in again fixes, with `message` for people.
+fn not_signed_in(message: &str) -> anyhow::Error {
+    CodedError::new(ErrorCode::NotSignedIn, message).into()
 }
 
 /// The access token for one Clerk app, taken from a session store before every Relayer

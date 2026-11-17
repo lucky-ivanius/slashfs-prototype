@@ -13,4 +13,8 @@ public struct CLIErrorCode: RawRepresentable, Hashable, Sendable, Decodable {
     public static let jsonUnsupported = Self(rawValue: "json_unsupported")
     /// `login` gave up: nobody finished signing in in the browser within 5 minutes.
     public static let signInTimedOut = Self(rawValue: "sign_in_timed_out")
+    /// This Mac has no sign-in session for the network, or it expired or was refused.
+    public static let notSignedIn = Self(rawValue: "not_signed_in")
+    /// The account has Drives, but this Mac has no Master Key that opens them.
+    public static let noMasterKey = Self(rawValue: "no_master_key")
 }

@@ -16,12 +16,13 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use slashfs_core::crypto::MasterKey;
 use slashfs_core::lease::{LEASE_EXPIRY, LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
 use slashfs_core::{Drive, Head, HeadStore};
 
+use crate::json::{CodedError, ErrorCode};
 use crate::keys::{KeychainMasterKey, MasterKeyStore};
 use crate::sign_in::{self, SessionStore};
 use crate::status::human_duration;
@@ -344,9 +345,14 @@ impl Unlocked {
     }
 }
 
-/// Tells the user to run `slashfs recover`, for `why`.
+/// Tells the user to run `slashfs recover`, for `why`: this Mac has no Master Key that opens
+/// the account's Drives.
 fn run_recover(why: &str) -> anyhow::Error {
-    anyhow!("{why}; run `slashfs recover` and enter your Recovery Phrase")
+    CodedError::new(
+        ErrorCode::NoMasterKey,
+        format!("{why}; run `slashfs recover` and enter your Recovery Phrase"),
+    )
+    .into()
 }
 
 /// Sets slashfs up on this Mac if needed, and makes a Drive called `name`.
@@ -469,6 +475,34 @@ pub fn open(
         "you have no Drive named {name:?}; your Drives are {}",
         names.join(", ")
     )
+}
+
+/// Every Drive of the account that this Mac's Master Key opens, in the Relayer's order. An
+/// account with no Drives yet needs no Master Key to list them. A Drive made with another
+/// Master Key can't be named, so it is left out.
+///
+/// # Errors
+///
+/// Returns an error saying to run `slashfs recover` if the account has Drives and this Mac
+/// has no Master Key that opens any of them, or an error if the Relayer or the Keychain
+/// fails.
+pub fn all(directory: &dyn DriveDirectory, keys: &dyn MasterKeyStore) -> Result<Vec<NamedDrive>> {
+    let DriveListing { user_id, drives } = directory.list()?;
+    if drives.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(master) = keys.load(&user_id)? else {
+        return Err(run_recover(
+            "this Mac has no Master Key to open your Drives",
+        ));
+    };
+    let unlocked = Unlocked::new(&master, drives);
+    if unlocked.drives.is_empty() {
+        return Err(run_recover(
+            "the Master Key on this Mac does not open your account's Drives",
+        ));
+    }
+    Ok(unlocked.drives)
 }
 
 /// The user's Drive with ID `drive_id`, with its name, Drive Key and Head. The launchd

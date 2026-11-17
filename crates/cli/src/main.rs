@@ -15,14 +15,17 @@
 //!   One Mac at a time holds a Drive's Writer Lease and writes to it; on any other it
 //!   mounts read-only. `--take-over` moves the lease to this Mac (SPEC §5.6).
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
+//! - `slashfs drive list` lists the user's Drives, whether each is mounted here, and whether it
+//!   mounts at login.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
+//!   `--watch` keeps it running, and shows the status again each time it changes.
 //! - `slashfs session` says whether this Mac is signed in on the network.
 //! - `slashfs agent install <drive>` installs a launchd agent that mounts the Drive at
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! With `--json`, a command writes only JSON events to stdout, for the Apps (see
-//! [`json`]). So far `login`, `session` and `status` have JSON output; any other command
-//! ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
+//! [`json`]). So far `login`, `session`, `drive list` and `status` have JSON output; any other
+//! command ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
 //! the sign-in URL as an `open_url` event for the App to open.
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
@@ -33,15 +36,18 @@
 //! services each one uses.
 
 mod agent;
+mod drive_cmd;
 mod drives;
 mod json;
 mod keys;
 mod memory_pressure;
 mod mount_cmd;
+mod notify;
 mod sign_in;
 mod source_walk;
 mod status;
 mod storage_backend;
+mod watch;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -156,8 +162,19 @@ enum Command {
         force: bool,
     },
 
+    /// Your Drives on the network.
+    Drive {
+        #[command(subcommand)]
+        command: DriveCommand,
+    },
+
     /// Show how much each mounted Drive has Pending, and when it last Committed.
-    Status,
+    Status {
+        /// Keep running, and show the status again each time it changes. With `--json`,
+        /// each report is a `status` event, and there is no `result`.
+        #[arg(long)]
+        watch: bool,
+    },
 
     /// Show whether this Mac is signed in on the network.
     ///
@@ -170,6 +187,13 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum DriveCommand {
+    /// List your Drives on the network, whether each is mounted here, and whether it
+    /// mounts at login.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -234,7 +258,11 @@ fn main() -> ExitCode {
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
-        Some(Command::Status) => run(mount_cmd::status),
+        Some(Command::Drive {
+            command: DriveCommand::List,
+        }) => run(|| drive_cmd::cmd_list(network)),
+        Some(Command::Status { watch: false }) => run(mount_cmd::status),
+        Some(Command::Status { watch: true }) => run(watch::status_watch),
         Some(Command::Session) => run(|| cmd_session(network)),
         Some(Command::Agent { command }) => match command {
             AgentCommand::Install { drive } => run(|| agent::cmd_install(&drive, network)),
@@ -296,7 +324,11 @@ fn run_json(command: &Command, name: &str, network: Network) -> ExitCode {
                 &mut events,
             )
         }),
-        Command::Status => mount_cmd::status_json(&mut events),
+        Command::Drive {
+            command: DriveCommand::List,
+        } => drive_cmd::list_json(network, &mut events),
+        Command::Status { watch: false } => mount_cmd::status_json(&mut events),
+        Command::Status { watch: true } => watch::status_watch_json(&mut events),
         Command::Session => Services::for_network(network).and_then(|services| {
             sign_in::session_json(&services.clerk, &sign_in::Keychain, &mut events)
         }),
@@ -602,6 +634,45 @@ mod tests {
                 command: AgentCommand::Run { .. }
             })
         ));
+    }
+
+    #[test]
+    fn every_command_takes_json_before_or_after_it() {
+        let mut cli = Cli::command();
+        // Global arguments reach the subcommands once the command tree is built.
+        cli.build();
+        let mut commands: Vec<(String, &clap::Command)> = cli
+            .get_subcommands()
+            .map(|c| (c.get_name().to_string(), c))
+            .collect();
+        let mut checked = 0;
+        while let Some((path, command)) = commands.pop() {
+            // clap's own `help` only prints help.
+            if command.get_name() == "help" {
+                continue;
+            }
+            let json = command.get_arguments().find(|a| a.get_id() == "json");
+            assert!(
+                json.is_some_and(clap::Arg::is_global_set),
+                "`slashfs {path}` doesn't take --json"
+            );
+            checked += 1;
+            commands.extend(
+                command
+                    .get_subcommands()
+                    .map(|c| (format!("{path} {}", c.get_name()), c)),
+            );
+        }
+        assert!(checked > 10, "only {checked} commands were checked");
+
+        for args in [
+            &["slashfs", "--json", "drive", "list"][..],
+            &["slashfs", "drive", "--json", "list"],
+            &["slashfs", "drive", "list", "--json"],
+            &["slashfs", "agent", "install", "Drive", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args).unwrap().json, "{args:?}");
+        }
     }
 
     #[test]

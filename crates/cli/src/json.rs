@@ -14,8 +14,11 @@ use std::io::Write;
 use std::path::Path;
 
 use serde::Serialize;
+use slashfs_core::relayer::RelayerError;
+use slashfs_nfs::mount::Mounted;
 
 use crate::status::{self, Report};
+use crate::{agent, drive_cmd};
 
 /// The contract's major version, sent as every event's `"v"`.
 pub const VERSION: u32 = 1;
@@ -31,16 +34,32 @@ pub enum ErrorCode {
     JsonUnsupported,
     /// `login` gave up: nobody finished signing in in the browser in time.
     SignInTimedOut,
+    /// This Mac has no sign-in session for the network, or it expired or was refused. The
+    /// user signs in with `login`.
+    NotSignedIn,
+    /// The account has Drives, but this Mac has no Master Key that opens them. The user
+    /// enters their Recovery Phrase with `recover`.
+    NoMasterKey,
     /// Any failure with no code of its own. The message says what went wrong.
     Other,
 }
 
 impl ErrorCode {
-    /// The code for `err`: the first [`CodedError`] in its chain, or [`ErrorCode::Other`].
+    /// The code for `err`: the first [`CodedError`] in its chain, or
+    /// [`ErrorCode::NotSignedIn`] for a sign-in the Relayer refused, or
+    /// [`ErrorCode::Other`].
     pub fn of(err: &anyhow::Error) -> Self {
         err.chain()
-            .find_map(|cause| cause.downcast_ref::<CodedError>())
-            .map_or(Self::Other, |coded| coded.code)
+            .find_map(|cause| {
+                if let Some(coded) = cause.downcast_ref::<CodedError>() {
+                    return Some(coded.code);
+                }
+                match cause.downcast_ref::<RelayerError>() {
+                    Some(RelayerError::NotSignedIn(_)) => Some(Self::NotSignedIn),
+                    _ => None,
+                }
+            })
+            .unwrap_or(Self::Other)
     }
 }
 
@@ -108,8 +127,23 @@ impl<W: Write> Events<W> {
     /// A failed write is ignored: in a real run the writer is the caller's pipe, and if the
     /// caller has gone there is nobody left to tell.
     fn send(&mut self, event: &str, body: impl Serialize) {
+        let _ = self.try_send(event, body);
+    }
+
+    /// [`send`](Self::send), returning a failed write.
+    fn try_send(&mut self, event: &str, body: impl Serialize) -> std::io::Result<()> {
         let line = render(event, body);
-        let _ = self.out.write_all(&line).and_then(|()| self.out.flush());
+        self.out.write_all(&line).and_then(|()| self.out.flush())
+    }
+
+    /// Sends one report of `status --watch`, a `status` event with the fields of `status`'s
+    /// result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write's error, so a watch whose caller has gone can stop.
+    pub fn status(&mut self, report: &StatusResult<'_>) -> std::io::Result<()> {
+        self.try_send("status", report)
     }
 
     /// Asks the caller to open `url` in the user's browser, as `login` does with its
@@ -156,11 +190,57 @@ pub struct SessionResult {
     pub signed_in: bool,
 }
 
-/// `status`'s result: every mounted slashfs Drive, empty when none is.
+/// `drive list`'s result: every Drive the user owns on the network, empty when they have none.
+#[derive(Debug, Serialize)]
+pub struct DrivesResult<'a> {
+    /// The Drives, by name.
+    pub drives: Vec<ListedDrive<'a>>,
+}
+
+/// One of the user's Drives in `drive list`'s result.
+#[derive(Debug, Serialize)]
+pub struct ListedDrive<'a> {
+    /// The Drive ID, in hex. It is not secret: every Pack's 0G tag carries it (SPEC §8).
+    id: String,
+    /// The Drive's name.
+    name: &'a str,
+    /// Where it is mounted on this Mac, or `None` if it isn't. A path that isn't UTF-8 is
+    /// shown with replacement characters.
+    mountpoint: Option<Cow<'a, str>>,
+    /// Whether "Mount at login" is on: a launchd job mounts it at every login.
+    mount_at_login: bool,
+}
+
+impl<'a> From<&'a drive_cmd::Listed> for ListedDrive<'a> {
+    fn from(drive: &'a drive_cmd::Listed) -> Self {
+        Self {
+            id: agent::hex(&drive.id),
+            name: &drive.name,
+            mountpoint: drive.mountpoint.as_deref().map(Path::to_string_lossy),
+            mount_at_login: drive.mount_at_login,
+        }
+    }
+}
+
+/// `status`'s result, and each report of `status --watch`: every mounted slashfs Drive,
+/// empty when none is.
 #[derive(Debug, Serialize)]
 pub struct StatusResult<'a> {
     /// The mounted Drives, in the mount table's order.
     pub drives: Vec<MountedDrive<'a>>,
+}
+
+impl<'a> StatusResult<'a> {
+    /// The result for `mounted`: each mount, with the report its server sent, or `None` if
+    /// it did not answer.
+    pub fn of(mounted: &'a [(Mounted, Option<Report>)]) -> Self {
+        Self {
+            drives: mounted
+                .iter()
+                .map(|(target, report)| MountedDrive::new(&target.mountpoint, report.as_ref()))
+                .collect(),
+        }
+    }
 }
 
 /// A mounted Drive in `status`'s result.

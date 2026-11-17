@@ -2,8 +2,9 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The menu bar item's icon. It is drawn at launch, so it also reads whether this Mac is
-/// signed in, and opens onboarding if it isn't.
+/// The menu bar item's icon. It is drawn at launch and stays for as long as the App runs, so
+/// it also reads whether this Mac is signed in, opens onboarding if it isn't, and keeps the
+/// status current.
 struct MenuBarLabel: View {
     let model: AppModel
 
@@ -14,6 +15,9 @@ struct MenuBarLabel: View {
             .labelStyle(.iconOnly)
             .task {
                 await openOnboardingIfSignedOut()
+            }
+            .task {
+                await model.keepStatusCurrent()
             }
     }
 

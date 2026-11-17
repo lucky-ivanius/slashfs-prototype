@@ -774,24 +774,31 @@ fn wait_for_commits(target: &Mounted) -> Result<()> {
 ///
 /// Returns an error if the mount table cannot be read.
 pub fn status() -> Result<()> {
-    let mounted = mounted_drives()?;
+    print!(
+        "{}",
+        describe_mounted(&mounted_drives()?, SystemTime::now())
+    );
+    Ok(())
+}
+
+/// `mounted`, as `slashfs status` shows it at `now`.
+pub fn describe_mounted(mounted: &[(Mounted, Option<Report>)], now: SystemTime) -> String {
     if mounted.is_empty() {
-        println!("No slashfs Drive is mounted.");
-        return Ok(());
+        return "No slashfs Drive is mounted.\n".to_string();
     }
-    let now = SystemTime::now();
+    let mut out = String::new();
     for (target, report) in mounted {
         match report {
-            Some(report) => print!("{}", report.describe(&target.mountpoint, now)),
-            None => println!(
+            Some(report) => out.push_str(&report.describe(&target.mountpoint, now)),
+            None => out.push_str(&format!(
                 "A Drive at {} is mounted, but its server is not answering. If it stopped, \
-                 unmount it with `slashfs unmount --force {}`.",
+                 unmount it with `slashfs unmount --force {}`.\n",
                 target.mountpoint.display(),
                 target.mountpoint.display()
-            ),
+            )),
         }
     }
-    Ok(())
+    out
 }
 
 /// [`status`] under `--json`: one `result` event listing every mounted Drive.
@@ -800,19 +807,20 @@ pub fn status() -> Result<()> {
 ///
 /// Returns an error if the mount table cannot be read.
 pub fn status_json(events: &mut json::Events<impl std::io::Write>) -> Result<()> {
-    let mounted = mounted_drives()?;
-    events.result(json::StatusResult {
-        drives: mounted
-            .iter()
-            .map(|(target, report)| json::MountedDrive::new(&target.mountpoint, report.as_ref()))
-            .collect(),
-    });
+    events.result(json::StatusResult::of(&mounted_drives()?));
     Ok(())
 }
 
-/// Every mounted slashfs Drive, with the report its server sends, or `None` if its server
-/// does not answer.
-fn mounted_drives() -> Result<Vec<(Mounted, Option<Report>)>> {
+/// Every mounted slashfs Drive at one moment, with the report its server sent, or `None` if
+/// its server did not answer.
+pub type MountedDrives = Vec<(Mounted, Option<Report>)>;
+
+/// The slashfs Drives mounted now, as [`MountedDrives`].
+///
+/// # Errors
+///
+/// Returns an error if the mount table cannot be read.
+pub fn mounted_drives() -> Result<MountedDrives> {
     let mounted = mount::slashfs_mounts().context("reading the mount table")?;
     Ok(mounted
         .into_iter()

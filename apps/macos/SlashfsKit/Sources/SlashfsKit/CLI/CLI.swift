@@ -86,9 +86,26 @@ public struct CLI: Sendable {
             return value
         case .error(let code, let message):
             throw CLIError.command(code: code, message: message)
-        case .openURL, .other, nil:
+        case .openURL, .status, .other, nil:
             throw CLIError.noFinalEvent(exitStatus: exitStatus)
         }
+    }
+
+    /// Runs the command `arguments`, which sends events until it is stopped, as
+    /// `status --watch` does, and hands each event to `onEvent` as it arrives. The next line
+    /// isn't read until it returns.
+    ///
+    /// It runs until the calling task is cancelled, which kills the CLI's process, waits for
+    /// it to exit, and then throws `CancellationError`.
+    ///
+    /// - Throws: `CancellationError` once the task is cancelled, or a ``CLIError`` if the
+    ///   command stops by itself: with an `error` event, by exiting, or with a `result`,
+    ///   which a command that runs until it is stopped never sends.
+    func watch(
+        _ arguments: [String], onEvent: @Sendable (Event) async -> Void
+    ) async throws -> Never {
+        _ = try await result(of: arguments, as: UnreadResult.self, onEvent: onEvent)
+        throw CLIError.unreadableOutput
     }
 
     /// Reads events from `output` until it closes, hands those before the final one to
