@@ -637,6 +637,45 @@ mod tests {
     }
 
     #[test]
+    fn every_command_takes_json_before_or_after_it() {
+        let mut cli = Cli::command();
+        // Global arguments reach the subcommands once the command tree is built.
+        cli.build();
+        let mut commands: Vec<(String, &clap::Command)> = cli
+            .get_subcommands()
+            .map(|c| (c.get_name().to_string(), c))
+            .collect();
+        let mut checked = 0;
+        while let Some((path, command)) = commands.pop() {
+            // clap's own `help` only prints help.
+            if command.get_name() == "help" {
+                continue;
+            }
+            let json = command.get_arguments().find(|a| a.get_id() == "json");
+            assert!(
+                json.is_some_and(clap::Arg::is_global_set),
+                "`slashfs {path}` doesn't take --json"
+            );
+            checked += 1;
+            commands.extend(
+                command
+                    .get_subcommands()
+                    .map(|c| (format!("{path} {}", c.get_name()), c)),
+            );
+        }
+        assert!(checked > 10, "only {checked} commands were checked");
+
+        for args in [
+            &["slashfs", "--json", "drive", "list"][..],
+            &["slashfs", "drive", "--json", "list"],
+            &["slashfs", "drive", "list", "--json"],
+            &["slashfs", "agent", "install", "Drive", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args).unwrap().json, "{args:?}");
+        }
+    }
+
+    #[test]
     fn json_and_the_network_go_before_or_after_the_command() {
         for args in [
             &["slashfs", "--json", "--network", "mainnet", "status"][..],
