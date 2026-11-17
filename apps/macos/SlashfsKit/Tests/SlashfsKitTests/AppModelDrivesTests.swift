@@ -119,8 +119,15 @@ struct AppModelDrivesTests {
             Issue.record("Notes isn't reporting")
             return
         }
-        // Unmounted since the listing.
+        // Unmounted since the listing. Another mount of a Drive with its name, such as one on
+        // the other network, isn't taken for it.
         #expect(status.mount(of: Self.photos) == .notMounted)
+        let otherPhotos = MountedDrive(
+            mountpoint: "/Users/me/elsewhere/Photos",
+            status: DriveStatus(
+                name: "Photos", isReadOnly: false, pendingBytes: 0, isPending: false,
+                isCommitting: false, isBlocked: false, lastCommit: nil, lastError: nil))
+        #expect(StatusState.read([otherPhotos]).mount(of: Self.photos) == .notMounted)
         #expect(status.mount(of: Self.work) == .notAnswering(mountpoint: "/Users/me/slashfs/Work"))
     }
 

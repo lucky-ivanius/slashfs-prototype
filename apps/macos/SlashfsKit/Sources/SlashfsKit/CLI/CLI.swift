@@ -104,7 +104,7 @@ public struct CLI: Sendable {
     func watch(
         _ arguments: [String], onEvent: @Sendable (Event) async -> Void
     ) async throws -> Never {
-        _ = try await result(of: arguments, as: Ignored.self, onEvent: onEvent)
+        _ = try await result(of: arguments, as: UnreadResult.self, onEvent: onEvent)
         throw CLIError.unreadableOutput
     }
 
@@ -137,9 +137,6 @@ public struct CLI: Sendable {
         return final
     }
 }
-
-/// A `result` event whose fields nothing reads.
-private struct Ignored: Decodable, Sendable {}
 
 /// Sends `signal` to process `processID`, unless `hasExited` says it has exited.
 private func kill(

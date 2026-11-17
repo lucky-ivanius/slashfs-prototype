@@ -100,18 +100,22 @@ struct AppModelStatusWatchTests {
 
     @Test(.timeLimit(.minutes(1)))
     func theWatchKeepsRunningWhileAnyWindowIsStillOpen() async throws {
-        let keeping = keepStatusCurrent()
+        // Reading every 20 ms, a switch to reading when the menu closes would show at once.
+        let keeping = keepStatusCurrent(refreshingEvery: .milliseconds(20))
         model.surfaceAppeared("menu")
         model.surfaceAppeared("onboarding")
         try await waitUntil { try fake.isWatching() }
+        let runsSoFar = try fake.runs()
 
         model.surfaceDisappeared("menu")
         model.surfaceDisappeared("not-open")
+        // Nothing should happen, so there is no event to wait for: give it 200 ms.
+        try await Task.sleep(for: .milliseconds(200))
 
         #expect(try fake.isWatching())
+        #expect(try fake.runs() == runsSoFar)
         model.surfaceDisappeared("onboarding")
         try await waitUntil { try fake.isWatching() == false }
-        #expect(try watches() == 1)
         keeping.cancel()
         await keeping.value
     }
@@ -131,7 +135,7 @@ struct AppModelStatusWatchTests {
     @Test(.timeLimit(.minutes(1)))
     func aWatchThatStopsByItselfIsStartedAgain() async throws {
         try fake.replayWatch(.statusWatchCommit, then: .exit(0))
-        let keeping = keepStatusCurrent(refreshingEvery: .milliseconds(20))
+        let keeping = keepStatusCurrent()
         model.surfaceAppeared("menu")
 
         try await waitUntil { try watches() >= 2 }

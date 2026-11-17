@@ -24,8 +24,8 @@
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! With `--json`, a command writes only JSON events to stdout, for the Apps (see
-//! [`json`]). So far `login`, `session`, `drives` and `status` have JSON output; any other command
-//! ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
+//! [`json`]). So far `login`, `session`, `drives` and `status` have JSON output; any other
+//! command ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
 //! the sign-in URL as an `open_url` event for the App to open.
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain

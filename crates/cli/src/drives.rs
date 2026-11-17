@@ -478,7 +478,8 @@ pub fn open(
 }
 
 /// Every Drive of the account that this Mac's Master Key opens, in the Relayer's order. An
-/// account with no Drives yet needs no Master Key to list them.
+/// account with no Drives yet needs no Master Key to list them. A Drive made with another
+/// Master Key can't be named, so it is left out.
 ///
 /// # Errors
 ///

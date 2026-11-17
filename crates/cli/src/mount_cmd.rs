@@ -811,13 +811,16 @@ pub fn status_json(events: &mut json::Events<impl std::io::Write>) -> Result<()>
     Ok(())
 }
 
-/// Every mounted slashfs Drive, with the report its server sends, or `None` if its server
-/// does not answer.
+/// Every mounted slashfs Drive at one moment, with the report its server sent, or `None` if
+/// its server did not answer.
+pub type MountedDrives = Vec<(Mounted, Option<Report>)>;
+
+/// The slashfs Drives mounted now, as [`MountedDrives`].
 ///
 /// # Errors
 ///
 /// Returns an error if the mount table cannot be read.
-pub fn mounted_drives() -> Result<Vec<(Mounted, Option<Report>)>> {
+pub fn mounted_drives() -> Result<MountedDrives> {
     let mounted = mount::slashfs_mounts().context("reading the mount table")?;
     Ok(mounted
         .into_iter()

@@ -7,19 +7,21 @@
 //! no App to post as, so it posts through `osascript`, which shows Script Editor's name.
 //!
 //! A notification that can't be posted as the App goes through `osascript` instead, unless
-//! the user turned slashfs's notifications off. A notification never names a file
-//! (SPEC §10).
+//! the user turned slashfs's notifications off. One the user hasn't been asked about yet
+//! goes through `osascript` too, so a loss is never told to nobody. A notification never
+//! names a file (SPEC §10).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2_foundation::{NSBundle, NSError, NSString};
 use objc2_user_notifications::{
-    UNErrorCode, UNErrorDomain, UNMutableNotificationContent, UNNotificationRequest,
-    UNUserNotificationCenter,
+    UNAuthorizationStatus, UNErrorCode, UNErrorDomain, UNMutableNotificationContent,
+    UNNotificationRequest, UNNotificationSettings, UNUserNotificationCenter,
 };
 use rand::RngCore;
 
@@ -71,9 +73,10 @@ pub fn notify(message: &str) {
     match Poster::for_this_binary() {
         Poster::App => match post_as_app(message) {
             Ok(()) => {}
-            Err(AppPost::NotAllowed) => {
+            Err(AppPost::TurnedOff) => {
                 eprintln!("slashfs: notifications are turned off for slashfs in System Settings");
             }
+            Err(AppPost::NotAskedYet) => post_with_script(message),
             Err(AppPost::Failed(why)) => {
                 eprintln!("slashfs: could not post a notification as the App ({why})");
                 post_with_script(message);
@@ -85,8 +88,10 @@ pub fn notify(message: &str) {
 
 /// Why a notification wasn't posted as the App.
 enum AppPost {
-    /// The user turned slashfs's notifications off, or never allowed them.
-    NotAllowed,
+    /// The user turned slashfs's notifications off.
+    TurnedOff,
+    /// The user hasn't been asked to allow slashfs's notifications yet.
+    NotAskedYet,
     /// Anything else, as it is described.
     Failed(String),
 }
@@ -120,7 +125,8 @@ fn post_as_app(message: &str) -> Result<(), AppPost> {
                 let not_allowed = domain.is_some_and(|d| *error.domain() == *d)
                     && error.code() == UNErrorCode::NotificationsNotAllowed.0;
                 if not_allowed {
-                    AppPost::NotAllowed
+                    // Settled below, from what the user answered, if anything.
+                    AppPost::TurnedOff
                 } else {
                     AppPost::Failed(error.localizedDescription().to_string())
                 }
@@ -131,10 +137,29 @@ fn post_as_app(message: &str) -> Result<(), AppPost> {
         center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
         match outcome.recv_timeout(TIMEOUT) {
             Ok(None) => Ok(()),
+            Ok(Some(AppPost::TurnedOff)) => Err(why_not_allowed(&center)),
             Ok(Some(failure)) => Err(failure),
             Err(_) => Err(AppPost::Failed("macOS did not answer in time".into())),
         }
     })
+}
+
+/// Why `center` doesn't let slashfs post: the user turned its notifications off, or hasn't
+/// been asked yet.
+fn why_not_allowed(center: &UNUserNotificationCenter) -> AppPost {
+    let (answered, answer) = mpsc::sync_channel(1);
+    let done = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+        // SAFETY: the completion handler is passed settings that live for the call.
+        let status = unsafe { settings.as_ref() }.authorizationStatus();
+        // Nobody waits for an answer that took too long.
+        let _ = answered.try_send(status);
+    });
+    center.getNotificationSettingsWithCompletionHandler(&done);
+    match answer.recv_timeout(TIMEOUT) {
+        Ok(UNAuthorizationStatus::NotDetermined) => AppPost::NotAskedYet,
+        Ok(_) => AppPost::TurnedOff,
+        Err(_) => AppPost::Failed("macOS did not say whether slashfs may post".into()),
+    }
 }
 
 /// Posts `message` through `osascript`, as Script Editor.

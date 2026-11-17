@@ -14,18 +14,12 @@ use std::io::Write;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use slashfs_nfs::mount::Mounted;
 
 use crate::json::{self, Events};
-use crate::mount_cmd;
-use crate::status::Report;
+use crate::mount_cmd::{self, MountedDrives};
 
 /// How often the watch asks the mounts for their status.
 const POLL: Duration = Duration::from_secs(1);
-
-/// Every mounted Drive at one moment, with the report its server sent, or `None` if it did
-/// not answer.
-pub type Snapshot = Vec<(Mounted, Option<Report>)>;
 
 /// `slashfs status --watch`: what `status` shows, again each time it changes.
 ///
@@ -68,12 +62,12 @@ pub fn status_watch_json(events: &mut Events<impl Write>) -> Result<()> {
 /// `poll`, for as long as `keep_going` says to after each read. `send` says whether the
 /// report reached anyone; once it hasn't, the watch stops.
 fn watch(
-    mut read: impl FnMut() -> Result<Snapshot>,
-    mut send: impl FnMut(&Snapshot) -> bool,
+    mut read: impl FnMut() -> Result<MountedDrives>,
+    mut send: impl FnMut(&MountedDrives) -> bool,
     poll: Duration,
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<()> {
-    let mut sent: Option<Snapshot> = None;
+    let mut sent: Option<MountedDrives> = None;
     loop {
         let now = read()?;
         if sent.as_ref() != Some(&now) {
@@ -110,8 +104,10 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
+    use slashfs_nfs::mount::Mounted;
+
     use super::*;
-    use crate::status::LastCommit;
+    use crate::status::{LastCommit, Report};
 
     /// `name`'s mount at `/Users/me/slashfs/<name>`.
     fn mounted(name: &str) -> Mounted {
@@ -137,7 +133,7 @@ mod tests {
 
     /// The `--json` stream a watch writes while the mounts report `snapshots`, one per poll,
     /// and then stops.
-    fn stream(snapshots: Vec<Snapshot>) -> String {
+    fn stream(snapshots: Vec<MountedDrives>) -> String {
         let left = RefCell::new(VecDeque::from(snapshots));
         let mut out = Vec::new();
         let mut events = Events::new(&mut out);

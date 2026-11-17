@@ -26,6 +26,9 @@ public final class AppModel {
     /// replaced leaves the newer one's ``visibilityChanges`` alone.
     @ObservationIgnored private var statusKeepers = 0
 
+    /// How long a `status --watch` that stopped by itself is left before it starts again.
+    static let watchRestartDelay = Duration.seconds(1)
+
     public init(cli: CLI, desktop: Desktop) {
         self.cli = cli
         self.desktop = desktop
@@ -93,11 +96,11 @@ public final class AppModel {
         visibilityChanges = continuation
         // Each change replaces the running watch or refresh, so a structured child task
         // can't hold it: the one running is stopped, and waited for, before the next.
-        var running = keepStatusCurrent(shown: shownSurfaces.isEmpty == false, interval)
+        var running = startKeepingStatusCurrent(shown: shownSurfaces.isEmpty == false, interval)
         for await shown in changes {
             running.cancel()
             await running.value
-            running = keepStatusCurrent(shown: shown, interval)
+            running = startKeepingStatusCurrent(shown: shown, interval)
         }
         running.cancel()
         await running.value
@@ -107,10 +110,12 @@ public final class AppModel {
         }
     }
 
-    private func keepStatusCurrent(shown: Bool, _ interval: Duration) -> Task<Void, Never> {
+    /// Starts watching the status if something is `shown`, or reading it every `interval`
+    /// if not, until the returned task is cancelled.
+    private func startKeepingStatusCurrent(shown: Bool, _ interval: Duration) -> Task<Void, Never> {
         Task {
             if shown {
-                await watchStatus(restartingAfter: interval)
+                await watchStatus(restartingAfter: Self.watchRestartDelay)
             } else {
                 await readStatus(every: interval)
             }
