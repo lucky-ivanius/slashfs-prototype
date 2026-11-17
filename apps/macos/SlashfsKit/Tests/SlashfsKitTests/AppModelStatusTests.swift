@@ -11,7 +11,8 @@ struct AppModelStatusTests {
 
     init() throws {
         fake = try FakeCLI()
-        model = AppModel(cli: CLI(executable: fake.executable, network: .galileo))
+        model = AppModel(
+            cli: CLI(executable: fake.executable, network: .galileo), desktop: FakeDesktop().desktop)
     }
 
     @Test func aStatusWithDrivesListsEachWithItsPendingBytesAndLastCommit() async throws {
@@ -49,7 +50,8 @@ struct AppModelStatusTests {
 
     @Test(arguments: [Network.galileo, .mainnet])
     func theCLIIsRunWithJSONAndTheBuildsNetwork(network: Network) async throws {
-        let model = AppModel(cli: CLI(executable: fake.executable, network: network))
+        let model = AppModel(
+            cli: CLI(executable: fake.executable, network: network), desktop: FakeDesktop().desktop)
 
         await model.readStatus()
 

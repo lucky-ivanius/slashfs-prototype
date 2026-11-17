@@ -80,6 +80,7 @@ browser to sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
 cargo run -q --release -p slashfs-cli -- login
+cargo run -q --release -p slashfs-cli -- session        # are you signed in?
 cargo run -q --release -p slashfs-cli -- init Drive
 cargo run -q --release -p slashfs-cli -- seed Drive ./some-folder
 cargo run -q --release -p slashfs-cli -- cat Drive path/in/folder.txt > out.txt

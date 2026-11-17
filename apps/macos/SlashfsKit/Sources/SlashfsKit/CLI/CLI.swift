@@ -21,13 +21,17 @@ public struct CLI: Sendable {
     /// Runs the command `arguments`, waits for it to exit, and returns its `result` event,
     /// decoded as `Value`.
     ///
+    /// `onEvent` is handed each event before the final one, such as `open_url`, as it
+    /// arrives. The next line isn't read until it returns.
+    ///
     /// Cancelling the calling task kills the CLI's process, waits for it to exit, and then
     /// throws `CancellationError`.
     ///
     /// - Throws: A ``CLIError`` if the command fails or its output can't be read, or
     ///   `CancellationError` if the task is cancelled.
     func result<Value: Decodable & Sendable>(
-        of arguments: [String], as _: Value.Type = Value.self
+        of arguments: [String], as _: Value.Type = Value.self,
+        onEvent: @Sendable (Event) async -> Void = { _ in }
     ) async throws -> Value {
         try Task.checkCancellation()
         let process = Process()
@@ -57,7 +61,7 @@ public struct CLI: Sendable {
         let (final, exitStatus) = try await withTaskCancellationHandler {
             let final: Event?
             do {
-                final = try await finalEvent(in: output.fileHandleForReading)
+                final = try await finalEvent(in: output.fileHandleForReading, onEvent: onEvent)
             } catch {
                 // Don't leave a process running whose output nobody reads.
                 kill(processID, SIGTERM, unless: hasExited)
@@ -82,18 +86,26 @@ public struct CLI: Sendable {
             return value
         case .error(let code, let message):
             throw CLIError.command(code: code, message: message)
-        case .other, nil:
+        case .openURL, .other, nil:
             throw CLIError.noFinalEvent(exitStatus: exitStatus)
         }
     }
 
-    /// Reads events from `output` until it closes, and returns the final one, if any.
-    private func finalEvent(in output: FileHandle) async throws -> Event? {
+    /// Reads events from `output` until it closes, hands those before the final one to
+    /// `onEvent`, and returns the final one, if any.
+    private func finalEvent(
+        in output: FileHandle, onEvent: @Sendable (Event) async -> Void
+    ) async throws -> Event? {
         var final: Event?
         do {
             for try await line in output.bytes.lines {
                 let event = try Event(line: line)
-                guard event.isFinal else { continue }
+                guard event.isFinal else {
+                    if final == nil {
+                        await onEvent(event)
+                    }
+                    continue
+                }
                 // A command ends with exactly one final event.
                 guard final == nil else { throw CLIError.unreadableOutput }
                 final = event

@@ -5,12 +5,20 @@ import SwiftUI
 /// reports (ADR-0013).
 @main
 struct SlashfsApp: App {
-    @State private var model = AppModel(cli: CLI(executable: .bundledCLI, network: .thisBuild))
+    @State private var model = AppModel(
+        cli: CLI(executable: .bundledCLI, network: .thisBuild), desktop: .thisMac)
 
     var body: some Scene {
-        MenuBarExtra("slashfs", systemImage: "externaldrive") {
+        MenuBarExtra {
             DrivesMenu(model: model)
+        } label: {
+            MenuBarLabel(model: model)
         }
         .menuBarExtraStyle(.window)
+
+        Window("slashfs", id: WindowID.onboarding) {
+            OnboardingView(model: model)
+        }
+        .windowResizability(.contentSize)
     }
 }

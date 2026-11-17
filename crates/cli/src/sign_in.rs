@@ -4,7 +4,9 @@
 //! `slashfs login` runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
 //! OAuth application, a public client. It opens the browser at Clerk's sign-in page and
 //! waits for the redirect on a one-shot listener at `http://127.0.0.1:<random port>/callback`,
-//! then exchanges the code for an access token and a refresh token.
+//! then exchanges the code for an access token and a refresh token. Under `--json` it sends
+//! the sign-in URL as an `open_url` event and the App opens it (ADR-0013); see
+//! [`login_json`]. `slashfs session` says whether a session is there ([`is_signed_in`]).
 //!
 //! The session (the tokens and when the access token expires) is stored with a
 //! [`SessionStore`], which is the macOS Keychain outside tests. No Drive data is involved.
@@ -21,8 +23,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::json::{self, CodedError, ErrorCode, Events};
+
 /// How long `slashfs login` waits for the browser to come back.
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+pub const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Refresh an access token this long before it expires, so a call never carries one that
 /// lapses on the way.
@@ -121,16 +125,23 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 
 /// Signs in through the browser and stores the session.
 ///
-/// `open` is handed the sign-in URL; it should show it to the user.
+/// Clerk turns away an account that isn't invited on its own sign-in page ("New sign-ups
+/// are currently restricted") and never redirects back, so to `login` that is a sign-in
+/// nobody finished, which ends when `timeout` passes.
+///
+/// `open` is handed the sign-in URL; it should show it to the user. The sign-in listens on
+/// its loopback callback until the browser comes back or `timeout` passes, and stops
+/// listening when it returns.
 ///
 /// # Errors
 ///
-/// Returns an error if the browser does not come back within five minutes, the user
+/// Returns an error if the browser does not come back within `timeout`, the user
 /// declines, the redirect does not match this sign-in, Clerk refuses the code, or the
 /// session cannot be stored.
 pub fn login(
     app: &ClerkApp,
     store: &dyn SessionStore,
+    timeout: Duration,
     open: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").context("listening for the sign-in")?;
@@ -154,7 +165,7 @@ pub fn login(
         .append_pair("state", &state);
     open(url.as_str())?;
 
-    let (stream, params) = wait_for_callback(&listener, CALLBACK_TIMEOUT)?;
+    let (stream, params) = wait_for_callback(&listener, timeout)?;
     let outcome = (|| {
         let param = |name: &str| {
             params
@@ -184,6 +195,53 @@ pub fn login(
     answer_browser(stream, outcome.is_ok());
     let tokens = outcome?;
     store.save(&app.session_key(), &tokens.into_session(None, now()))?;
+    Ok(())
+}
+
+/// [`login`] under `--json`: sends the sign-in URL as an `open_url` event for the caller to
+/// open, instead of opening the browser, and ends with a `result` once signed in.
+///
+/// # Errors
+///
+/// As [`login`].
+pub fn login_json(
+    app: &ClerkApp,
+    store: &dyn SessionStore,
+    timeout: Duration,
+    events: &mut Events<impl Write>,
+) -> Result<()> {
+    login(app, store, timeout, |url| {
+        events.open_url(url);
+        Ok(())
+    })?;
+    events.result(json::LoginResult {});
+    Ok(())
+}
+
+/// Whether `store` holds a session for `app` that is fresh or can be refreshed. Clerk is not
+/// asked, so a session revoked there still counts until it is next used.
+///
+/// # Errors
+///
+/// Returns an error if the store fails.
+pub fn is_signed_in(app: &ClerkApp, store: &dyn SessionStore) -> Result<bool> {
+    Ok(store.load(&app.session_key())?.is_some_and(|session| {
+        session.refresh_token.is_some() || session.expires_at > now() + REFRESH_MARGIN_SECS
+    }))
+}
+
+/// `session` under `--json`: a `result` saying whether this Mac is signed in to `app`.
+///
+/// # Errors
+///
+/// Returns an error if the store fails.
+pub fn session_json(
+    app: &ClerkApp,
+    store: &dyn SessionStore,
+    events: &mut Events<impl Write>,
+) -> Result<()> {
+    let signed_in = is_signed_in(app, store)?;
+    events.result(json::SessionResult { signed_in });
     Ok(())
 }
 
@@ -322,13 +380,24 @@ fn wait_for_callback(
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
-                    bail!("sign-in timed out: the browser did not come back within {timeout:?}");
+                    return Err(timed_out(timeout).into());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(e).context("waiting for the sign-in"),
         }
     }
+}
+
+/// Why a sign-in that waited `timeout` for the browser ended.
+fn timed_out(timeout: Duration) -> CodedError {
+    CodedError::new(
+        ErrorCode::SignInTimedOut,
+        format!(
+            "sign-in timed out: nobody finished signing in in the browser within {} minutes",
+            timeout.as_secs() / 60
+        ),
+    )
 }
 
 /// The target of an HTTP request (`/callback?code=...`), with its headers read off.
@@ -348,14 +417,14 @@ fn request_target(stream: &TcpStream) -> Option<String> {
 
 fn answer_browser(mut stream: TcpStream, signed_in: bool) {
     let message = if signed_in {
-        "Signed in to slashfs. You can close this tab and go back to the terminal."
+        "Signed in to slashfs. You can close this tab."
     } else {
-        "Sign-in to slashfs did not complete. The terminal says why."
+        "Sign-in to slashfs did not complete. slashfs says why."
     };
     let body = format!(
         "<!doctype html><meta charset=utf-8><title>slashfs</title><p style=\"font: 16px system-ui; margin: 3em\">{message}</p>"
     );
-    // The terminal reports the outcome either way, so a closed tab is not an error.
+    // The CLI reports the outcome either way, so a closed tab is not an error.
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -437,6 +506,136 @@ mod tests {
             .unwrap()
     }
 
+    /// The CLI's stdout as the App reads it: it keeps every line, and opens the URL of an
+    /// `open_url` event with `browser`.
+    struct AppStdout<B> {
+        written: Vec<u8>,
+        browser: Option<B>,
+    }
+
+    impl<B: FnOnce(&str) -> Result<()>> Write for AppStdout<B> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // `Events` writes each event as one whole line.
+            self.written.extend_from_slice(buf);
+            let event: serde_json::Value = serde_json::from_slice(buf).unwrap();
+            if event["event"] == "open_url"
+                && let Some(browser) = self.browser.take()
+            {
+                browser(event["url"].as_str().unwrap()).unwrap();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `slashfs login --json` writes, signing in to `app` with `store`, when the App
+    /// opens its URL with `browser`.
+    fn login_stream(
+        app: &ClerkApp,
+        store: &dyn SessionStore,
+        timeout: Duration,
+        browser: impl FnOnce(&str) -> Result<()>,
+    ) -> String {
+        let mut stdout = AppStdout {
+            written: Vec::new(),
+            browser: Some(browser),
+        };
+        let mut events = Events::new(&mut stdout);
+        // As `run_json` ends a command that fails.
+        if let Err(err) = login_json(app, store, timeout, &mut events) {
+            events.failed(&err);
+        }
+        String::from_utf8(stdout.written).unwrap()
+    }
+
+    /// `stream` with its `open_url` event's URL replaced by `recording`'s, once that URL
+    /// is checked to be a sign-in at `app`. Each sign-in has its own port, PKCE challenge
+    /// and state, so no two URLs are the same.
+    fn as_recorded(stream: &str, app: &ClerkApp, recording: &str) -> String {
+        let recorded_url = |stream: &str| -> String {
+            let first: serde_json::Value =
+                serde_json::from_str(stream.lines().next().unwrap()).unwrap();
+            assert_eq!(first["event"], "open_url", "{first}");
+            first["url"].as_str().unwrap().to_string()
+        };
+        let url = url::Url::parse(&recorded_url(stream)).unwrap();
+        assert_eq!(
+            url.as_str().split('?').next(),
+            Some(app.endpoint("/oauth/authorize").as_str())
+        );
+        assert_eq!(query_param(&url, "client_id"), app.client_id);
+        assert_eq!(query_param(&url, "code_challenge_method"), "S256");
+        let redirect = url::Url::parse(&query_param(&url, "redirect_uri")).unwrap();
+        assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+        assert_eq!(redirect.path(), "/callback");
+        stream.replacen(
+            &serde_json::to_string(url.as_str()).unwrap(),
+            &serde_json::to_string(&recorded_url(recording)).unwrap(),
+            1,
+        )
+    }
+
+    #[test]
+    fn login_with_json_sends_the_sign_in_url_and_ends_with_a_result_once_signed_in() {
+        let mut clerk = mockito::Server::new();
+        let token = clerk
+            .mock("POST", "/oauth/token")
+            .with_body(r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":86400}"#)
+            .create();
+        let app = app(&clerk);
+        let store = MemoryStore::default();
+        let recording = include_str!("../../../fixtures/cli-json/login-signed-in.jsonl");
+
+        let stream = login_stream(
+            &app,
+            &store,
+            CALLBACK_TIMEOUT,
+            browser("code=the-code&state={state}", Arc::default()),
+        );
+
+        assert_eq!(as_recorded(&stream, &app, recording), recording);
+        token.assert();
+        assert_eq!(store.only().unwrap().access_token, "at-1");
+    }
+
+    #[test]
+    fn login_with_json_that_nobody_finishes_in_time_ends_with_a_timeout_error() {
+        let clerk = mockito::Server::new();
+        let app = app(&clerk);
+        let store = MemoryStore::default();
+        let recording = include_str!("../../../fixtures/cli-json/login-timed-out.jsonl");
+        // An App that is sent the URL and never opens it.
+        let never_opened = |_: &str| Ok(());
+
+        let stream = login_stream(&app, &store, Duration::from_millis(200), never_opened);
+
+        // The error says how long it waited, which here is not the recording's 5 minutes.
+        let stream = as_recorded(&stream, &app, recording);
+        let (open_url, error) = stream.split_once('\n').unwrap();
+        let (recorded_open_url, recorded_error) = recording.split_once('\n').unwrap();
+        assert_eq!(open_url, recorded_open_url);
+        let code =
+            |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap()["code"].clone();
+        assert_eq!(code(error), code(recorded_error), "{stream}");
+        assert_eq!(store.only(), None);
+    }
+
+    #[test]
+    fn the_timeout_after_five_minutes_matches_the_recording() {
+        let recording = include_str!("../../../fixtures/cli-json/login-timed-out.jsonl");
+        let mut out = Vec::new();
+
+        Events::new(&mut out).failed(&timed_out(CALLBACK_TIMEOUT).into());
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            recording.lines().nth(1).unwrap().to_string() + "\n"
+        );
+    }
+
     #[test]
     fn login_exchanges_the_code_with_its_pkce_verifier_and_stores_the_session() {
         let mut clerk = mockito::Server::new();
@@ -464,6 +663,7 @@ mod tests {
         login(
             &app(&clerk),
             &store,
+            CALLBACK_TIMEOUT,
             browser("code=the-code&state={state}", Arc::clone(&opened)),
         )
         .unwrap();
@@ -493,6 +693,7 @@ mod tests {
         let err = login(
             &app(&clerk),
             &store,
+            CALLBACK_TIMEOUT,
             browser("code=the-code&state=forged", Arc::default()),
         )
         .unwrap_err();
@@ -510,6 +711,7 @@ mod tests {
         let err = login(
             &app(&clerk),
             &store,
+            CALLBACK_TIMEOUT,
             browser(
                 "error=access_denied&error_description=The+user+denied+access&state={state}",
                 Arc::default(),
@@ -519,6 +721,48 @@ mod tests {
 
         assert!(err.to_string().contains("The user denied access"), "{err}");
         assert_eq!(store.only(), None);
+    }
+
+    fn session_stream(app: &ClerkApp, store: &dyn SessionStore) -> String {
+        let mut out = Vec::new();
+        session_json(app, store, &mut Events::new(&mut out)).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_mac_with_a_session_that_can_be_refreshed_is_signed_in() {
+        let clerk = mockito::Server::new();
+        let app = app(&clerk);
+        let store = MemoryStore::default();
+        let expired = Session {
+            access_token: "at-old".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: now() - 10,
+        };
+        store.save(&app.session_key(), &expired).unwrap();
+
+        assert_eq!(
+            session_stream(&app, &store),
+            include_str!("../../../fixtures/cli-json/session-signed-in.jsonl")
+        );
+    }
+
+    #[test]
+    fn a_mac_whose_session_expired_with_no_way_to_refresh_it_is_signed_out() {
+        let clerk = mockito::Server::new();
+        let app = app(&clerk);
+        let store = MemoryStore::default();
+        let expired = Session {
+            access_token: "at-old".into(),
+            refresh_token: None,
+            expires_at: now() - 10,
+        };
+        store.save(&app.session_key(), &expired).unwrap();
+
+        assert_eq!(
+            session_stream(&app, &store),
+            include_str!("../../../fixtures/cli-json/session-signed-out.jsonl")
+        );
     }
 
     #[test]

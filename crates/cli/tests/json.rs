@@ -78,6 +78,27 @@ fn status_with_nothing_mounted_matches_the_recording() {
 }
 
 #[test]
+fn session_on_a_mac_that_never_signed_in_matches_the_recording() {
+    let output = slashfs(&["--json", "--network", "galileo", "session"]);
+
+    assert!(output.status.success(), "{}", output.status);
+    assert_eq!(
+        stdout(&output),
+        include_str!("../../../fixtures/cli-json/session-signed-out.jsonl")
+    );
+}
+
+#[test]
+fn session_without_json_says_to_log_in_and_fails() {
+    let output = slashfs(&["session"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not signed in for 0G Galileo"), "{stderr}");
+    assert!(stderr.contains("slashfs login"), "{stderr}");
+}
+
+#[test]
 fn status_takes_the_network_like_every_command() {
     let output = slashfs(&["--json", "--network", "mainnet", "status"]);
 
