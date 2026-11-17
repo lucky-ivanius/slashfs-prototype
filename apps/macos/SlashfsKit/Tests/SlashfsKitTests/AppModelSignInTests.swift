@@ -97,6 +97,13 @@ struct AppModelSignInTests {
         #expect(state.needsSignIn == needsSignIn)
     }
 
+    @Test func onboardingAsksMacOSToLetSlashfsPostNotifications() async {
+        await model.askToAllowNotifications()
+
+        #expect(desktop.timesAskedToAllowNotifications == 1)
+        #expect(fake.hasRun == false)
+    }
+
     @Test func nothingIsReadBeforeTheFirstRead() {
         #expect(model.signIn == .notRead)
         #expect(fake.hasRun == false)

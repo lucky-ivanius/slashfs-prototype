@@ -7,8 +7,8 @@ the CLI writes. Debug builds use Galileo and release builds mainnet.
 | Path | What it is |
 | :-- | :-- |
 | `project.yml` | The XcodeGen spec. The generated `slashfs.xcodeproj` is not committed. |
-| `slashfs/` | The App target: the SwiftUI views (the menu, and the onboarding window in `Onboarding/`), the build's network, the CLI's path, and the AppKit calls behind `Desktop`. |
-| `SlashfsKit/` | A local Swift package with the App's logic: `CLI`, the only code that starts a process, and `AppModel`, the state the views render. `AppModel` asks macOS to open a URL or bring the App to the front through `Desktop`, which the tests replace. Its tests use Swift Testing. |
+| `slashfs/` | The App target: the SwiftUI views (the menu, and the onboarding window in `Onboarding/`), the build's network, the CLI's path, and the AppKit and UserNotifications calls behind `Desktop`. |
+| `SlashfsKit/` | A local Swift package with the App's logic: `CLI`, the only code that starts a process, and `AppModel`, the state the views render. `AppModel` lists the Drives each time the menu opens, watches the status with `status --watch` while the menu or a window is open, and reads it every 10 s otherwise. It asks macOS to open a URL, bring the App to the front, or allow notifications through `Desktop`, which the tests replace. Its tests use Swift Testing. |
 | `scripts/build-cli.sh` | The build phase that runs `cargo build --release --locked` and puts the CLI in the bundle. |
 
 Build and test from this folder. You need Xcode, XcodeGen (`brew install xcodegen`) and a Rust

@@ -12,8 +12,11 @@ struct SignedInView: View {
                 .accessibilityHidden(true)
             Text("Signed in")
                 .font(.title)
-            Text("This Mac is signed in to slashfs.")
-                .foregroundStyle(.secondary)
+            Text(
+                "This Mac is signed in to slashfs. Allow its notifications, so slashfs can tell you if saved changes ever fail to reach 0G."
+            )
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.secondary)
         }
         Button("Close", action: close)
             .controlSize(.large)

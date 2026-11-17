@@ -36,6 +36,15 @@ struct OnboardingView: View {
         .task(id: isSigningIn) {
             await signInIfStarted()
         }
+        .task(id: model.signIn == .signedIn) {
+            await askToAllowNotificationsOnceSignedIn()
+        }
+        .onAppear {
+            model.surfaceAppeared(WindowID.onboarding)
+        }
+        .onDisappear {
+            model.surfaceDisappeared(WindowID.onboarding)
+        }
     }
 
     private func startSignIn() {
@@ -57,6 +66,13 @@ struct OnboardingView: View {
         if Task.isCancelled == false {
             isSigningIn = false
         }
+    }
+
+    /// Asked during onboarding, so the CLI's first notification, such as changes lost at a
+    /// logout, isn't dropped.
+    private func askToAllowNotificationsOnceSignedIn() async {
+        guard model.signIn == .signedIn else { return }
+        await model.askToAllowNotifications()
     }
 
     /// Onboarding has nothing to do on a Mac that is already signed in, as when macOS opens

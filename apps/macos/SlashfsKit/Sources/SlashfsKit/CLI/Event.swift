@@ -9,6 +9,9 @@ enum Event: Sendable {
     /// The command asks for this web page to be opened in the user's browser, as `login`
     /// does with its sign-in page.
     case openURL(URL)
+    /// One report of `status --watch`: every Drive mounted on this Mac, as `status` lists
+    /// them.
+    case status([MountedDrive])
     /// Another event before the final one, such as `progress`. Nothing reads these yet.
     case other
 
@@ -47,6 +50,11 @@ enum Event: Sendable {
                 throw .unreadableOutput
             }
             self = .openURL(url)
+        case "status":
+            guard let body = try? decoder.decode(StatusResult.self, from: data) else {
+                throw .unreadableOutput
+            }
+            self = .status(body.drives)
         default:
             self = .other
         }
@@ -56,7 +64,7 @@ enum Event: Sendable {
     var isFinal: Bool {
         switch self {
         case .result, .error: true
-        case .openURL, .other: false
+        case .openURL, .status, .other: false
         }
     }
 

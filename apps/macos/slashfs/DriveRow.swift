@@ -1,36 +1,27 @@
 import SlashfsKit
 import SwiftUI
 
-/// One mounted Drive in the menu: its name, Pending bytes and last Commit.
+/// One Drive in the menu: its name, whether it mounts at login, and its mount's state.
 struct DriveRow: View {
-    let drive: MountedDrive
+    let name: String
+    let mountsAtLogin: Bool
+    let mount: DriveMount
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let status = drive.status {
-                Text(status.name)
+            HStack(alignment: .firstTextBaseline) {
+                Text(name)
                     .font(.headline)
-                Text("Pending: \(pending(status))")
-                    .foregroundStyle(.secondary)
-                if let commit = status.lastCommit {
-                    Text("Last Commit: \(commit.date, format: .relative(presentation: .named))")
+                Spacer()
+                if mountsAtLogin {
+                    Label("Mounts at login", systemImage: "power")
+                        .labelStyle(.iconOnly)
                         .foregroundStyle(.secondary)
-                } else {
-                    Text("Last Commit: none since it was mounted")
-                        .foregroundStyle(.secondary)
+                        .help("Mounts at login")
                 }
-            } else {
-                Text(drive.mountpoint)
-                    .font(.headline)
-                Text("Mounted, but its server isn't answering")
-                    .foregroundStyle(.secondary)
             }
+            MountDetails(mount: mount)
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private func pending(_ status: DriveStatus) -> String {
-        guard status.isPending else { return String(localized: "nothing") }
-        return Int64(clamping: status.pendingBytes).formatted(.byteCount(style: .file))
     }
 }

@@ -9,10 +9,13 @@ final class FakeDesktop {
     private(set) var openedURLs: [URL] = []
     /// How many times the App was brought to the front.
     private(set) var timesBroughtToFront = 0
+    /// How many times the user was asked to allow notifications.
+    private(set) var timesAskedToAllowNotifications = 0
 
     var desktop: Desktop {
         Desktop(
             openInBrowser: { self.openedURLs.append($0) },
-            bringAppToFront: { self.timesBroughtToFront += 1 })
+            bringAppToFront: { self.timesBroughtToFront += 1 },
+            askToAllowNotifications: { self.timesAskedToAllowNotifications += 1 })
     }
 }

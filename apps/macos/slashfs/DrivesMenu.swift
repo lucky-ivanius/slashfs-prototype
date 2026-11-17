@@ -2,32 +2,38 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The menu bar item's window: the Drives mounted on this Mac.
+/// The menu bar item's window: every Drive the user owns, with the mounted ones' status.
 struct DrivesMenu: View {
     let model: AppModel
 
-    /// How many times the window has opened. Each opening reads the status again.
+    /// How many times the window has opened. Each opening lists the Drives again.
     @State private var openings = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            StatusView(status: model.status)
+            DriveListView(drives: model.drives, status: model.status)
             Divider()
-            if model.signIn.needsSignIn {
+            if model.offersSignIn {
                 SignInMenuItem()
             }
             Button("Quit slashfs", action: quit)
                 .keyboardShortcut("q")
         }
         .padding(12)
-        .frame(width: 280, alignment: .leading)
+        .frame(width: 300, alignment: .leading)
+        .background(MenuWindowObserver(isOpenChanged: menuOpenedOrClosed))
         .task(id: openings) {
-            await model.readStatus()
+            await model.readDrives()
         }
-        // The window becomes key each time the menu opens.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) {
-            _ in
+    }
+
+    /// The status is watched live while the menu is open.
+    private func menuOpenedOrClosed(_ isOpen: Bool) {
+        if isOpen {
             openings += 1
+            model.surfaceAppeared(WindowID.menu)
+        } else {
+            model.surfaceDisappeared(WindowID.menu)
         }
     }
 

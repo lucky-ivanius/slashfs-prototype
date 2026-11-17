@@ -12,6 +12,12 @@ enum Recording: String {
     case loginSignedIn = "login-signed-in"
     case loginTimedOut = "login-timed-out"
     case loginCancelled = "login-cancelled"
+    case drivesListed = "drives-listed"
+    case drivesEmpty = "drives-empty"
+    case drivesNotSignedIn = "drives-not-signed-in"
+    case drivesNoMasterKey = "drives-no-master-key"
+    case statusWatchCommit = "status-watch-commit"
+    case statusWatchBlocked = "status-watch-blocked"
 
     /// `fixtures/cli-json/`, found from this file's place in the repo:
     /// `apps/macos/SlashfsKit/Tests/SlashfsKitTests/Support/Recording.swift`.

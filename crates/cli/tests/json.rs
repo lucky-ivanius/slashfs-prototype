@@ -2,7 +2,9 @@
 //! the recorded event streams in `fixtures/cli-json/`. The macOS App's tests replay the
 //! same recordings, so a change here is a change to the App's contract.
 
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 /// Runs `slashfs` signed in to nothing, so no command can reach a Relayer.
 fn slashfs(args: &[&str]) -> Output {
@@ -96,6 +98,80 @@ fn session_without_json_says_to_log_in_and_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not signed in for 0G Galileo"), "{stderr}");
     assert!(stderr.contains("slashfs login"), "{stderr}");
+}
+
+#[test]
+fn listing_drives_on_a_mac_that_never_signed_in_ends_with_not_signed_in() {
+    let output = slashfs(&["--json", "--network", "galileo", "drives"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        include_str!("../../../fixtures/cli-json/drives-not-signed-in.jsonl")
+    );
+}
+
+#[test]
+fn status_watch_sends_a_report_at_once_and_ends_quietly_when_killed() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slashfs"))
+        .args(["--json", "status", "--watch"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run slashfs");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: `kill` only sends a signal. `pid` is our own child, which hasn't been waited
+    // for, so its ID can't have been reused.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let status = child.wait().unwrap();
+
+    let event: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(event["v"], 1, "{event}");
+    assert_eq!(event["event"], "status", "{event}");
+    assert!(event["drives"].is_array(), "{event}");
+    if !a_drive_is_mounted() {
+        assert_eq!(first, "{\"v\":1,\"event\":\"status\",\"drives\":[]}\n");
+    }
+    // Only whole `status` events, and no final event: a watch ends when it is killed.
+    for line in rest.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["event"], "status", "{event}");
+    }
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+#[test]
+fn status_watch_stops_by_itself_once_the_program_that_started_it_has_gone() {
+    // The shell starts the watch in the background and exits at once, as an App that
+    // crashes would.
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#""$0" --json status --watch > /dev/null 2>&1 & echo $!"#,
+            env!("CARGO_BIN_EXE_slashfs"),
+        ])
+        .output()
+        .expect("run sh");
+    let pid: libc::pid_t = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let give_up = Instant::now() + Duration::from_secs(10);
+    // SAFETY: signal 0 only checks that the process exists. Its ID could only be reused
+    // after it has exited, which is what the loop waits for.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < give_up, "the watch kept running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
