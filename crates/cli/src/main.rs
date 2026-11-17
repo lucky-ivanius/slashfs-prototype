@@ -19,15 +19,20 @@
 //! - `slashfs agent install <drive>` installs a launchd agent that mounts the Drive at
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
+//! With `--json`, a command writes only JSON events to stdout, for the Apps (see
+//! [`json`]). So far only `status` has JSON output; any other command ends with a
+//! `json_unsupported` error.
+//!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
 //! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
 //!
-//! Every command defaults to 0G Galileo. See [`storage_backend`] for the networks and the
+//! Every command defaults to 0G Galileo; `--network` picks another. See [`storage_backend`] for the networks and the
 //! services each one uses.
 
 mod agent;
 mod drives;
+mod json;
 mod keys;
 mod memory_pressure;
 mod mount_cmd;
@@ -41,12 +46,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use slashfs_core::lease::{LeaseConfig, LeaseHolder, LeaseStatus};
 use slashfs_core::relayer::RelayerError;
 use slashfs_core::{Head, SourceDir, Storage};
 
 use drives::DriveDirectory;
+use json::{CodedError, ErrorCode};
 use keys::MasterKeyStore;
 use storage_backend::{Access, Network, Services};
 
@@ -54,6 +60,16 @@ use storage_backend::{Access, Network, Services};
 #[derive(Parser)]
 #[command(name = "slashfs", version)]
 struct Cli {
+    /// Write only newline-delimited JSON events to stdout, for the Apps and for scripts.
+    /// Each command ends with one `result` or `error` event.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// The 0G network to work on. Each network has its own Relayer and its own Drives.
+    /// `status` and `unmount` cover the Drives of every network.
+    #[arg(long, global = true, value_enum, default_value_t = Network::Galileo)]
+    network: Network,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -64,11 +80,7 @@ enum Command {
     ///
     /// Opens the sign-in page in your browser and waits for you to finish. The session is
     /// kept in the macOS Keychain.
-    Login {
-        /// The network to sign in for. Each 0G network has its own Relayer.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
-    },
+    Login,
 
     /// Set slashfs up on this Mac, and make a Drive.
     ///
@@ -79,21 +91,13 @@ enum Command {
         /// The new Drive's name. It is only ever stored encrypted.
         #[arg(default_value = drives::DEFAULT_DRIVE_NAME)]
         name: String,
-
-        /// The network to make the Drive on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
     },
 
     /// Put your Master Key on this Mac from your Recovery Phrase.
     ///
     /// Use it on a new Mac, or if this Mac's Keychain lost the Master Key. The phrase is
     /// read from the terminal without being shown, or from stdin if that is not a terminal.
-    Recover {
-        /// The network your Drives are on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
-    },
+    Recover,
 
     /// Commit a local folder as the whole content of a Drive, and verify the round-trip.
     Seed {
@@ -102,10 +106,6 @@ enum Command {
 
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
-
-        /// The network the Drive is on. The Relayer pays.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
     },
 
     /// Read a file back from a Drive and write it to stdout.
@@ -115,10 +115,6 @@ enum Command {
 
         /// Slash-separated path of the file within the Drive.
         path: String,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
     },
 
     /// Mount a Drive and serve it until it is unmounted.
@@ -137,10 +133,6 @@ enum Command {
         /// An empty folder to mount the Drive on. Created if missing. Defaults to
         /// `~/slashfs/<Drive name>`.
         mountpoint: Option<PathBuf>,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
 
         /// Take the Drive over from the Mac writing to it, and mount it for writing here.
         /// That Mac Commits what it has Pending and turns read-only first; this waits for
@@ -183,10 +175,6 @@ enum AgentCommand {
     Install {
         /// The Drive's name.
         drive: String,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
     },
 
     /// Remove the agent: unmount its Drives once what they have Pending is Committed, and
@@ -198,34 +186,37 @@ enum AgentCommand {
     Run {
         /// The Drive's ID, in hex.
         drive_id: String,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
     },
 }
 
+/// The exit status of a command line that does not parse, as clap gives it.
+const USAGE_EXIT: u8 = 2;
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(e) => return parse_failed(&e),
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => return parse_failed(&e.format(&mut Cli::command())),
+    };
+    let network = cli.network;
     match cli.command {
+        None if cli.json => {
+            json::error(ErrorCode::Usage, "no command was given");
+            ExitCode::from(USAGE_EXIT)
+        }
         None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
-        Some(Command::Login { network }) => run(|| cmd_login(network)),
-        Some(Command::Init { name, network }) => run(|| cmd_init(&name, network)),
-        Some(Command::Recover { network }) => run(|| cmd_recover(network)),
-        Some(Command::Seed {
-            drive,
-            dir,
-            network,
-        }) => run(|| cmd_seed(&drive, &dir, network)),
-        Some(Command::Cat {
-            drive,
-            path,
-            network,
-        }) => run(|| cmd_cat(&drive, &path, network)),
+        Some(command) if cli.json => run_json(&command, &command_name(&matches)),
+        Some(Command::Login) => run(|| cmd_login(network)),
+        Some(Command::Init { name }) => run(|| cmd_init(&name, network)),
+        Some(Command::Recover) => run(|| cmd_recover(network)),
+        Some(Command::Seed { drive, dir }) => run(|| cmd_seed(&drive, &dir, network)),
+        Some(Command::Cat { drive, path }) => run(|| cmd_cat(&drive, &path, network)),
         Some(Command::Mount {
             drive,
             mountpoint,
-            network,
             take_over,
         }) => run(|| {
             init_logging();
@@ -236,13 +227,69 @@ fn main() -> ExitCode {
         }
         Some(Command::Status) => run(mount_cmd::status),
         Some(Command::Agent { command }) => match command {
-            AgentCommand::Install { drive, network } => run(|| agent::cmd_install(&drive, network)),
+            AgentCommand::Install { drive } => run(|| agent::cmd_install(&drive, network)),
             AgentCommand::Uninstall => run(agent::cmd_uninstall),
-            AgentCommand::Run { drive_id, network } => run(|| {
+            AgentCommand::Run { drive_id } => run(|| {
                 init_logging();
                 agent::cmd_run(&drive_id, network)
             }),
         },
+    }
+}
+
+/// Reports a command line that does not parse: as clap does, or as an `error` event under
+/// `--json`. `--help` and `--version` print as usual either way.
+fn parse_failed(e: &clap::Error) -> ExitCode {
+    if !e.use_stderr() || !json_requested(std::env::args_os().skip(1)) {
+        e.exit();
+    }
+    json::error(ErrorCode::Usage, &usage_message(&e.to_string()));
+    ExitCode::from(USAGE_EXIT)
+}
+
+/// Whether `args` ask for `--json`, for a command line clap could not parse.
+fn json_requested(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json")
+}
+
+/// What is wrong with a command line, from clap's message, on one line and without the
+/// usage that follows it.
+fn usage_message(clap_message: &str) -> String {
+    let problem = clap_message.split("\n\n").next().unwrap_or_default();
+    let problem = problem.strip_prefix("error: ").unwrap_or(problem);
+    problem.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The command `matches` holds, as it is typed, such as `agent install`.
+fn command_name(matches: &clap::ArgMatches) -> String {
+    let mut names = Vec::new();
+    let mut level = matches;
+    while let Some((name, next)) = level.subcommand() {
+        names.push(name);
+        level = next;
+    }
+    names.join(" ")
+}
+
+/// Runs `command`, typed as `name`, under `--json`: its events on stdout, ending in one
+/// `result` or `error`.
+fn run_json(command: &Command, name: &str) -> ExitCode {
+    let done = match command {
+        Command::Status => mount_cmd::status_json(),
+        _ => Err(CodedError::new(
+            ErrorCode::JsonUnsupported,
+            format!("`slashfs {name}` has no --json output yet"),
+        )
+        .into()),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            json::error(ErrorCode::of(&err), &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -490,6 +537,70 @@ mod tests {
             dir.insert_file(*name, bytes.to_vec());
         }
         dir
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_command_is_named_as_it_is_typed() {
+        let matches = Cli::command()
+            .try_get_matches_from(["slashfs", "--json", "agent", "install", "Drive"])
+            .unwrap();
+
+        assert_eq!(command_name(&matches), "agent install");
+    }
+
+    #[test]
+    fn the_network_still_follows_the_command_as_installed_launchd_jobs_give_it() {
+        let cli = Cli::try_parse_from(["slashfs", "agent", "run", "--network", "mainnet", "ab12"])
+            .unwrap();
+
+        assert_eq!(cli.network, Network::Mainnet);
+        assert!(!cli.json);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Agent {
+                command: AgentCommand::Run { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn json_and_the_network_go_before_or_after_the_command() {
+        for args in [
+            &["slashfs", "--json", "--network", "mainnet", "status"][..],
+            &["slashfs", "status", "--json", "--network", "mainnet"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+
+            assert!(cli.json, "{args:?}");
+            assert_eq!(cli.network, Network::Mainnet, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_usage_message_is_the_problem_on_one_line() {
+        let clap_message = "error: the following required arguments were not provided:\n  \
+                            <DRIVE>\n\nUsage: slashfs mount <DRIVE> [MOUNTPOINT]\n\nFor more \
+                            information, try '--help'.\n";
+
+        assert_eq!(
+            usage_message(clap_message),
+            "the following required arguments were not provided: <DRIVE>"
+        );
+    }
+
+    #[test]
+    fn json_is_asked_for_only_before_a_double_dash() {
+        let args = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            list.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert!(json_requested(args(&["status", "--json", "--bad"])));
+        assert!(!json_requested(args(&["cat", "--", "--json"])));
     }
 
     #[test]
