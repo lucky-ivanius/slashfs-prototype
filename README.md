@@ -33,7 +33,7 @@ Because old manifests are never changed, every commit is a complete version of t
 
 | Platform | Mount backend | Status |
 | :-- | :-- | :-- |
-| macOS | Loopback NFS server in userspace (no kext, no reboot) | In progress |
+| macOS | Menu bar App over a loopback NFS server in userspace (no kext, no reboot) | In progress |
 | Linux | libfuse | Planned |
 | Windows | WinFSP / ProjectedFS | Later |
 
@@ -43,7 +43,8 @@ Because old manifests are never changed, every commit is a complete version of t
 | :-- | :-- |
 | `crates/core` | The engine. No knowledge of NFS. |
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
-| `crates/cli` | The `slashfs` binary. |
+| `crates/cli` | The `slashfs` binary, the CLI. |
+| `apps/macos` | The macOS App (SwiftUI). It wraps the CLI bundled inside it (ADR-0013). |
 | `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 

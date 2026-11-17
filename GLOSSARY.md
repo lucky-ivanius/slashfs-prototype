@@ -56,6 +56,16 @@ _Avoid_: Lock, writer token
 Data an app has saved that is not yet part of a Commit. It lives only in RAM and is lost if the client stops before committing it.
 _Avoid_: Dirty, unsynced, cached
 
+## Programs
+
+**App**:
+The graphical slashfs program for one platform, such as the macOS App. It is how most users set up and use their Drives.
+_Avoid_: GUI, frontend, desktop client
+
+**CLI**:
+The `slashfs` command, for development and advanced users. It can do everything the App does, and more.
+_Avoid_: Binary, tool
+
 ## Infrastructure
 
 **Relayer**:
