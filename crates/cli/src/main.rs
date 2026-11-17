@@ -15,7 +15,7 @@
 //!   One Mac at a time holds a Drive's Writer Lease and writes to it; on any other it
 //!   mounts read-only. `--take-over` moves the lease to this Mac (SPEC §5.6).
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
-//! - `slashfs drives` lists the user's Drives, whether each is mounted here, and whether it
+//! - `slashfs drive list` lists the user's Drives, whether each is mounted here, and whether it
 //!   mounts at login.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
 //!   `--watch` keeps it running, and shows the status again each time it changes.
@@ -24,7 +24,7 @@
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! With `--json`, a command writes only JSON events to stdout, for the Apps (see
-//! [`json`]). So far `login`, `session`, `drives` and `status` have JSON output; any other
+//! [`json`]). So far `login`, `session`, `drive list` and `status` have JSON output; any other
 //! command ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
 //! the sign-in URL as an `open_url` event for the App to open.
 //!
@@ -36,8 +36,8 @@
 //! services each one uses.
 
 mod agent;
+mod drive_cmd;
 mod drives;
-mod drives_cmd;
 mod json;
 mod keys;
 mod memory_pressure;
@@ -162,9 +162,11 @@ enum Command {
         force: bool,
     },
 
-    /// List your Drives on the network, whether each is mounted here, and whether it
-    /// mounts at login.
-    Drives,
+    /// Your Drives on the network.
+    Drive {
+        #[command(subcommand)]
+        command: DriveCommand,
+    },
 
     /// Show how much each mounted Drive has Pending, and when it last Committed.
     Status {
@@ -185,6 +187,13 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum DriveCommand {
+    /// List your Drives on the network, whether each is mounted here, and whether it
+    /// mounts at login.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -249,7 +258,9 @@ fn main() -> ExitCode {
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
-        Some(Command::Drives) => run(|| drives_cmd::cmd_drives(network)),
+        Some(Command::Drive {
+            command: DriveCommand::List,
+        }) => run(|| drive_cmd::cmd_list(network)),
         Some(Command::Status { watch: false }) => run(mount_cmd::status),
         Some(Command::Status { watch: true }) => run(watch::status_watch),
         Some(Command::Session) => run(|| cmd_session(network)),
@@ -313,7 +324,9 @@ fn run_json(command: &Command, name: &str, network: Network) -> ExitCode {
                 &mut events,
             )
         }),
-        Command::Drives => drives_cmd::drives_json(network, &mut events),
+        Command::Drive {
+            command: DriveCommand::List,
+        } => drive_cmd::list_json(network, &mut events),
         Command::Status { watch: false } => mount_cmd::status_json(&mut events),
         Command::Status { watch: true } => watch::status_watch_json(&mut events),
         Command::Session => Services::for_network(network).and_then(|services| {

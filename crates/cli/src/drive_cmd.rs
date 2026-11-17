@@ -1,4 +1,4 @@
-//! `slashfs drives` (issue #38): every Drive the user owns on the network, whether it is
+//! `slashfs drive list` (issue #38): every Drive the user owns on the network, whether it is
 //! mounted on this Mac, and whether "Mount at login" is on for it.
 //!
 //! The Drives and their names come from the Relayer, unsealed with the Master Key in the
@@ -51,7 +51,7 @@ impl ThisMac {
     }
 }
 
-/// One of the user's Drives, as `drives` lists it.
+/// One of the user's Drives, as `drive list` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     /// The Drive's name.
@@ -93,25 +93,25 @@ pub fn list(
     Ok(listed)
 }
 
-/// `slashfs drives`: lists the user's Drives on `network` for people.
+/// `slashfs drive list`: lists the user's Drives on `network` for people.
 ///
 /// # Errors
 ///
 /// Returns an error if the user is not signed in, this Mac has no Master Key for their
 /// Drives, or the Relayer, the Keychain or the mount table fails.
-pub fn cmd_drives(network: Network) -> Result<()> {
+pub fn cmd_list(network: Network) -> Result<()> {
     let (directory, keys) = drives::signed_in(network)?;
     let listed = list(&directory, &keys, &ThisMac::read()?)?;
     print!("{}", describe(&listed, network));
     Ok(())
 }
 
-/// [`cmd_drives`] under `--json`: one `result` event listing the Drives.
+/// [`cmd_list`] under `--json`: one `result` event listing the Drives.
 ///
 /// # Errors
 ///
-/// As [`cmd_drives`].
-pub fn drives_json(network: Network, events: &mut Events<impl Write>) -> Result<()> {
+/// As [`cmd_list`].
+pub fn list_json(network: Network, events: &mut Events<impl Write>) -> Result<()> {
     let (directory, keys) = drives::signed_in(network)?;
     send_list(&directory, &keys, &ThisMac::read()?, events)
 }
@@ -130,7 +130,7 @@ fn send_list(
     Ok(())
 }
 
-/// `listed` as `slashfs drives` shows it: one line per Drive.
+/// `listed` as `slashfs drive list` shows it: one line per Drive.
 fn describe(listed: &[Listed], network: Network) -> String {
     if listed.is_empty() {
         return format!(
@@ -251,7 +251,7 @@ mod tests {
         (mac, jobs)
     }
 
-    /// The stream `drives --json` writes against `directory`, `keys` and `this_mac`,
+    /// The stream `drive list --json` writes against `directory`, `keys` and `this_mac`,
     /// ending with an `error` event as `main` sends it if the listing fails.
     fn stream(
         directory: &dyn DriveDirectory,
@@ -291,7 +291,7 @@ mod tests {
 
         assert_eq!(
             out,
-            include_str!("../../../fixtures/cli-json/drives-listed.jsonl")
+            include_str!("../../../fixtures/cli-json/drive-list.jsonl")
         );
     }
 
@@ -304,7 +304,7 @@ mod tests {
 
         assert_eq!(
             out,
-            include_str!("../../../fixtures/cli-json/drives-empty.jsonl")
+            include_str!("../../../fixtures/cli-json/drive-list-empty.jsonl")
         );
     }
 
@@ -317,7 +317,7 @@ mod tests {
 
         assert_eq!(
             out,
-            include_str!("../../../fixtures/cli-json/drives-no-master-key.jsonl")
+            include_str!("../../../fixtures/cli-json/drive-list-no-master-key.jsonl")
         );
     }
 

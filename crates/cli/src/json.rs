@@ -18,7 +18,7 @@ use slashfs_core::relayer::RelayerError;
 use slashfs_nfs::mount::Mounted;
 
 use crate::status::{self, Report};
-use crate::{agent, drives_cmd};
+use crate::{agent, drive_cmd};
 
 /// The contract's major version, sent as every event's `"v"`.
 pub const VERSION: u32 = 1;
@@ -190,14 +190,14 @@ pub struct SessionResult {
     pub signed_in: bool,
 }
 
-/// `drives`' result: every Drive the user owns on the network, empty when they have none.
+/// `drive list`'s result: every Drive the user owns on the network, empty when they have none.
 #[derive(Debug, Serialize)]
 pub struct DrivesResult<'a> {
     /// The Drives, by name.
     pub drives: Vec<ListedDrive<'a>>,
 }
 
-/// One of the user's Drives in `drives`' result.
+/// One of the user's Drives in `drive list`'s result.
 #[derive(Debug, Serialize)]
 pub struct ListedDrive<'a> {
     /// The Drive ID, in hex. It is not secret: every Pack's 0G tag carries it (SPEC §8).
@@ -211,8 +211,8 @@ pub struct ListedDrive<'a> {
     mount_at_login: bool,
 }
 
-impl<'a> From<&'a drives_cmd::Listed> for ListedDrive<'a> {
-    fn from(drive: &'a drives_cmd::Listed) -> Self {
+impl<'a> From<&'a drive_cmd::Listed> for ListedDrive<'a> {
+    fn from(drive: &'a drive_cmd::Listed) -> Self {
         Self {
             id: agent::hex(&drive.id),
             name: &drive.name,

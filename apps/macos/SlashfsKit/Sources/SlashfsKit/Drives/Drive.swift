@@ -1,4 +1,4 @@
-/// One of the user's Drives on the App's network, as `slashfs drives` lists it.
+/// One of the user's Drives on the App's network, as `slashfs drive list` lists it.
 public struct Drive: Sendable, Equatable, Identifiable, Decodable {
     /// The Drive ID, in hex.
     public let id: String

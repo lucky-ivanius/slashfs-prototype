@@ -3,11 +3,11 @@ import Testing
 
 @testable import SlashfsKit
 
-/// The menu's list of every Drive, as the state model reads it from `slashfs drives --json`
+/// The menu's list of every Drive, as the state model reads it from `slashfs drive list --json`
 /// and merges in what `slashfs status --json` says about the mounted ones.
 @MainActor
 struct AppModelDrivesTests {
-    /// The Drives in fixtures/cli-json/drives-listed.jsonl.
+    /// The Drives in fixtures/cli-json/drive-list.jsonl.
     static let archive = Drive(
         id: String(repeating: "44", count: 32), name: "Archive", mountpoint: nil,
         mountsAtLogin: true)
@@ -32,16 +32,16 @@ struct AppModelDrivesTests {
     }
 
     @Test func everyDriveIsListedMountedOrNotWithWhetherItMountsAtLogin() async throws {
-        try fake.replay(.drivesListed)
+        try fake.replay(.driveList)
 
         await model.readDrives()
 
-        #expect(try fake.arguments() == ["--json", "--network", "galileo", "drives"])
+        #expect(try fake.arguments() == ["--json", "--network", "galileo", "drive", "list"])
         #expect(model.drives == .read([Self.archive, Self.notes, Self.photos, Self.work]))
     }
 
     @Test func anAccountWithNoDrivesListsNone() async throws {
-        try fake.replay(.drivesEmpty)
+        try fake.replay(.driveListEmpty)
 
         await model.readDrives()
 
@@ -49,7 +49,7 @@ struct AppModelDrivesTests {
     }
 
     @Test func aMacThatIsNotSignedInSaysSoAndOffersSignIn() async throws {
-        try fake.replay(.drivesNotSignedIn, then: .exit(1))
+        try fake.replay(.driveListNotSignedIn, then: .exit(1))
         #expect(model.offersSignIn == false)
 
         await model.readDrives()
@@ -59,7 +59,7 @@ struct AppModelDrivesTests {
     }
 
     @Test func aMacWithoutTheMasterKeySaysSo() async throws {
-        try fake.replay(.drivesNoMasterKey, then: .exit(1))
+        try fake.replay(.driveListNoMasterKey, then: .exit(1))
 
         await model.readDrives()
 

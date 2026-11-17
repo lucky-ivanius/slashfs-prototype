@@ -40,11 +40,11 @@ public final class AppModel {
         signIn.needsSignIn || drives == .failed(.notSignedIn)
     }
 
-    /// Lists the user's Drives, with `slashfs drives`. If the listing is cancelled, the
+    /// Lists the user's Drives, with `slashfs drive list`. If the listing is cancelled, the
     /// Drives stay as they were.
     public func readDrives() async {
         do {
-            let result = try await cli.result(of: ["drives"], as: DrivesResult.self)
+            let result = try await cli.result(of: ["drive", "list"], as: DrivesResult.self)
             drives = .read(result.drives)
         } catch let error as CLIError {
             drives = .failed(DrivesFailure(error))

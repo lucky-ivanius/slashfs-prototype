@@ -19,10 +19,10 @@ Two test suites read these files:
 | `status-drives.jsonl` | `status` with two answering Drives and one that isn't answering | `crates/cli/src/json.rs`'s unit test, which builds the result from status reports |
 | `status-watch-commit.jsonl` | `status --watch` while a Commit runs and then lands: one `status` event per change | `crates/cli/src/watch.rs`'s unit tests, which feed it status reports |
 | `status-watch-blocked.jsonl` | `status --watch` while another Mac takes the Writer Lease over, and the Drive turns read-only and blocked | `crates/cli/src/watch.rs`'s unit tests |
-| `drives-listed.jsonl` | `drives` with four Drives: mounted or not, with "Mount at login" on or off | `crates/cli/src/drives_cmd.rs`'s unit tests, against a local fake Relayer |
-| `drives-empty.jsonl` | `drives` for an account with no Drives | `crates/cli/src/drives_cmd.rs`'s unit tests |
-| `drives-no-master-key.jsonl` | `drives` on a Mac with no Master Key for the account's Drives | `crates/cli/src/drives_cmd.rs`'s unit tests |
-| `drives-not-signed-in.jsonl` | `drives` on a Mac that isn't signed in | `crates/cli/tests/json.rs`, running the binary |
+| `drive-list.jsonl` | `drive list` with four Drives: mounted or not, with "Mount at login" on or off | `crates/cli/src/drive_cmd.rs`'s unit tests, against a local fake Relayer |
+| `drive-list-empty.jsonl` | `drive list` for an account with no Drives | `crates/cli/src/drive_cmd.rs`'s unit tests |
+| `drive-list-no-master-key.jsonl` | `drive list` on a Mac with no Master Key for the account's Drives | `crates/cli/src/drive_cmd.rs`'s unit tests |
+| `drive-list-not-signed-in.jsonl` | `drive list` on a Mac that isn't signed in | `crates/cli/tests/json.rs`, running the binary |
 | `error-json-unsupported.jsonl` | `cat`, which has no `--json` output yet | `crates/cli/tests/json.rs`, running the binary |
 | `login-signed-in.jsonl` | `login`: the sign-in URL, then a sign-in that succeeds | `crates/cli/src/sign_in.rs`'s unit tests, against a fake Clerk and session store |
 | `login-timed-out.jsonl` | `login` when nobody finishes signing in within 5 minutes | `crates/cli/src/sign_in.rs`'s unit tests, with a shorter wait |

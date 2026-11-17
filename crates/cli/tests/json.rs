@@ -101,13 +101,13 @@ fn session_without_json_says_to_log_in_and_fails() {
 }
 
 #[test]
-fn listing_drives_on_a_mac_that_never_signed_in_ends_with_not_signed_in() {
-    let output = slashfs(&["--json", "--network", "galileo", "drives"]);
+fn drive_list_on_a_mac_that_never_signed_in_ends_with_not_signed_in() {
+    let output = slashfs(&["--json", "--network", "galileo", "drive", "list"]);
 
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stdout(&output),
-        include_str!("../../../fixtures/cli-json/drives-not-signed-in.jsonl")
+        include_str!("../../../fixtures/cli-json/drive-list-not-signed-in.jsonl")
     );
 }
 
