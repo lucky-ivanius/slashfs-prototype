@@ -16,12 +16,14 @@
 //!   mounts read-only. `--take-over` moves the lease to this Mac (SPEC §5.6).
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
+//! - `slashfs session` says whether this Mac is signed in on the network.
 //! - `slashfs agent install <drive>` installs a launchd agent that mounts the Drive at
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! With `--json`, a command writes only JSON events to stdout, for the Apps (see
-//! [`json`]). So far only `status` has JSON output; any other command ends with a
-//! `json_unsupported` error.
+//! [`json`]). So far `login`, `session` and `status` have JSON output; any other command
+//! ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
+//! the sign-in URL as an `open_url` event for the App to open.
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
@@ -52,7 +54,7 @@ use slashfs_core::relayer::RelayerError;
 use slashfs_core::{Head, SourceDir, Storage};
 
 use drives::DriveDirectory;
-use json::{CodedError, ErrorCode};
+use json::{CodedError, ErrorCode, Events};
 use keys::MasterKeyStore;
 use storage_backend::{Access, Network, Services};
 
@@ -78,8 +80,9 @@ struct Cli {
 enum Command {
     /// Sign in with your invited account, so the Relayer pays for your Commits.
     ///
-    /// Opens the sign-in page in your browser and waits for you to finish. The session is
-    /// kept in the macOS Keychain.
+    /// Opens the sign-in page in your browser and waits up to 5 minutes for you to finish.
+    /// The session is kept in the macOS Keychain. With `--json`, the sign-in page's URL is
+    /// sent as an `open_url` event instead, for the caller to open.
     Login,
 
     /// Set slashfs up on this Mac, and make a Drive.
@@ -156,6 +159,12 @@ enum Command {
     /// Show how much each mounted Drive has Pending, and when it last Committed.
     Status,
 
+    /// Show whether this Mac is signed in on the network.
+    ///
+    /// Looks only at the session in the macOS Keychain, without asking Clerk. Fails if
+    /// there is no session, or it has expired and can't be refreshed.
+    Session,
+
     /// Mount a Drive whenever you log in, with no terminal open.
     Agent {
         #[command(subcommand)]
@@ -204,11 +213,11 @@ fn main() -> ExitCode {
     let network = cli.network;
     match cli.command {
         None if cli.json => {
-            json::error(ErrorCode::Usage, "no command was given");
+            Events::stdout().error(ErrorCode::Usage, "no command was given");
             ExitCode::from(USAGE_EXIT)
         }
         None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
-        Some(command) if cli.json => run_json(&command, &command_name(&matches)),
+        Some(command) if cli.json => run_json(&command, &command_name(&matches), network),
         Some(Command::Login) => run(|| cmd_login(network)),
         Some(Command::Init { name }) => run(|| cmd_init(&name, network)),
         Some(Command::Recover) => run(|| cmd_recover(network)),
@@ -226,6 +235,7 @@ fn main() -> ExitCode {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
         Some(Command::Status) => run(mount_cmd::status),
+        Some(Command::Session) => run(|| cmd_session(network)),
         Some(Command::Agent { command }) => match command {
             AgentCommand::Install { drive } => run(|| agent::cmd_install(&drive, network)),
             AgentCommand::Uninstall => run(agent::cmd_uninstall),
@@ -243,7 +253,7 @@ fn parse_failed(e: &clap::Error) -> ExitCode {
     if !e.use_stderr() || !json_requested(std::env::args_os().skip(1)) {
         e.exit();
     }
-    json::error(ErrorCode::Usage, &usage_message(&e.to_string()));
+    Events::stdout().error(ErrorCode::Usage, &usage_message(&e.to_string()));
     ExitCode::from(USAGE_EXIT)
 }
 
@@ -275,9 +285,21 @@ fn command_name(matches: &clap::ArgMatches) -> String {
 
 /// Runs `command`, typed as `name`, under `--json`: its events on stdout, ending in one
 /// `result` or `error`.
-fn run_json(command: &Command, name: &str) -> ExitCode {
+fn run_json(command: &Command, name: &str, network: Network) -> ExitCode {
+    let mut events = Events::stdout();
     let done = match command {
-        Command::Status => mount_cmd::status_json(),
+        Command::Login => Services::for_network(network).and_then(|services| {
+            sign_in::login_json(
+                &services.clerk,
+                &sign_in::Keychain,
+                sign_in::CALLBACK_TIMEOUT,
+                &mut events,
+            )
+        }),
+        Command::Status => mount_cmd::status_json(&mut events),
+        Command::Session => Services::for_network(network).and_then(|services| {
+            sign_in::session_json(&services.clerk, &sign_in::Keychain, &mut events)
+        }),
         _ => Err(CodedError::new(
             ErrorCode::JsonUnsupported,
             format!("`slashfs {name}` has no --json output yet"),
@@ -287,7 +309,7 @@ fn run_json(command: &Command, name: &str) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            json::error(ErrorCode::of(&err), &format!("{err:#}"));
+            events.failed(&err);
             ExitCode::FAILURE
         }
     }
@@ -315,12 +337,26 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
 
 fn cmd_login(network: Network) -> anyhow::Result<()> {
     let services = Services::for_network(network)?;
-    sign_in::login(&services.clerk, &sign_in::Keychain, |url| {
-        eprintln!(
-            "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
-        );
-        sign_in::open_in_browser(url)
-    })?;
+    sign_in::login(
+        &services.clerk,
+        &sign_in::Keychain,
+        sign_in::CALLBACK_TIMEOUT,
+        |url| {
+            eprintln!(
+                "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
+            );
+            sign_in::open_in_browser(url)
+        },
+    )?;
+    eprintln!("slashfs: signed in for {}.", network.label());
+    Ok(())
+}
+
+fn cmd_session(network: Network) -> anyhow::Result<()> {
+    let services = Services::for_network(network)?;
+    if !sign_in::is_signed_in(&services.clerk, &sign_in::Keychain)? {
+        bail!("not signed in for {}; run `slashfs login`", network.label());
+    }
     eprintln!("slashfs: signed in for {}.", network.label());
     Ok(())
 }

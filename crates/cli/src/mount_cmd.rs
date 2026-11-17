@@ -799,9 +799,9 @@ pub fn status() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if the mount table cannot be read.
-pub fn status_json() -> Result<()> {
+pub fn status_json(events: &mut json::Events<impl std::io::Write>) -> Result<()> {
     let mounted = mounted_drives()?;
-    json::result(json::StatusResult {
+    events.result(json::StatusResult {
         drives: mounted
             .iter()
             .map(|(target, report)| json::MountedDrive::new(&target.mountpoint, report.as_ref()))

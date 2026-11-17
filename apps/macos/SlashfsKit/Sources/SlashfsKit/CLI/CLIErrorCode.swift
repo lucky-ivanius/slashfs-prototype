@@ -11,4 +11,8 @@ public struct CLIErrorCode: RawRepresentable, Hashable, Sendable, Decodable {
 
     /// The command has no `--json` output yet.
     public static let jsonUnsupported = Self(rawValue: "json_unsupported")
+    /// `login` gave up: nobody finished signing in in the browser within 5 minutes.
+    public static let signInTimedOut = Self(rawValue: "sign_in_timed_out")
+    /// The account signing in is not on the invite list.
+    public static let notInvited = Self(rawValue: "not_invited")
 }

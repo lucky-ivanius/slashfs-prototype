@@ -40,6 +40,13 @@ struct CLITests {
         }
     }
 
+    @Test(arguments: ["file:///System/Applications/Calculator.app", "x-apple.systempreferences:", ""])
+    func anOpenURLEventForAnythingButAWebPageIsRefused(url: String) {
+        let line = #"{"v":1,"event":"open_url","url":"\#(url)"}"#
+
+        #expect(throws: CLIError.unreadableOutput) { try Event(line: line) }
+    }
+
     @Test func theRefusalOfAnUnknownVersionSaysWhichVersionItWas() {
         let message = CLIError.unsupportedVersion(2).localizedDescription
 

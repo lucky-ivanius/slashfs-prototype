@@ -6,7 +6,10 @@ enum Event: Sendable {
     case result(Data)
     /// The command failed.
     case error(code: CLIErrorCode, message: String)
-    /// An event before the final one, such as `progress`. Nothing reads these yet.
+    /// The command asks for this web page to be opened in the user's browser, as `login`
+    /// does with its sign-in page.
+    case openURL(URL)
+    /// Another event before the final one, such as `progress`. Nothing reads these yet.
     case other
 
     /// The contract's major versions this App reads.
@@ -33,6 +36,17 @@ enum Event: Sendable {
                 throw .unreadableOutput
             }
             self = .error(code: error.code, message: error.message)
+        case "open_url":
+            // Only a web page: the App opens it with NSWorkspace, which would also launch
+            // an app for a `file:` URL or another scheme.
+            guard let body = try? decoder.decode(OpenURLBody.self, from: data),
+                let url = URL(string: body.url),
+                let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+                url.host() != nil
+            else {
+                throw .unreadableOutput
+            }
+            self = .openURL(url)
         default:
             self = .other
         }
@@ -42,7 +56,7 @@ enum Event: Sendable {
     var isFinal: Bool {
         switch self {
         case .result, .error: true
-        case .other: false
+        case .openURL, .other: false
         }
     }
 
@@ -56,5 +70,10 @@ enum Event: Sendable {
     private struct ErrorBody: Decodable {
         let code: CLIErrorCode
         let message: String
+    }
+
+    /// An `open_url` event's own fields.
+    private struct OpenURLBody: Decodable {
+        let url: String
     }
 }

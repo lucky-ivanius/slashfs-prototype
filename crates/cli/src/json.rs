@@ -29,6 +29,10 @@ pub enum ErrorCode {
     Usage,
     /// The command has no `--json` output yet.
     JsonUnsupported,
+    /// `login` gave up: nobody finished signing in in the browser in time.
+    SignInTimedOut,
+    /// The account signing in is not on the invite list.
+    NotInvited,
     /// Any failure with no code of its own. The message says what went wrong.
     Other,
 }
@@ -83,29 +87,75 @@ fn render(event: &str, body: impl Serialize) -> Vec<u8> {
     line
 }
 
-/// Writes the event called `event`, with `body`'s fields, as one line on stdout.
-///
-/// A failed write is ignored: stdout is the caller's pipe, and if the caller has gone
-/// there is nobody left to tell.
-fn emit(event: &str, body: impl Serialize) {
-    let line = render(event, body);
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(&line).and_then(|()| out.flush());
+/// Where a command's events go: stdout in a real run, a buffer in tests.
+pub struct Events<W: Write> {
+    out: W,
 }
 
-/// Ends a command with a `result` event carrying `body`'s fields.
-pub fn result(body: impl Serialize) {
-    emit("result", body);
-}
-
-/// Ends a command with an `error` event.
-pub fn error(code: ErrorCode, message: &str) {
-    #[derive(Serialize)]
-    struct Body<'a> {
-        code: ErrorCode,
-        message: &'a str,
+impl Events<std::io::Stdout> {
+    /// Events on stdout, for the caller that ran the CLI.
+    pub fn stdout() -> Self {
+        Self::new(std::io::stdout())
     }
-    emit("error", Body { code, message });
+}
+
+impl<W: Write> Events<W> {
+    /// Events written to `out`.
+    pub fn new(out: W) -> Self {
+        Self { out }
+    }
+
+    /// Writes the event called `event`, with `body`'s fields, as one line.
+    ///
+    /// A failed write is ignored: in a real run the writer is the caller's pipe, and if the
+    /// caller has gone there is nobody left to tell.
+    fn send(&mut self, event: &str, body: impl Serialize) {
+        let line = render(event, body);
+        let _ = self.out.write_all(&line).and_then(|()| self.out.flush());
+    }
+
+    /// Asks the caller to open `url` in the user's browser, as `login` does with its
+    /// sign-in page.
+    pub fn open_url(&mut self, url: &str) {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            url: &'a str,
+        }
+        self.send("open_url", Body { url });
+    }
+
+    /// Ends a command with a `result` event carrying `body`'s fields.
+    pub fn result(&mut self, body: impl Serialize) {
+        self.send("result", body);
+    }
+
+    /// Ends a command with an `error` event.
+    pub fn error(&mut self, code: ErrorCode, message: &str) {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            code: ErrorCode,
+            message: &'a str,
+        }
+        self.send("error", Body { code, message });
+    }
+
+    /// Ends a command that failed with `err`: an `error` event with its code and its
+    /// whole chain as the message.
+    pub fn failed(&mut self, err: &anyhow::Error) {
+        self.error(ErrorCode::of(err), &format!("{err:#}"));
+    }
+}
+
+/// `login`'s result, once the session is in the Keychain. It has no fields of its own.
+#[derive(Debug, Serialize)]
+pub struct LoginResult {}
+
+/// `session`'s result.
+#[derive(Debug, Serialize)]
+pub struct SessionResult {
+    /// Whether this Mac has a sign-in session for the network that is fresh or can be
+    /// refreshed.
+    pub signed_in: bool,
 }
 
 /// `status`'s result: every mounted slashfs Drive, empty when none is.

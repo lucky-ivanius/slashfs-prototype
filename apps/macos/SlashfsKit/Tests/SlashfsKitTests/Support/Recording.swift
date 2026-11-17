@@ -7,6 +7,12 @@ enum Recording: String {
     case statusEmpty = "status-empty"
     case errorJSONUnsupported = "error-json-unsupported"
     case unknownVersion = "unknown-version"
+    case sessionSignedIn = "session-signed-in"
+    case sessionSignedOut = "session-signed-out"
+    case loginSignedIn = "login-signed-in"
+    case loginTimedOut = "login-timed-out"
+    case loginNotInvited = "login-not-invited"
+    case loginCancelled = "login-cancelled"
 
     /// `fixtures/cli-json/`, found from this file's place in the repo:
     /// `apps/macos/SlashfsKit/Tests/SlashfsKitTests/Support/Recording.swift`.

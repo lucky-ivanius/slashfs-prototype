@@ -13,6 +13,9 @@ struct DrivesMenu: View {
         VStack(alignment: .leading, spacing: 10) {
             StatusView(status: model.status)
             Divider()
+            if model.signIn.needsSignIn {
+                SignInMenuItem()
+            }
             Button("Quit slashfs", action: quit)
                 .keyboardShortcut("q")
         }
