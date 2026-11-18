@@ -280,24 +280,6 @@
       "skillPath": "harness/pstack/claude-code/skills/statechart/SKILL.md",
       "computedHash": "3b9a1f08cfc53c73ee8735f2392dbbd777e1c2c17fa89a22a9dddf1cd147677c"
     },
-    "swift-concurrency-pro": {
-      "source": "twostraws/Swift-Concurrency-Agent-Skill",
-      "sourceType": "github",
-      "skillPath": "swift-concurrency-pro/SKILL.md",
-      "computedHash": "7114b0d918f5fe384bb357c9887790a167670fe5fbd3b0d837ca75a4ef9ae9bd"
-    },
-    "swift-testing-pro": {
-      "source": "twostraws/Swift-Testing-Agent-Skill",
-      "sourceType": "github",
-      "skillPath": "swift-testing-pro/SKILL.md",
-      "computedHash": "9b4907e1b8fe535b8626a2bf40e7b2857d76f61cec9b2e112e186f62d4a05e20"
-    },
-    "swiftui-pro": {
-      "source": "twostraws/SwiftUI-Agent-Skill",
-      "sourceType": "github",
-      "skillPath": "swiftui-pro/SKILL.md",
-      "computedHash": "5ae476da16f2b0af60385b856cdcb121a4f4675ddc06c27e81259f12e987aeb1"
-    },
     "tdd": {
       "source": "mattpocock/skills",
       "sourceType": "github",
