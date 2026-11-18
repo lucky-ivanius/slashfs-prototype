@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::Path;
 
 use serde::Serialize;
+use slashfs_core::error::PhraseProblem;
 use slashfs_core::relayer::RelayerError;
 use slashfs_nfs::mount::Mounted;
 
@@ -40,6 +41,19 @@ pub enum ErrorCode {
     /// The account has Drives, but this Mac has no Master Key that opens them. The user
     /// enters their Recovery Phrase with `recover`.
     NoMasterKey,
+    /// `init` was given a name that can't be a Drive's name. The message says why.
+    InvalidDriveName,
+    /// `init` was given the name of a Drive the user already has.
+    DriveNameTaken,
+    /// `recover` was given text that is not 24 Recovery Phrase words, or whose words don't
+    /// fit together. When one word is not a Recovery Phrase word, the event's `word` field
+    /// gives its place, counting from 1.
+    InvalidRecoveryPhrase,
+    /// `recover` was given a valid Recovery Phrase that opens none of the account's Drives.
+    WrongRecoveryPhrase,
+    /// `recover` found that the account has no Drives yet, so there is nothing to recover.
+    /// The user sets slashfs up with `init` instead.
+    NothingToRecover,
     /// Any failure with no code of its own. The message says what went wrong.
     Other,
 }
@@ -47,12 +61,16 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// The code for `err`: the first [`CodedError`] in its chain, or
     /// [`ErrorCode::NotSignedIn`] for a sign-in the Relayer refused, or
+    /// [`ErrorCode::InvalidRecoveryPhrase`] for text that is not a Recovery Phrase, or
     /// [`ErrorCode::Other`].
     pub fn of(err: &anyhow::Error) -> Self {
         err.chain()
             .find_map(|cause| {
                 if let Some(coded) = cause.downcast_ref::<CodedError>() {
                     return Some(coded.code);
+                }
+                if let Some(slashfs_core::Error::RecoveryPhrase(_)) = cause.downcast_ref() {
+                    return Some(Self::InvalidRecoveryPhrase);
                 }
                 match cause.downcast_ref::<RelayerError>() {
                     Some(RelayerError::NotSignedIn(_)) => Some(Self::NotSignedIn),
@@ -61,6 +79,15 @@ impl ErrorCode {
             })
             .unwrap_or(Self::Other)
     }
+}
+
+/// The place, counting from 1, of the word in a Recovery Phrase that `err` says is not a
+/// Recovery Phrase word, if it says so.
+fn refused_word(err: &anyhow::Error) -> Option<usize> {
+    err.chain().find_map(|cause| match cause.downcast_ref() {
+        Some(slashfs_core::Error::RecoveryPhrase(PhraseProblem::UnknownWord(word))) => Some(*word),
+        _ => None,
+    })
 }
 
 /// An error that carries its [`ErrorCode`], for a failure callers need to tell apart.
@@ -156,6 +183,22 @@ impl<W: Write> Events<W> {
         self.send("open_url", Body { url });
     }
 
+    /// Hands the caller the Recovery Phrase of a Master Key `init` has just made, as its
+    /// 24 words in order, for the caller to show the user once. This is the only event
+    /// that ever carries the phrase.
+    pub fn recovery_phrase(&mut self, phrase: &str) {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            words: Vec<&'a str>,
+        }
+        self.send(
+            "recovery_phrase",
+            Body {
+                words: phrase.split_whitespace().collect(),
+            },
+        );
+    }
+
     /// Ends a command with a `result` event carrying `body`'s fields.
     pub fn result(&mut self, body: impl Serialize) {
         self.send("result", body);
@@ -163,24 +206,50 @@ impl<W: Write> Events<W> {
 
     /// Ends a command with an `error` event.
     pub fn error(&mut self, code: ErrorCode, message: &str) {
+        self.error_at_word(code, message, None);
+    }
+
+    /// Ends a command with an `error` event, with the place of the refused Recovery Phrase
+    /// word, if there is one, as its `word` field.
+    fn error_at_word(&mut self, code: ErrorCode, message: &str, word: Option<usize>) {
         #[derive(Serialize)]
         struct Body<'a> {
             code: ErrorCode,
             message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            word: Option<usize>,
         }
-        self.send("error", Body { code, message });
+        self.send(
+            "error",
+            Body {
+                code,
+                message,
+                word,
+            },
+        );
     }
 
     /// Ends a command that failed with `err`: an `error` event with its code and its
     /// whole chain as the message.
     pub fn failed(&mut self, err: &anyhow::Error) {
-        self.error(ErrorCode::of(err), &format!("{err:#}"));
+        self.error_at_word(ErrorCode::of(err), &format!("{err:#}"), refused_word(err));
     }
 }
 
 /// `login`'s result, once the session is in the Keychain. It has no fields of its own.
 #[derive(Debug, Serialize)]
 pub struct LoginResult {}
+
+/// `init`'s result, once the Drive is made.
+#[derive(Debug, Serialize)]
+pub struct InitResult<'a> {
+    /// The new Drive's name.
+    pub name: &'a str,
+}
+
+/// `recover`'s result, once the Master Key is in the Keychain. It has no fields of its own.
+#[derive(Debug, Serialize)]
+pub struct RecoverResult {}
 
 /// `session`'s result.
 #[derive(Debug, Serialize)]

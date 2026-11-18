@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use slashfs_core::crypto::MasterKey;
 use slashfs_core::lease::{LEASE_EXPIRY, LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
@@ -309,7 +309,11 @@ pub fn check_name(name: &str) -> Result<()> {
         None
     };
     match problem {
-        Some(problem) => bail!("{name:?} can't be a Drive name: {problem}"),
+        Some(problem) => Err(CodedError::new(
+            ErrorCode::InvalidDriveName,
+            format!("{name:?} can't be a Drive name: {problem}"),
+        )
+        .into()),
         None => Ok(()),
     }
 }
@@ -367,6 +371,21 @@ pub fn init(
     keys: &dyn MasterKeyStore,
     name: &str,
 ) -> Result<Initialized> {
+    init_with(directory, keys, name, MasterKey::generate)
+}
+
+/// [`init`], with `new_master_key` making the Master Key if this is the account's first
+/// Drive and this Mac has none.
+///
+/// # Errors
+///
+/// As [`init`].
+pub fn init_with(
+    directory: &dyn DriveDirectory,
+    keys: &dyn MasterKeyStore,
+    name: &str,
+    new_master_key: impl FnOnce() -> MasterKey,
+) -> Result<Initialized> {
     check_name(name)?;
     let DriveListing { user_id, drives } = directory.list()?;
     let first_drive = drives.is_empty();
@@ -376,7 +395,7 @@ pub fn init(
             // Kept before the Drive is made, so a Drive never exists without its key. If
             // making the Drive fails, the retry finds this key and the account still has
             // no Drive, so it shows the phrase then.
-            let master = MasterKey::generate();
+            let master = new_master_key();
             keys.save(&user_id, &master)?;
             master
         }
@@ -393,10 +412,13 @@ pub fn init(
             "the Master Key on this Mac does not open your account's Drives",
         ));
     }
-    ensure!(
-        !unlocked.drives.iter().any(|d| d.name == name),
-        "you already have a Drive named {name:?}"
-    );
+    if unlocked.drives.iter().any(|d| d.name == name) {
+        return Err(CodedError::new(
+            ErrorCode::DriveNameTaken,
+            format!("you already have a Drive named {name:?}"),
+        )
+        .into());
+    }
 
     let drive = Drive::generate();
     let wrapped = master.wrap(&drive.id, &drive.key, name)?;
@@ -427,16 +449,23 @@ pub fn recover(
 ) -> Result<Vec<String>> {
     let master = MasterKey::from_recovery_phrase(phrase)?;
     let DriveListing { user_id, drives } = directory.list()?;
-    ensure!(
-        !drives.is_empty(),
-        "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
-         to set slashfs up"
-    );
+    if drives.is_empty() {
+        return Err(CodedError::new(
+            ErrorCode::NothingToRecover,
+            "your account has no Drives yet, so there is nothing to recover; run `slashfs \
+             init` to set slashfs up",
+        )
+        .into());
+    }
     let unlocked = Unlocked::new(&master, drives);
-    ensure!(
-        !unlocked.drives.is_empty(),
-        "this Recovery Phrase does not open any of your Drives; check each word and try again"
-    );
+    if unlocked.drives.is_empty() {
+        return Err(CodedError::new(
+            ErrorCode::WrongRecoveryPhrase,
+            "this Recovery Phrase does not open any of your Drives; check each word and try \
+             again",
+        )
+        .into());
+    }
     keys.save(&user_id, &master)?;
     Ok(unlocked.names())
 }

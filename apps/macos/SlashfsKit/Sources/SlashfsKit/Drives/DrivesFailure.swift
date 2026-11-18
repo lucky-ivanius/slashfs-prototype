@@ -10,8 +10,8 @@ public enum DrivesFailure: Sendable, Equatable {
 
     init(_ error: CLIError) {
         switch error {
-        case .command(code: .notSignedIn, _): self = .notSignedIn
-        case .command(code: .noMasterKey, _): self = .noMasterKey
+        case .command(code: .notSignedIn, _, _): self = .notSignedIn
+        case .command(code: .noMasterKey, _, _): self = .noMasterKey
         default: self = .other(error)
         }
     }

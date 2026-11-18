@@ -22,7 +22,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, PhraseProblem, Result};
 
 /// The length of an XChaCha20-Poly1305 nonce, in bytes.
 const NONCE_LEN: usize = 24;
@@ -102,30 +102,23 @@ impl MasterKey {
     /// # Errors
     ///
     /// Returns [`Error::RecoveryPhrase`] if the phrase is not 24 BIP39 English words, or
-    /// its checksum does not match, which catches most typos.
+    /// its checksum does not match, which catches most typos. The error says which word is
+    /// wrong, by its place, and never repeats a word.
     pub fn from_recovery_phrase(phrase: &str) -> Result<Self> {
         let words: Vec<String> = phrase.split_whitespace().map(str::to_lowercase).collect();
         if words.len() != RECOVERY_PHRASE_WORDS {
-            return Err(Error::RecoveryPhrase(format!(
-                "it has {} words, but a Recovery Phrase has {RECOVERY_PHRASE_WORDS}",
-                words.len()
-            )));
+            return Err(Error::RecoveryPhrase(PhraseProblem::WordCount(words.len())));
         }
         let mnemonic =
             bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &words.join(" "))
                 .map_err(|e| {
                     Error::RecoveryPhrase(match e {
-                        bip39::Error::UnknownWord(i) => {
-                            format!(
-                                "word {} ({:?}) is not a Recovery Phrase word",
-                                i + 1,
-                                words[i]
-                            )
-                        }
-                        bip39::Error::InvalidChecksum => {
-                            "its words do not fit together; check each one for a typo".to_string()
-                        }
-                        other => other.to_string(),
+                        bip39::Error::UnknownWord(i) => PhraseProblem::UnknownWord(i + 1),
+                        bip39::Error::BadWordCount(n) => PhraseProblem::WordCount(n),
+                        bip39::Error::InvalidChecksum => PhraseProblem::Checksum,
+                        // The rest are about entropy or telling languages apart, which
+                        // can't go wrong for 24 words parsed as English.
+                        _ => PhraseProblem::Checksum,
                     })
                 })?;
         let (entropy, len) = mnemonic.to_entropy_array();
@@ -504,13 +497,27 @@ mod tests {
         let typo = "abandon ".repeat(24);
         assert!(matches!(
             MasterKey::from_recovery_phrase(&typo),
-            Err(Error::RecoveryPhrase(_))
+            Err(Error::RecoveryPhrase(PhraseProblem::Checksum))
         ));
         let unknown = format!("{}notaword", "abandon ".repeat(23));
         assert!(matches!(
             MasterKey::from_recovery_phrase(&unknown),
-            Err(Error::RecoveryPhrase(_))
+            Err(Error::RecoveryPhrase(PhraseProblem::UnknownWord(24)))
         ));
+    }
+
+    #[test]
+    fn a_refused_recovery_phrase_never_repeats_what_was_typed() {
+        let unknown = format!("abandon abandon zzsecret {}art", "abandon ".repeat(20));
+
+        let err = MasterKey::from_recovery_phrase(&unknown)
+            .map(|_| ())
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "that is not a valid Recovery Phrase: word 3 is not a Recovery Phrase word"
+        );
     }
 
     #[test]

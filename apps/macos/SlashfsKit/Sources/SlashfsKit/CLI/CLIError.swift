@@ -10,8 +10,9 @@ public enum CLIError: Error, Equatable, Sendable {
     /// A line of the CLI's output is not an event this App can read. The line itself is not
     /// kept: an event may carry a secret.
     case unreadableOutput
-    /// The command ended with an `error` event.
-    case command(code: CLIErrorCode, message: String)
+    /// The command ended with an `error` event. `word` is the place, counting from 1, of
+    /// the Recovery Phrase word `recover` refused, if it refused one.
+    case command(code: CLIErrorCode, message: String, word: Int?)
     /// The CLI exited without a `result` or `error` event.
     case noFinalEvent(exitStatus: Int32)
 }
@@ -26,7 +27,7 @@ extension CLIError: LocalizedError {
                 + "can't read. Reinstall slashfs."
         case .unreadableOutput:
             "slashfs wrote output this App can't read. Reinstall slashfs."
-        case .command(_, let message):
+        case .command(_, let message, _):
             message
         case .noFinalEvent(let exitStatus):
             "slashfs stopped without saying how the command went (exit status \(exitStatus))."

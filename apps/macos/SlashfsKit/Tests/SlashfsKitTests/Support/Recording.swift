@@ -18,6 +18,26 @@ enum Recording: String {
     case driveListNoMasterKey = "drive-list-no-master-key"
     case statusWatchCommit = "status-watch-commit"
     case statusWatchBlocked = "status-watch-blocked"
+    case initFirstDrive = "init-first-drive"
+    case initAnotherDrive = "init-another-drive"
+    case initInvalidName = "init-invalid-name"
+    case initNameTaken = "init-name-taken"
+    case initNotSignedIn = "init-not-signed-in"
+    case initNoMasterKey = "init-no-master-key"
+    case recoverRecovered = "recover-recovered"
+    case recoverInvalidWord = "recover-invalid-word"
+    case recoverWrongPhrase = "recover-wrong-phrase"
+    case recoverNothingToRecover = "recover-nothing-to-recover"
+    case recoverNotSignedIn = "recover-not-signed-in"
+
+    /// The Recovery Phrase in `init-first-drive.jsonl`. `recover-recovered.jsonl` and
+    /// `recover-invalid-word.jsonl` record `recover` given this phrase, the latter with its
+    /// third word mistyped.
+    static let recordedPhrase = [
+        "foam", "ketchup", "cattle", "exist", "effort", "ugly", "excess", "truth", "actual",
+        "slow", "midnight", "notice", "achieve", "survey", "castle", "fault", "all", "stock",
+        "steak", "fit", "trigger", "arm", "repair", "bracket",
+    ]
 
     /// `fixtures/cli-json/`, found from this file's place in the repo:
     /// `apps/macos/SlashfsKit/Tests/SlashfsKitTests/Support/Recording.swift`.

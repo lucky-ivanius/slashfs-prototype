@@ -1,8 +1,8 @@
 import Foundation
 
 /// A fake `slashfs`: a shell script that writes a recorded event stream to stdout, then
-/// ends. It keeps the arguments it was last run with, every run's arguments, and its process
-/// ID, and is deleted with this value.
+/// ends. It keeps the arguments it was last run with, every run's arguments, what it read on
+/// stdin, and its process ID, and is deleted with this value.
 ///
 /// A run with `--watch` replays its own recording, set with ``replayWatch(_:then:)``, so a
 /// test can watch the status and read it in turn.
@@ -18,6 +18,7 @@ final class FakeCLI {
     let executable: URL
     private let folder: URL
     private let argumentsFile: URL
+    private let inputFile: URL
     private let runsFile: URL
     private let processIDFile: URL
     private let watchProcessIDFile: URL
@@ -31,6 +32,7 @@ final class FakeCLI {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         executable = folder.appending(path: "slashfs")
         argumentsFile = folder.appending(path: "arguments")
+        inputFile = folder.appending(path: "input")
         runsFile = folder.appending(path: "runs")
         processIDFile = folder.appending(path: "pid")
         watchProcessIDFile = folder.appending(path: "watch-pid")
@@ -57,6 +59,7 @@ final class FakeCLI {
                 exec /bin/sh '\(watchScript.path)'
               fi
             done
+            cat > '\(inputFile.path)'
             echo $$ > '\(processIDFile.path)'
 
             """ + Self.body(recording, ending)
@@ -80,6 +83,11 @@ final class FakeCLI {
     func arguments() throws -> [String] {
         let written = try String(contentsOf: argumentsFile, encoding: .utf8)
         return written.split(separator: "\n").map(String.init)
+    }
+
+    /// What the fake's last run that didn't watch read on stdin, to its end.
+    func input() throws -> String {
+        try String(contentsOf: inputFile, encoding: .utf8)
     }
 
     /// The arguments of every run so far, in order.

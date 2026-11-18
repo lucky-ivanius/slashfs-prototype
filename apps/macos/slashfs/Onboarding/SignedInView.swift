@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The end of onboarding for now: this Mac is signed in.
+/// The end of onboarding on a Mac that already opens the user's Drives: it is signed in, and
+/// there is nothing to set up.
 struct SignedInView: View {
     let close: () -> Void
 

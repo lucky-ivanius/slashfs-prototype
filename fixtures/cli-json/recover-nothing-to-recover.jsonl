@@ -1,0 +1,1 @@
+{"v":1,"event":"error","code":"nothing_to_recover","message":"your account has no Drives yet, so there is nothing to recover; run `slashfs init` to set slashfs up"}

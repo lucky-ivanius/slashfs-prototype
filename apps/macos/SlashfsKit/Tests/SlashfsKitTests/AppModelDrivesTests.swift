@@ -78,7 +78,7 @@ struct AppModelDrivesTests {
                     .other(
                         .command(
                             code: .jsonUnsupported,
-                            message: "`slashfs cat` has no --json output yet"))))
+                            message: "`slashfs cat` has no --json output yet", word: nil))))
     }
 
     @Test func mountedDrivesGetTheirMountsStatusAndTheRestAreNotMounted() async throws {

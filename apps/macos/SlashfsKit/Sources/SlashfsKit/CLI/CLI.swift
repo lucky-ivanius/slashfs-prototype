@@ -21,6 +21,10 @@ public struct CLI: Sendable {
     /// Runs the command `arguments`, waits for it to exit, and returns its `result` event,
     /// decoded as `Value`.
     ///
+    /// `input`, if there is any, is written to the command's stdin, which is then closed.
+    /// This is how a secret, such as the Recovery Phrase, reaches the CLI: never in its
+    /// arguments, which every process on this Mac can read. Without `input`, stdin is empty.
+    ///
     /// `onEvent` is handed each event before the final one, such as `open_url`, as it
     /// arrives. The next line isn't read until it returns.
     ///
@@ -30,14 +34,15 @@ public struct CLI: Sendable {
     /// - Throws: A ``CLIError`` if the command fails or its output can't be read, or
     ///   `CancellationError` if the task is cancelled.
     func result<Value: Decodable & Sendable>(
-        of arguments: [String], as _: Value.Type = Value.self,
+        of arguments: [String], as _: Value.Type = Value.self, input: Data? = nil,
         onEvent: @Sendable (Event) async -> Void = { _ in }
     ) async throws -> Value {
         try Task.checkCancellation()
         let process = Process()
         process.executableURL = executable
         process.arguments = ["--json", "--network", network.rawValue] + arguments
-        process.standardInput = FileHandle.nullDevice
+        let stdin: Pipe? = input == nil ? nil : Pipe()
+        process.standardInput = stdin ?? FileHandle.nullDevice
         let output = Pipe()
         process.standardOutput = output
         let (exitStatuses, exited) = AsyncStream.makeStream(
@@ -54,6 +59,9 @@ public struct CLI: Sendable {
             try process.run()
         } catch {
             throw CLIError.couldNotStart(error.localizedDescription)
+        }
+        if let stdin, let input {
+            writeInput(input, to: stdin.fileHandleForWriting)
         }
         // The process itself isn't Sendable, so the cancellation handler kills it by ID.
         let processID = process.processIdentifier
@@ -84,9 +92,9 @@ public struct CLI: Sendable {
                 throw CLIError.unreadableOutput
             }
             return value
-        case .error(let code, let message):
-            throw CLIError.command(code: code, message: message)
-        case .openURL, .status, .other, nil:
+        case .error(let code, let message, let word):
+            throw CLIError.command(code: code, message: message, word: word)
+        case .openURL, .status, .recoveryPhrase, .other, nil:
             throw CLIError.noFinalEvent(exitStatus: exitStatus)
         }
     }
@@ -136,6 +144,17 @@ public struct CLI: Sendable {
         }
         return final
     }
+}
+
+/// Writes `input` to a command's stdin, and closes it so the command reads to its end.
+///
+/// A command may exit without reading its stdin, as `recover` does on a Mac that isn't
+/// signed in. Its own `error` event says why, so a failed write is left at that, and is kept
+/// from raising SIGPIPE, which would end the App.
+private func writeInput(_ input: Data, to stdin: FileHandle) {
+    _ = fcntl(stdin.fileDescriptor, F_SETNOSIGPIPE, 1)
+    try? stdin.write(contentsOf: input)
+    try? stdin.close()
 }
 
 /// Sends `signal` to process `processID`, unless `hasExited` says it has exited.

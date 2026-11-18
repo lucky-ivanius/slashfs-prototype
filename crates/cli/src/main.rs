@@ -24,9 +24,11 @@
 //!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! With `--json`, a command writes only JSON events to stdout, for the Apps (see
-//! [`json`]). So far `login`, `session`, `drive list` and `status` have JSON output; any other
-//! command ends with a `json_unsupported` error. `login --json` doesn't open the browser: it sends
-//! the sign-in URL as an `open_url` event for the App to open.
+//! [`json`]). So far `login`, `session`, `init`, `recover`, `drive list` and `status` have JSON
+//! output; any other command ends with a `json_unsupported` error. `login --json` doesn't open the
+//! browser: it sends the sign-in URL as an `open_url` event for the App to open. `init --json`
+//! sends the Recovery Phrase as one `recovery_phrase` event, and `recover --json` reads it from
+//! stdin (see [`setup_cmd`]).
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
@@ -43,13 +45,14 @@ mod keys;
 mod memory_pressure;
 mod mount_cmd;
 mod notify;
+mod setup_cmd;
 mod sign_in;
 mod source_walk;
 mod status;
 mod storage_backend;
 mod watch;
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -243,8 +246,8 @@ fn main() -> ExitCode {
         None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
         Some(command) if cli.json => run_json(&command, &command_name(&matches), network),
         Some(Command::Login) => run(|| cmd_login(network)),
-        Some(Command::Init { name }) => run(|| cmd_init(&name, network)),
-        Some(Command::Recover) => run(|| cmd_recover(network)),
+        Some(Command::Init { name }) => run(|| setup_cmd::cmd_init(&name, network)),
+        Some(Command::Recover) => run(|| setup_cmd::cmd_recover(network)),
         Some(Command::Seed { drive, dir }) => run(|| cmd_seed(&drive, &dir, network)),
         Some(Command::Cat { drive, path }) => run(|| cmd_cat(&drive, &path, network)),
         Some(Command::Mount {
@@ -324,6 +327,8 @@ fn run_json(command: &Command, name: &str, network: Network) -> ExitCode {
                 &mut events,
             )
         }),
+        Command::Init { name } => setup_cmd::init_json(name, network, &mut events),
+        Command::Recover => setup_cmd::recover_json(network, &mut events),
         Command::Drive {
             command: DriveCommand::List,
         } => drive_cmd::list_json(network, &mut events),
@@ -391,69 +396,6 @@ fn cmd_session(network: Network) -> anyhow::Result<()> {
     }
     eprintln!("slashfs: signed in for {}.", network.label());
     Ok(())
-}
-
-fn cmd_init(name: &str, network: Network) -> anyhow::Result<()> {
-    drives::check_name(name)?;
-    let (directory, keys) = drives::signed_in(network)?;
-    let made = drives::init(&directory, &keys, name)?;
-    if let Some(phrase) = &made.recovery_phrase {
-        show_recovery_phrase(phrase);
-    }
-    let name = &made.drive.name;
-    eprintln!(
-        "slashfs: made Drive {name:?} on {}. Mount it with `slashfs mount {}`.",
-        network.label(),
-        drives::shell_word(name)
-    );
-    Ok(())
-}
-
-/// Shows the Recovery Phrase, numbered, on stdout, and what it is for on stderr.
-fn show_recovery_phrase(phrase: &str) {
-    eprintln!(
-        "slashfs: this is your Recovery Phrase. Write it down and keep it somewhere safe. It is \
-         the only way to open your Drives on another Mac, or on this one if its Keychain loses \
-         your Master Key. slashfs will not show it again.\n"
-    );
-    let words: Vec<&str> = phrase.split(' ').collect();
-    let mut out = std::io::stdout().lock();
-    for row in words.chunks(4).enumerate() {
-        let (r, chunk) = row;
-        let line: Vec<String> = chunk
-            .iter()
-            .enumerate()
-            .map(|(i, word)| format!("{:>2}. {word:<10}", r * 4 + i + 1))
-            .collect();
-        // A closed stdout only loses the copy the user was about to see; nothing to undo.
-        let _ = writeln!(out, "  {}", line.join(" ").trim_end());
-    }
-    let _ = writeln!(out);
-}
-
-fn cmd_recover(network: Network) -> anyhow::Result<()> {
-    let (directory, keys) = drives::signed_in(network)?;
-    let phrase = read_recovery_phrase()?;
-    let names = drives::recover(&directory, &keys, &phrase)?;
-    let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
-    eprintln!(
-        "slashfs: your Master Key is on this Mac now. It opens {}.",
-        names.join(", ")
-    );
-    Ok(())
-}
-
-/// Reads the Recovery Phrase without echoing it, or from stdin if it is not a terminal.
-fn read_recovery_phrase() -> anyhow::Result<String> {
-    if std::io::stdin().is_terminal() {
-        return rpassword::prompt_password("Recovery Phrase (24 words, not shown as you type): ")
-            .context("reading the Recovery Phrase");
-    }
-    let mut phrase = String::new();
-    std::io::stdin()
-        .read_to_string(&mut phrase)
-        .context("reading the Recovery Phrase from stdin")?;
-    Ok(phrase)
 }
 
 fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {

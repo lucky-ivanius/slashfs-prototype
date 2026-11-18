@@ -1,8 +1,8 @@
 import SlashfsKit
 import SwiftUI
 
-/// The onboarding window: it signs this Mac in. Setup comes after sign-in in a later
-/// version; until then it ends at "Signed in".
+/// The onboarding window: it signs this Mac in, then sets slashfs up with a first Drive and
+/// its Recovery Phrase, or puts the Master Key back from the Recovery Phrase the user has.
 struct OnboardingView: View {
     let model: AppModel
 
@@ -22,7 +22,7 @@ struct OnboardingView: View {
             case .failed(let failure):
                 SignInFailedView(failure: failure, tryAgain: startSignIn)
             case .signedIn:
-                SignedInView(close: close)
+                SetupFlowView(model: model, close: close)
             }
         }
         .padding(32)
@@ -31,7 +31,7 @@ struct OnboardingView: View {
             SignInWaitingSheet(signIn: model.signIn, cancel: cancelSignIn)
         }
         .task {
-            await closeIfAlreadySignedIn()
+            await closeIfAlreadySetUp()
         }
         .task(id: isSigningIn) {
             await signInIfStarted()
@@ -63,8 +63,11 @@ struct OnboardingView: View {
         guard isSigningIn else { return }
         await model.signInWithBrowser()
         // A cancelled sign-in has already been cleared, and a new one may have started.
-        if Task.isCancelled == false {
-            isSigningIn = false
+        guard Task.isCancelled == false else { return }
+        isSigningIn = false
+        if model.signIn == .signedIn {
+            // Whether this account's Drives open here decides what setup asks.
+            await model.readDrives()
         }
     }
 
@@ -75,13 +78,16 @@ struct OnboardingView: View {
         await model.askToAllowNotifications()
     }
 
-    /// Onboarding has nothing to do on a Mac that is already signed in, as when macOS opens
-    /// the window at launch.
-    private func closeIfAlreadySignedIn() async {
+    /// Onboarding has nothing to do on a Mac that is signed in and already opens the user's
+    /// Drives, as when macOS opens the window at launch. On one that is signed in but not set
+    /// up, as when the menu opens it to enter the Recovery Phrase, it goes on to setup.
+    private func closeIfAlreadySetUp() async {
         if model.signIn == .notRead {
             await model.readSignIn()
         }
-        if model.signIn == .signedIn {
+        guard model.signIn == .signedIn else { return }
+        await model.readDrives()
+        if case .read(let drives) = model.drives, drives.isEmpty == false {
             close()
         }
     }

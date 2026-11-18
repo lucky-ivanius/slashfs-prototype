@@ -14,7 +14,10 @@ struct DrivesMenu: View {
             DriveListView(drives: model.drives, status: model.status)
             Divider()
             if model.offersSignIn {
-                SignInMenuItem()
+                OpenWindowMenuItem(title: "Sign In…", windowID: WindowID.onboarding)
+            }
+            if case .read = model.drives {
+                OpenWindowMenuItem(title: "New Drive…", windowID: WindowID.newDrive)
             }
             Button("Quit slashfs", action: quit)
                 .keyboardShortcut("q")

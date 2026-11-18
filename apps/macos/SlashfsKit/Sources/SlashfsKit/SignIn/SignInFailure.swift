@@ -8,7 +8,7 @@ public enum SignInFailure: Sendable, Equatable {
 
     init(_ error: CLIError) {
         switch error {
-        case .command(code: .signInTimedOut, _): self = .timedOut
+        case .command(code: .signInTimedOut, _, _): self = .timedOut
         default: self = .other(error)
         }
     }

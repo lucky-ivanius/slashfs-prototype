@@ -47,6 +47,27 @@ struct CLITests {
         #expect(throws: CLIError.unreadableOutput) { try Event(line: line) }
     }
 
+    @Test(arguments: [
+        #"{"v":1,"event":"recovery_phrase","words":["foam","ketchup"]}"#,
+        #"{"v":1,"event":"recovery_phrase","words":["#
+            + Array(repeating: #""foam""#, count: 23).joined(separator: ",") + #","   "]}"#,
+        #"{"v":1,"event":"recovery_phrase"}"#,
+    ])
+    func aRecoveryPhraseEventThatIsNot24WordsIsRefused(line: String) {
+        #expect(throws: CLIError.unreadableOutput) { try Event(line: line) }
+    }
+
+    @Test func anErrorEventGivesThePlaceOfTheRefusedWord() throws {
+        let line = try String(contentsOf: Recording.recoverInvalidWord.url, encoding: .utf8)
+
+        let event = try Event(line: line.trimmingCharacters(in: .newlines))
+
+        guard case .error(code: .invalidRecoveryPhrase, _, word: 3) = event else {
+            Issue.record("unexpected event: \(event)")
+            return
+        }
+    }
+
     @Test func theRefusalOfAnUnknownVersionSaysWhichVersionItWas() {
         let message = CLIError.unsupportedVersion(2).localizedDescription
 

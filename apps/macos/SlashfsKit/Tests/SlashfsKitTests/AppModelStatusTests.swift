@@ -75,7 +75,8 @@ struct AppModelStatusTests {
             model.status
                 == .failed(
                     .command(
-                        code: .jsonUnsupported, message: "`slashfs cat` has no --json output yet")))
+                        code: .jsonUnsupported, message: "`slashfs cat` has no --json output yet",
+                        word: nil)))
     }
 
     @Test func aCLIThatExitsWithoutAFinalEventFails() async throws {

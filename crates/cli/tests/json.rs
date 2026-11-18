@@ -112,6 +112,70 @@ fn drive_list_on_a_mac_that_never_signed_in_ends_with_not_signed_in() {
 }
 
 #[test]
+fn init_with_a_name_that_cannot_be_a_drive_name_ends_with_invalid_drive_name() {
+    // The name is checked before signing in, so this needs no session.
+    let output = slashfs(&["--json", "--network", "galileo", "init", "Photos/2026"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        include_str!("../../../fixtures/cli-json/init-invalid-name.jsonl")
+    );
+}
+
+#[test]
+fn init_on_a_mac_that_never_signed_in_ends_with_not_signed_in() {
+    let output = slashfs(&["--json", "--network", "galileo", "init", "Photos"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        include_str!("../../../fixtures/cli-json/init-not-signed-in.jsonl")
+    );
+}
+
+#[test]
+fn recover_on_a_mac_that_never_signed_in_ends_with_not_signed_in_and_repeats_no_phrase() {
+    use std::io::Write;
+
+    let phrase = "foam ketchup cattle exist effort ugly excess truth actual slow midnight \
+                  notice achieve survey castle fault all stock steak fit trigger arm repair \
+                  bracket";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slashfs"))
+        .args(["--json", "--network", "galileo", "recover"])
+        .env(
+            "SLASHFS_CLERK_ISSUER",
+            "https://clerk.never-signed-in.invalid",
+        )
+        .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
+        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run slashfs");
+    // The pipe holds the phrase whether or not the CLI reads it, as when the App writes it.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(phrase.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let out = stdout(&output);
+    assert_eq!(
+        out,
+        include_str!("../../../fixtures/cli-json/recover-not-signed-in.jsonl")
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for word in ["ketchup", "midnight", "bracket"] {
+        assert!(!out.contains(word) && !stderr.contains(word), "{word:?}");
+    }
+}
+
+#[test]
 fn status_watch_sends_a_report_at_once_and_ends_quietly_when_killed() {
     use std::io::{BufRead, BufReader, Read};
 

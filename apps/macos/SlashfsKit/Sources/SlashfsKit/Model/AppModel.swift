@@ -11,8 +11,17 @@ public final class AppModel {
     public private(set) var drives: DrivesState = .notRead
     /// Whether this Mac is signed in on the App's network, and how a sign-in is going.
     public private(set) var signIn: SignInState = .notRead
+    /// The Recovery Phrase of the Master Key `slashfs init` has just made, which its sheet
+    /// shows until the user has written it down. It is `nil` again once the sheet closes,
+    /// and is never written anywhere.
+    public internal(set) var recoveryPhrase: RecoveryPhrase?
+    /// The Recovery Phrase the user is typing into recovery. It is emptied once the Master
+    /// Key is back on this Mac, and kept after a failure so the user can fix one word.
+    public var recoveryEntry = RecoveryPhraseEntry()
+    /// How putting the Master Key back from ``recoveryEntry`` is going.
+    public internal(set) var recovery: RecoveryState = .notStarted
 
-    @ObservationIgnored private let cli: CLI
+    @ObservationIgnored let cli: CLI
     @ObservationIgnored private let desktop: Desktop
     /// Counts reads of ``signIn`` and sign-ins, so one that a newer one replaced, such as a
     /// cancelled sign-in still waiting for its process to exit, leaves the state alone.

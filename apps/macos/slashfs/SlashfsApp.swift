@@ -20,5 +20,10 @@ struct SlashfsApp: App {
             OnboardingView(model: model)
         }
         .windowResizability(.contentSize)
+
+        Window("New Drive", id: WindowID.newDrive) {
+            NewDriveView(model: model)
+        }
+        .windowResizability(.contentSize)
     }
 }

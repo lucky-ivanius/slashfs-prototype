@@ -4,14 +4,18 @@ import Foundation
 enum Event: Sendable {
     /// The command succeeded. Holds the whole line, for the command's own fields.
     case result(Data)
-    /// The command failed.
-    case error(code: CLIErrorCode, message: String)
+    /// The command failed. `word` is the place of the Recovery Phrase word `recover`
+    /// refused, counting from 1, if it refused one.
+    case error(code: CLIErrorCode, message: String, word: Int?)
     /// The command asks for this web page to be opened in the user's browser, as `login`
     /// does with its sign-in page.
     case openURL(URL)
     /// One report of `status --watch`: every Drive mounted on this Mac, as `status` lists
     /// them.
     case status([MountedDrive])
+    /// The Recovery Phrase of the Master Key `init` has just made, as its 24 words in
+    /// order, to show the user once.
+    case recoveryPhrase([String])
     /// Another event before the final one, such as `progress`. Nothing reads these yet.
     case other
 
@@ -38,7 +42,7 @@ enum Event: Sendable {
             guard let error = try? decoder.decode(ErrorBody.self, from: data) else {
                 throw .unreadableOutput
             }
-            self = .error(code: error.code, message: error.message)
+            self = .error(code: error.code, message: error.message, word: error.word)
         case "open_url":
             // Only a web page: the App opens it with NSWorkspace, which would also launch
             // an app for a `file:` URL or another scheme.
@@ -55,16 +59,29 @@ enum Event: Sendable {
                 throw .unreadableOutput
             }
             self = .status(body.drives)
+        case "recovery_phrase":
+            guard let body = try? decoder.decode(RecoveryPhraseBody.self, from: data),
+                body.words.count == RecoveryPhrase.wordCount,
+                body.words.allSatisfy(Self.isWord)
+            else {
+                throw .unreadableOutput
+            }
+            self = .recoveryPhrase(body.words)
         default:
             self = .other
         }
+    }
+
+    /// Whether `text` is one word: not empty, and with no spaces in it.
+    private static func isWord(_ text: String) -> Bool {
+        text.isEmpty == false && text.contains(where: \.isWhitespace) == false
     }
 
     /// Whether this event ends a command.
     var isFinal: Bool {
         switch self {
         case .result, .error: true
-        case .openURL, .status, .other: false
+        case .openURL, .status, .recoveryPhrase, .other: false
         }
     }
 
@@ -78,10 +95,16 @@ enum Event: Sendable {
     private struct ErrorBody: Decodable {
         let code: CLIErrorCode
         let message: String
+        let word: Int?
     }
 
     /// An `open_url` event's own fields.
     private struct OpenURLBody: Decodable {
         let url: String
+    }
+
+    /// A `recovery_phrase` event's own fields.
+    private struct RecoveryPhraseBody: Decodable {
+        let words: [String]
     }
 }

@@ -19,7 +19,7 @@ pub enum Error {
 
     /// Text the user entered as a Recovery Phrase does not spell a Master Key.
     #[error("that is not a valid Recovery Phrase: {0}")]
-    RecoveryPhrase(String),
+    RecoveryPhrase(PhraseProblem),
 
     /// A Manifest node could not be (de)serialized.
     #[error("manifest node is malformed")]
@@ -145,4 +145,23 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Why text is not a Recovery Phrase. It never holds what the user typed: the words are
+/// the Master Key, so they stay out of messages and logs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PhraseProblem {
+    /// It does not have 24 words. Holds how many it has.
+    #[error("it has {0} words, but a Recovery Phrase has 24")]
+    WordCount(usize),
+
+    /// One word is not in the BIP39 English word list. Holds its place, counting from 1.
+    #[error("word {0} is not a Recovery Phrase word")]
+    UnknownWord(usize),
+
+    /// Every word is in the list, but they do not fit together: the checksum the last word
+    /// carries does not match.
+    #[error("its words do not fit together; check each one for a typo")]
+    Checksum,
 }

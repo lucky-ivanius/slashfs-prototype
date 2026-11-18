@@ -29,11 +29,26 @@ Two test suites read these files:
 | `login-cancelled.jsonl` | `login` killed while it waits, as Cancel in the App does. It has no final event | `crates/cli/tests/login.rs`, running the binary |
 | `session-signed-in.jsonl` | `session` on a Mac with a session | `crates/cli/src/sign_in.rs`'s unit tests |
 | `session-signed-out.jsonl` | `session` on a Mac with none | `crates/cli/tests/json.rs`, running the binary |
+| `init-first-drive.jsonl` | `init` on a Mac with no Master Key, for an account with no Drives: the one `recovery_phrase` event, then the `result` naming the Drive | `crates/cli/src/setup_cmd.rs`'s unit tests, with a fixed Master Key |
+| `init-another-drive.jsonl` | `init` on a Mac that is set up: the `result`, with no phrase | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `init-invalid-name.jsonl` | `init` with a name that can't be a Drive's name | `crates/cli/tests/json.rs`, running the binary |
+| `init-name-taken.jsonl` | `init` with the name of a Drive the user already has | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `init-not-signed-in.jsonl` | `init` on a Mac that isn't signed in | `crates/cli/tests/json.rs`, running the binary |
+| `init-no-master-key.jsonl` | `init` on a Mac with no Master Key, for an account that has Drives | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `recover-recovered.jsonl` | `recover` given `init-first-drive.jsonl`'s phrase on stdin | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `recover-invalid-word.jsonl` | `recover` given that phrase with its third word mistyped: the `error` gives the word's place as `word` | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `recover-wrong-phrase.jsonl` | `recover` given a valid phrase that opens none of the account's Drives | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `recover-nothing-to-recover.jsonl` | `recover` for an account with no Drives | `crates/cli/src/setup_cmd.rs`'s unit tests |
+| `recover-not-signed-in.jsonl` | `recover` on a Mac that isn't signed in, with a phrase on stdin that it never reads | `crates/cli/tests/json.rs`, running the binary |
 | `unknown-version.jsonl` | A stream of a major version the App doesn't know | Written by hand for the App's tests; no CLI writes it |
 
 Each sign-in listens on its own port, with its own PKCE challenge and state, so the tests
 check the sign-in URL in `open_url` and then compare the rest of the stream with the
 recording's.
+
+The Recovery Phrase in `init-first-drive.jsonl` is of a fixed Master Key that only the tests
+use. The phrase is the only secret any recording holds, and no event but `recovery_phrase`
+ever carries one.
 
 Change a recording only together with the code that writes it, and bump `v` for a change to
 an event's shape.

@@ -6,7 +6,7 @@ struct NoDrivesView: View {
         ContentUnavailableView {
             Label("No Drives Yet", systemImage: "externaldrive")
         } description: {
-            Text("Make a Drive with `slashfs init` in Terminal.")
+            Text("Make your first Drive with New Drive… below.")
         }
     }
 }

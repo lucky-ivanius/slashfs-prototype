@@ -17,4 +17,15 @@ public struct CLIErrorCode: RawRepresentable, Hashable, Sendable, Decodable {
     public static let notSignedIn = Self(rawValue: "not_signed_in")
     /// The account has Drives, but this Mac has no Master Key that opens them.
     public static let noMasterKey = Self(rawValue: "no_master_key")
+    /// `init` was given a name that can't be a Drive's name. The message says why.
+    public static let invalidDriveName = Self(rawValue: "invalid_drive_name")
+    /// `init` was given the name of a Drive the user already has.
+    public static let driveNameTaken = Self(rawValue: "drive_name_taken")
+    /// `recover` was given words that aren't a Recovery Phrase. The event's `word` says
+    /// which one, when one word isn't a Recovery Phrase word.
+    public static let invalidRecoveryPhrase = Self(rawValue: "invalid_recovery_phrase")
+    /// `recover` was given a Recovery Phrase that opens none of the account's Drives.
+    public static let wrongRecoveryPhrase = Self(rawValue: "wrong_recovery_phrase")
+    /// `recover` found that the account has no Drives yet, so there is nothing to recover.
+    public static let nothingToRecover = Self(rawValue: "nothing_to_recover")
 }
