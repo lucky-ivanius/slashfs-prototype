@@ -12,7 +12,7 @@ use slashfs_client::drives::{self, DriveDirectory, NamedDrive};
 use slashfs_client::holder::kept_holder;
 use slashfs_client::mount::{
     self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountEnv, MountEvent, MountHandle,
-    MountOptions, MountState, Phase, ReadOnlyReason, TakeOverPhase, Timings,
+    MountOptions, MountPhase, MountState, ReadOnlyReason, TakeOverPhase, Timings,
 };
 use slashfs_client::records::{DirRecords, RecordStore, take_lost_pending};
 use slashfs_client::testing::{
@@ -187,7 +187,9 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 
 fn serving(handle: &MountHandle) {
     let control = handle.control();
-    eventually("the Drive is mounted", || control.phase() == Phase::Serving);
+    eventually("the Drive is mounted", || {
+        control.phase() == MountPhase::Serving
+    });
 }
 
 #[test]
@@ -261,6 +263,7 @@ fn a_take_over_waits_for_the_writing_mac_to_commit_then_mounts_writable_from_its
         },
     );
     serving(&taking);
+    let status = writing.status();
 
     assert_eq!(taking.status().state, MountState::Writable);
     assert!(matches!(
@@ -278,7 +281,6 @@ fn a_take_over_waits_for_the_writing_mac_to_commit_then_mounts_writable_from_its
     let handed_over = writing_events.all();
     assert!(handed_over.contains(&MountEvent::HandingOver));
     assert!(handed_over.contains(&MountEvent::HandedOver));
-    let status = writing.status();
     assert_eq!(
         status.state,
         MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
@@ -292,6 +294,49 @@ fn a_take_over_waits_for_the_writing_mac_to_commit_then_mounts_writable_from_its
         handle.wait().unwrap();
         assert_eq!(mac.mounts.read_only(&mac.mountpoint()), None);
     }
+}
+
+#[test]
+fn a_mac_handing_the_drive_over_is_read_only_while_it_still_commits() {
+    let world = World::new();
+    let (first, second) = (Mac::new(), Mac::new());
+    let (writing, writing_events) = world.mount(&first, first.options());
+    serving(&writing);
+    world.net.go_down();
+    first
+        .mounts
+        .save(&first.mountpoint(), "a.txt", b"hello")
+        .unwrap();
+
+    let (taking, _) = world.mount(
+        &second,
+        MountOptions {
+            take_over: true,
+            ..second.options()
+        },
+    );
+    eventually("the first Mac starts handing over", || {
+        writing_events.saw(&MountEvent::HandingOver)
+    });
+    let status = writing.status();
+
+    assert_eq!(
+        status.state,
+        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
+    );
+    assert_eq!(status.take_over, Some(TakeOverPhase::HandingOver));
+    assert_eq!(status.pending_bytes, 5);
+    assert!(
+        first
+            .mounts
+            .save(&first.mountpoint(), "b.txt", b"no")
+            .is_err()
+    );
+    taking.control().cancel();
+    assert!(taking.wait().is_err());
+    writing.control().unmount(false).unwrap();
+    writing.control().discard();
+    assert!(writing.wait().is_err());
 }
 
 #[test]
@@ -362,7 +407,7 @@ fn quit_with_hello_stuck(world: &World, mac: &Mac, handle: &MountHandle) {
     handle.control().unmount(false).unwrap();
     let control = handle.control();
     eventually("the mount is quitting", || {
-        control.phase() == Phase::Quitting
+        control.phase() == MountPhase::Quitting
     });
 }
 
@@ -594,7 +639,7 @@ fn a_drive_with_files_open_unmounts_only_when_forced() {
     mac.mounts.set_busy(true);
 
     assert!(handle.control().unmount(false).is_err());
-    assert_eq!(handle.control().phase(), Phase::Serving);
+    assert_eq!(handle.control().phase(), MountPhase::Serving);
     handle.control().unmount(true).unwrap();
 
     handle.wait().unwrap();

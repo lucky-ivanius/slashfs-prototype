@@ -46,8 +46,9 @@ pub struct DriveStatus {
     pub blocked: bool,
     /// The latest Commit of this mount that landed.
     pub last_commit: Option<LastCommit>,
-    /// On a read-only mount, when the Head it shows was the Drive's latest: when the mount
-    /// read it, or when this mount's own last Commit landed.
+    /// On a read-only mount, since when the Head it shows is known to have been the
+    /// Drive's latest: when the mount read it, or when its own last Commit landed. The
+    /// Relayer keeps no time for a Head, so this is not when the Head was made.
     pub head_as_of: Option<SystemTime>,
     /// Why the latest Commit failed, if it did: the engine's own words, for diagnostics.
     pub last_error: Option<String>,
@@ -95,7 +96,7 @@ pub enum TakeOverPhase {
         /// How long the holder's lease had left when this device asked.
         lease_expires_in: Duration,
     },
-    /// Another device asked for the Writer Lease. This mount takes no more changes, and
+    /// Another device asked for the Writer Lease. This mount is read-only from now on, and
     /// Commits what it has Pending before it lets go.
     HandingOver,
 }

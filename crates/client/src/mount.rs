@@ -232,7 +232,7 @@ pub enum MountEvent {
 
 /// Where a mount is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub enum MountPhase {
     /// Claiming the Writer Lease, or waiting for a take-over, and mounting.
     Starting,
     /// Mounted and served.
@@ -245,7 +245,7 @@ pub enum Phase {
 
 /// The Drive is already mounted on this device.
 #[derive(Debug, thiserror::Error)]
-#[error("Drive {drive:?} is already mounted on this Mac")]
+#[error("Drive {drive:?} is already mounted on this device")]
 pub struct AlreadyMounted {
     /// The Drive's name.
     pub drive: String,
@@ -307,6 +307,11 @@ impl std::fmt::Display for LossReason {
     }
 }
 
+/// A mount's server stopped answering its status socket, so it may still be Committing.
+#[derive(Debug, thiserror::Error)]
+#[error("the Drive's server stopped answering")]
+pub struct NotAnswering;
+
 /// A mount's server stopped answering with changes still Pending.
 #[derive(Debug, thiserror::Error)]
 #[error("the server of Drive {drive:?} stopped with {pending_bytes} bytes not Committed")]
@@ -333,7 +338,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the front end has asked of a mount, and what the mount knows about itself beyond
 /// its view.
 struct Control {
-    phase: Phase,
+    phase: MountPhase,
     /// Where the Drive is mounted, once it is.
     mountpoint: Option<PathBuf>,
     cancelled: bool,
@@ -377,8 +382,8 @@ impl Shared {
         let view = self.view.get().map(|status| status());
         let control = self.control();
         let state = match (control.phase, control.read_only) {
-            (Phase::Serving, Some(reason)) => MountState::ReadOnly(reason),
-            (Phase::Serving, None) => MountState::Writable,
+            (MountPhase::Serving, Some(reason)) => MountState::ReadOnly(reason),
+            (MountPhase::Serving, None) => MountState::Writable,
             _ => MountState::NotMounted,
         };
         let last_commit = view
@@ -429,7 +434,7 @@ impl MountControl {
 
     /// Where the mount is in its life.
     #[must_use]
-    pub fn phase(&self) -> Phase {
+    pub fn phase(&self) -> MountPhase {
         self.shared.control().phase
     }
 
@@ -455,11 +460,11 @@ impl MountControl {
             (control.phase, control.mountpoint.clone())
         };
         match (phase, mountpoint) {
-            (Phase::Starting, _) => {
+            (MountPhase::Starting, _) => {
                 self.cancel();
                 Ok(())
             }
-            (Phase::Serving, Some(mountpoint)) => (self.shared.unmount)(&mountpoint, force),
+            (MountPhase::Serving, Some(mountpoint)) => (self.shared.unmount)(&mountpoint, force),
             _ => Ok(()),
         }
     }
@@ -543,7 +548,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
         drive: drive.name.clone(),
         unmount: Box::new(unmount),
         control: Mutex::new(Control {
-            phase: Phase::Starting,
+            phase: MountPhase::Starting,
             mountpoint: None,
             cancelled: false,
             discard: false,
@@ -568,7 +573,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
                     events: &events,
                 };
                 let ran = mount.run(storage, directory, options);
-                shared.update(|c| c.phase = Phase::Done);
+                shared.update(|c| c.phase = MountPhase::Done);
                 ran
             })
             .context("starting the mount's thread")?
@@ -661,7 +666,7 @@ impl<A: MountAdapter> Mount<'_, A> {
                 }
             };
         self.shared.update(|c| {
-            c.phase = Phase::Serving;
+            c.phase = MountPhase::Serving;
             c.mountpoint = Some(mountpoint.clone());
         });
         (self.events)(MountEvent::Mounted {
@@ -675,7 +680,7 @@ impl<A: MountAdapter> Mount<'_, A> {
                 mountpoint: mountpoint.clone(),
             });
         }
-        self.shared.update(|c| c.phase = Phase::Quitting);
+        self.shared.update(|c| c.phase = MountPhase::Quitting);
         // Whatever stopped the mount, what was saved still goes to 0G.
         let drained = self.drain(&view, &committer, options.records.as_deref());
         if drained.is_ok() {
@@ -782,14 +787,15 @@ impl<A: MountAdapter> Mount<'_, A> {
             move |event| {
                 let event = match event {
                     LeaseEvent::HandingOver => {
-                        shared.update(|c| c.take_over = Some(TakeOverPhase::HandingOver));
+                        // The view takes no changes from here on.
+                        shared.update(|c| {
+                            c.take_over = Some(TakeOverPhase::HandingOver);
+                            c.read_only = Some(ReadOnlyReason::HeldElsewhere);
+                        });
                         MountEvent::HandingOver
                     }
                     LeaseEvent::HandedOver => {
-                        shared.update(|c| {
-                            c.take_over = None;
-                            c.read_only = Some(ReadOnlyReason::HeldElsewhere);
-                        });
+                        shared.update(|c| c.take_over = None);
                         MountEvent::HandedOver
                     }
                     LeaseEvent::Lost => {
@@ -1078,7 +1084,7 @@ pub fn is_mounted_here<A>(env: &MountEnv<A>, drive_id: &[u8; 32]) -> bool {
 ///
 /// Returns an error if the unmount fails (for example because files are open and `force`
 /// is off), the server stops answering for about a minute, or it stops with changes still
-/// Pending ([`StoppedWithPending`]).
+/// Pending ([`StoppedWithPending`]). A server that stops answering is [`NotAnswering`].
 pub fn unmount<A: MountAdapter>(
     env: &MountEnv<A>,
     drive: &MountedDrive,
@@ -1101,9 +1107,7 @@ pub fn unmount<A: MountAdapter>(
             Err(e) => {
                 unanswered += 1;
                 if unanswered >= UNANSWERED_LIMIT {
-                    return Err(e.context(
-                        "the Drive's server stopped answering, so it may still be Committing",
-                    ));
+                    return Err(e.context(NotAnswering));
                 }
                 std::thread::sleep(env.timings.drain_poll);
                 continue;

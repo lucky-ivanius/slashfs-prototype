@@ -15,17 +15,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use slashfs_client::Network;
 use slashfs_client::macos;
 use slashfs_client::mount::{
     self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountControl, MountEvent,
-    MountOptions, Phase, ServerStopped, StoppedWithPending,
+    MountOptions, MountPhase, NotAnswering, ServerStopped, StoppedWithPending,
 };
 use slashfs_client::network::Access;
-use slashfs_core::lease::LeaseConfig;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::drives;
@@ -82,7 +81,7 @@ pub fn mount(
         Arc::new(directory),
         target,
         options,
-        report(name),
+        report(name, env.timings.lease.renew_every),
     )?;
     signals.forward_to(handle.control(), mountpoint)?;
     handle.wait().map_err(|e| explain(name, e))
@@ -143,8 +142,8 @@ impl Signals {
 /// What a Ctrl-C (or, if not `ctrl_c`, a SIGTERM) asks of the mount now.
 fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
     match control.phase() {
-        Phase::Starting => control.cancel(),
-        Phase::Serving => {
+        MountPhase::Starting => control.cancel(),
+        MountPhase::Serving => {
             if let Err(e) = control.unmount(false) {
                 eprintln!(
                     "slashfs: could not unmount ({e}). Close files open on the Drive, or run \
@@ -153,13 +152,14 @@ fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
                 );
             }
         }
-        Phase::Quitting if ctrl_c => control.discard(),
-        Phase::Quitting | Phase::Done => {}
+        MountPhase::Quitting if ctrl_c => control.discard(),
+        MountPhase::Quitting | MountPhase::Done => {}
     }
 }
 
-/// Tells the user, on stderr, what happens to the mount of Drive `name`.
-fn report(name: &str) -> impl Fn(MountEvent) + Send + Sync + 'static {
+/// Tells the user, on stderr, what happens to the mount of Drive `name`, which renews its
+/// Writer Lease every `renew_every`.
+fn report(name: &str, renew_every: Duration) -> impl Fn(MountEvent) + Send + Sync + 'static {
     let name = name.to_string();
     move |event| match event {
         MountEvent::DeadMountCleared { mountpoint } => eprintln!(
@@ -216,7 +216,7 @@ fn report(name: &str) -> impl Fn(MountEvent) + Send + Sync + 'static {
         MountEvent::RenewFailed { why } => eprintln!(
             "slashfs: could not renew the Writer Lease of Drive {name:?} ({why}); trying again \
              in {}.",
-            human_duration(LeaseConfig::default().renew_every)
+            human_duration(renew_every)
         ),
         MountEvent::Unmounted { mountpoint } => {
             eprintln!(
@@ -313,13 +313,18 @@ pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
                 status.drive
             );
         })
-        .map_err(|e| match e.downcast_ref::<StoppedWithPending>() {
-            Some(stopped) => anyhow!(
-                "the server of Drive {:?} stopped with {} not Committed",
-                stopped.drive,
-                human_bytes(stopped.pending_bytes)
-            ),
-            None => e,
+        .map_err(|e| {
+            if let Some(stopped) = e.downcast_ref::<StoppedWithPending>() {
+                return anyhow!(
+                    "the server of Drive {:?} stopped with {} not Committed",
+                    stopped.drive,
+                    human_bytes(stopped.pending_bytes)
+                );
+            }
+            if e.downcast_ref::<NotAnswering>().is_some() {
+                return e.context("run `slashfs status` to see whether it is still Committing");
+            }
+            e
         })?;
         eprintln!("slashfs: unmounted {}", target.mountpoint.display());
     }
