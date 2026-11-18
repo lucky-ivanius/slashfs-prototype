@@ -1,0 +1,470 @@
+//! The signed-in user's Drives, by name (SPEC §5.1, ADR-0009).
+//!
+//! Each Drive's state lives in its Durable Object on the Relayer: its Drive Key, wrapped
+//! under the user's Master Key together with the Drive's name, and its Head. The Master
+//! Key lives in the device's [`SecretStore`]. To open a Drive by name, the Client lists the
+//! user's Drives, unwraps each one, and picks the one with that name. The Relayer never
+//! sees a name or a key in plaintext.
+//!
+//! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key
+//!   and returns its Recovery Phrase to show the user.
+//! - [`recover`] puts the Master Key back on a device from the Recovery Phrase, which is
+//!   how a second Mac gets the user's Drives (SPEC §5.6).
+//! - [`open`] finds a Drive by name, with its Drive Key and Head.
+//! - [`DriveLease`] holds a Drive's Writer Lease for one mount, and moves the Head as its
+//!   holder.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use slashfs_core::crypto::MasterKey;
+use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
+use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
+use slashfs_core::{Drive, Head, HeadStore};
+
+use crate::keys::MasterKeys;
+use crate::network::{Network, Services};
+use crate::secrets::SecretStore;
+use crate::sign_in;
+
+/// The name `slashfs init` gives a Drive when the user names none.
+pub const DEFAULT_DRIVE_NAME: &str = "Drive";
+
+/// The longest Drive name, in characters.
+const MAX_NAME_CHARS: usize = 64;
+
+/// The Relayer's record of the user's Drives (SPEC §4.2).
+pub trait DriveDirectory {
+    /// Every Drive the user owns, and which account they are signed in as.
+    fn list(&self) -> Result<DriveListing>;
+    /// Creates a Drive owned by the user, with no Head yet.
+    fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()>;
+    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap, for `holder`,
+    /// which must hold the Writer Lease. Fails with [`RelayerError::HeadMoved`] if the
+    /// Head is no longer `expected`, and [`RelayerError::NotLeaseHolder`] if `holder` does
+    /// not hold the lease.
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        holder: &LeaseHolder,
+        expected: Option<Head>,
+        head: Head,
+    ) -> Result<()>;
+    /// Claims or renews a Drive's Writer Lease for `holder`, or with `take_over` asks the
+    /// device holding it to hand it over (SPEC §5.6).
+    fn claim_lease(
+        &self,
+        drive_id: &[u8; 32],
+        holder: &LeaseHolder,
+        take_over: bool,
+    ) -> Result<LeaseClaim>;
+    /// Lets go of a Drive's Writer Lease, if `holder` holds it.
+    fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()>;
+}
+
+/// The user's Drives on one network's Relayer, signed in with their Clerk session.
+pub struct RelayerDirectory {
+    // The client is async; the Drive calls are not. This runtime only runs its calls.
+    runtime: tokio::runtime::Runtime,
+    client: RelayerClient,
+}
+
+impl std::fmt::Debug for RelayerDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayerDirectory")
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayerDirectory {
+    /// Signs in to `services`' Relayer with the session kept in `secrets`. Each call takes
+    /// the session's token afresh, refreshing it when it is about to expire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error telling the user to run `slashfs login` if they are not signed in.
+    pub fn connect(services: &Services, secrets: Arc<dyn SecretStore>) -> Result<Self> {
+        // Fail now, with the message that says to log in, rather than on the first call.
+        sign_in::access_token(&services.clerk, secrets.as_ref())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting the Relayer client")?;
+        let token = sign_in::SessionToken::new(services.clerk.clone(), secrets);
+        Ok(Self {
+            runtime,
+            client: RelayerClient::with_token(&services.relayer_url, Arc::new(token)),
+        })
+    }
+}
+
+impl DriveDirectory for RelayerDirectory {
+    fn list(&self) -> Result<DriveListing> {
+        Ok(self.runtime.block_on(self.client.list_drives())?)
+    }
+
+    fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()> {
+        self.runtime
+            .block_on(self.client.create_drive(drive_id, wrapped_key))?;
+        Ok(())
+    }
+
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        holder: &LeaseHolder,
+        expected: Option<Head>,
+        head: Head,
+    ) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.move_head(drive_id, holder, expected, head))?)
+    }
+
+    fn claim_lease(
+        &self,
+        drive_id: &[u8; 32],
+        holder: &LeaseHolder,
+        take_over: bool,
+    ) -> Result<LeaseClaim> {
+        Ok(self
+            .runtime
+            .block_on(self.client.claim_lease(drive_id, holder, take_over))?)
+    }
+
+    fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.release_lease(drive_id, holder))?)
+    }
+}
+
+/// The Writer Lease of one Drive, held by one mount, through the Relayer. It is both the
+/// [`LeaseStore`] of the mount's [`LeaseKeeper`](slashfs_core::lease::LeaseKeeper) and the
+/// [`HeadStore`] of its Committer, which moves the Head as the lease's holder.
+pub struct DriveLease<D> {
+    directory: Arc<D>,
+    drive_id: [u8; 32],
+    holder: LeaseHolder,
+}
+
+impl<D: DriveDirectory> DriveLease<D> {
+    /// The lease of Drive `drive_id`, held by a new, random holder.
+    pub fn new(directory: Arc<D>, drive_id: [u8; 32]) -> Self {
+        Self::with_holder(directory, drive_id, LeaseHolder::generate())
+    }
+
+    /// The lease of Drive `drive_id`, held by `holder`. The launchd agent keeps its holder
+    /// across restarts, so a restart gets back the lease it held (ADR-0012).
+    pub fn with_holder(directory: Arc<D>, drive_id: [u8; 32], holder: LeaseHolder) -> Self {
+        Self {
+            directory,
+            drive_id,
+            holder,
+        }
+    }
+}
+
+impl<D: DriveDirectory + Send + Sync> LeaseStore for DriveLease<D> {
+    fn claim(&self, take_over: bool) -> slashfs_core::Result<LeaseClaim> {
+        self.directory
+            .claim_lease(&self.drive_id, &self.holder, take_over)
+            .map_err(|e| slashfs_core::Error::Lease(e.into()))
+    }
+
+    fn release(&self) -> slashfs_core::Result<()> {
+        self.directory
+            .release_lease(&self.drive_id, &self.holder)
+            .map_err(|e| slashfs_core::Error::Lease(e.into()))
+    }
+}
+
+impl<D: DriveDirectory + Send + Sync> HeadStore for DriveLease<D> {
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+    ) -> slashfs_core::Result<()> {
+        self.directory
+            .move_head(drive_id, &self.holder, expected, head)
+            .map_err(|e| match e.downcast_ref::<RelayerError>() {
+                Some(RelayerError::HeadMoved { current }) => {
+                    slashfs_core::Error::HeadMoved { current: *current }
+                }
+                Some(RelayerError::NotLeaseHolder(_)) => slashfs_core::Error::LeaseLost,
+                _ => slashfs_core::Error::Relayer(e.into()),
+            })
+    }
+}
+
+/// The user's Drives on `network`'s Relayer, signed in with the session in `secrets`, and
+/// the Master Keys `secrets` keeps for that network's accounts.
+///
+/// # Errors
+///
+/// Returns an error telling the user to run `slashfs login` if they are not signed in.
+pub fn signed_in(
+    network: Network,
+    secrets: Arc<dyn SecretStore>,
+) -> Result<(RelayerDirectory, MasterKeys)> {
+    let services = Services::for_network(network)?;
+    let directory = RelayerDirectory::connect(&services, Arc::clone(&secrets))
+        .with_context(|| format!("signing in to {}", network.label()))?;
+    Ok((directory, MasterKeys::for_app(&services.clerk, secrets)))
+}
+
+/// `word` as one word for the shell, quoted if it needs to be.
+fn shell_word(word: &str) -> String {
+    let plain = word
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// One of the user's Drives, unwrapped.
+#[derive(Debug, Clone)]
+pub struct NamedDrive {
+    /// The Drive's name.
+    pub name: String,
+    /// Its ID and Drive Key.
+    pub drive: Drive,
+    /// Its Head, or `None` before its first Commit.
+    pub head: Option<Head>,
+}
+
+/// What [`init`] made. Its `Debug` output leaves the Recovery Phrase out.
+pub struct Initialized {
+    /// The new Drive.
+    pub drive: NamedDrive,
+    /// The Recovery Phrase to show the user, when this made the account's first Drive.
+    /// Later Drives use the same Master Key, so it is not shown again.
+    pub recovery_phrase: Option<String>,
+}
+
+impl std::fmt::Debug for Initialized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Initialized")
+            .field("drive", &self.drive)
+            .field("shows_recovery_phrase", &self.recovery_phrase.is_some())
+            .finish()
+    }
+}
+
+/// Checks a name can be a Drive's name. It becomes a folder name under `~/slashfs`.
+///
+/// # Errors
+///
+/// Returns an error saying what is wrong with the name.
+pub fn check_name(name: &str) -> Result<()> {
+    let problem = if name.is_empty() {
+        Some("it is empty".to_string())
+    } else if name.chars().count() > MAX_NAME_CHARS {
+        Some(format!("it is longer than {MAX_NAME_CHARS} characters"))
+    } else if name.contains('/') {
+        Some("it has a `/` in it".to_string())
+    } else if name.starts_with('.') {
+        Some("it starts with `.`".to_string())
+    } else if name.trim() != name {
+        Some("it starts or ends with a space".to_string())
+    } else if name.chars().any(char::is_control) {
+        Some("it has a control character in it".to_string())
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => bail!("{name:?} can't be a Drive name: {problem}"),
+        None => Ok(()),
+    }
+}
+
+/// The account's Drives that `master` opens, and how many it does not.
+struct Unlocked {
+    drives: Vec<NamedDrive>,
+    unopened: usize,
+}
+
+impl Unlocked {
+    fn new(master: &MasterKey, records: Vec<DriveRecord>) -> Self {
+        let mut drives = Vec::with_capacity(records.len());
+        let mut unopened = 0;
+        for record in records {
+            match master.unwrap(&record.drive_id, &record.wrapped_key) {
+                Ok(unwrapped) => drives.push(NamedDrive {
+                    name: unwrapped.name,
+                    drive: Drive {
+                        id: record.drive_id,
+                        key: unwrapped.key,
+                    },
+                    head: record.head,
+                }),
+                Err(_) => unopened += 1,
+            }
+        }
+        Self { drives, unopened }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.drives.iter().map(|d| d.name.clone()).collect()
+    }
+}
+
+/// Tells the user to run `slashfs recover`, for `why`.
+fn run_recover(why: &str) -> anyhow::Error {
+    anyhow!("{why}; run `slashfs recover` and enter your Recovery Phrase")
+}
+
+/// Sets slashfs up on this Mac if needed, and makes a Drive called `name`.
+///
+/// # Errors
+///
+/// Returns an error if the name is not valid or already used, if the account has Drives
+/// but this Mac has no Master Key that opens them (the user should run `slashfs recover`),
+/// or if the Relayer or the secret store fails.
+pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<Initialized> {
+    check_name(name)?;
+    let DriveListing { user_id, drives } = directory.list()?;
+    let first_drive = drives.is_empty();
+    let master = match keys.load(&user_id)? {
+        Some(master) => master,
+        None if first_drive => {
+            // Kept before the Drive is made, so a Drive never exists without its key. If
+            // making the Drive fails, the retry finds this key and the account still has
+            // no Drive, so it shows the phrase then.
+            let master = MasterKey::generate();
+            keys.save(&user_id, &master)?;
+            master
+        }
+        None => {
+            return Err(run_recover(
+                "your account already has Drives, and this Mac has no Master Key to open them",
+            ));
+        }
+    };
+
+    let unlocked = Unlocked::new(&master, drives);
+    if unlocked.drives.is_empty() && unlocked.unopened > 0 {
+        return Err(run_recover(
+            "the Master Key on this Mac does not open your account's Drives",
+        ));
+    }
+    ensure!(
+        !unlocked.drives.iter().any(|d| d.name == name),
+        "you already have a Drive named {name:?}"
+    );
+
+    let drive = Drive::generate();
+    let wrapped = master.wrap(&drive.id, &drive.key, name)?;
+    directory
+        .create(&drive.id, &wrapped)
+        .with_context(|| format!("making Drive {name:?}"))?;
+    Ok(Initialized {
+        drive: NamedDrive {
+            name: name.to_string(),
+            drive,
+            head: None,
+        },
+        recovery_phrase: first_drive.then(|| master.recovery_phrase()),
+    })
+}
+
+/// Puts the Master Key the Recovery Phrase spells on this Mac, once it is shown to open
+/// at least one of the account's Drives. Returns the names of the Drives it opens.
+///
+/// # Errors
+///
+/// Returns an error if the phrase is not a valid Recovery Phrase, the account has no
+/// Drives, or the phrase opens none of them. Nothing is saved then.
+pub fn recover(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    phrase: &str,
+) -> Result<Vec<String>> {
+    let master = MasterKey::from_recovery_phrase(phrase)?;
+    let DriveListing { user_id, drives } = directory.list()?;
+    ensure!(
+        !drives.is_empty(),
+        "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
+         to set slashfs up"
+    );
+    let unlocked = Unlocked::new(&master, drives);
+    ensure!(
+        !unlocked.drives.is_empty(),
+        "this Recovery Phrase does not open any of your Drives; check each word and try again"
+    );
+    keys.save(&user_id, &master)?;
+    Ok(unlocked.names())
+}
+
+/// The user's Drive called `name`, with its Drive Key and Head.
+///
+/// # Errors
+///
+/// Returns an error saying what to do if this Mac has no Master Key, the user has no
+/// Drive of that name, or the Relayer or the secret store fails.
+pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<NamedDrive> {
+    let mut unlocked = unlock(directory, keys)?;
+    if let Some(i) = unlocked.drives.iter().position(|d| d.name == name) {
+        return Ok(unlocked.drives.swap_remove(i));
+    }
+    if unlocked.unopened > 0 {
+        return Err(run_recover(&format!(
+            "no Drive named {name:?} opens with the Master Key on this Mac, and {} of your \
+             Drives were made with another one",
+            unlocked.unopened
+        )));
+    }
+    if unlocked.drives.is_empty() {
+        bail!(
+            "you have no Drives yet; make this one with `slashfs init {}`",
+            shell_word(name)
+        );
+    }
+    let mut names: Vec<String> = unlocked.names().iter().map(|n| format!("{n:?}")).collect();
+    names.sort();
+    bail!(
+        "you have no Drive named {name:?}; your Drives are {}",
+        names.join(", ")
+    )
+}
+
+/// The user's Drive with ID `drive_id`, with its name, Drive Key and Head. The launchd
+/// agent opens its Drive this way, so its job file names no Drive.
+///
+/// # Errors
+///
+/// Returns an error saying what to do if this Mac has no Master Key, the account has no
+/// Drive with that ID that this Master Key opens, or the Relayer or the secret store fails.
+pub fn open_by_id(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    drive_id: &[u8; 32],
+) -> Result<NamedDrive> {
+    let mut unlocked = unlock(directory, keys)?;
+    match unlocked.drives.iter().position(|d| d.drive.id == *drive_id) {
+        Some(i) => Ok(unlocked.drives.swap_remove(i)),
+        None if unlocked.unopened > 0 => Err(run_recover(
+            "this Drive does not open with the Master Key on this Mac",
+        )),
+        None => bail!("this Drive is not one of your Drives on this network"),
+    }
+}
+
+/// The account's Drives that this Mac's Master Key opens.
+fn unlock(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Unlocked> {
+    let DriveListing { user_id, drives } = directory.list()?;
+    let Some(master) = keys.load(&user_id)? else {
+        if drives.is_empty() {
+            bail!("slashfs is not set up yet; run `slashfs init` to make your first Drive");
+        }
+        return Err(run_recover(
+            "this Mac has no Master Key to open your Drives",
+        ));
+    };
+    Ok(Unlocked::new(&master, drives))
+}

@@ -36,12 +36,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use slashfs_client::Network;
+use slashfs_client::network::{CLERK_CLIENT_ID_ENV, CLERK_ISSUER_ENV, RELAYER_URL_ENV};
 use slashfs_core::lease::LeaseHolder;
 
 use crate::drives;
+use crate::keychain::ERR_SEC_ITEM_NOT_FOUND;
 use crate::mount_cmd::{self, ChangesLost, QuitRecord, Terminated};
-use crate::sign_in::ERR_SEC_ITEM_NOT_FOUND;
-use crate::storage_backend::{CLERK_CLIENT_ID_ENV, CLERK_ISSUER_ENV, Network, RELAYER_URL_ENV};
+use crate::network_arg::NetworkArg;
 
 /// Every slashfs job's label starts with this. The rest is the Drive's tag.
 pub const LABEL_PREFIX: &str = "com.slashfs.agent.";
@@ -115,8 +117,7 @@ impl Job {
             .program
             .to_str()
             .context("the slashfs binary's path is not UTF-8, so launchd can't run it")?;
-        let network = self
-            .network
+        let network = NetworkArg::from(self.network)
             .to_possible_value()
             .context("the network has no name")?;
         let drive_id = hex(&self.drive_id);

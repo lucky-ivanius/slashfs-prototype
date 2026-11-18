@@ -43,7 +43,8 @@ Because old manifests are never changed, every commit is a complete version of t
 | :-- | :-- |
 | `crates/core` | The engine. No knowledge of NFS. |
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
-| `crates/cli` | The `slashfs` binary. |
+| `crates/client` | What every Client does beyond the engine: sign-in and Drives. Shared by the CLI and the macOS app. |
+| `crates/cli` | The internal `slashfs` binary, a front end over `crates/client`. |
 | `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 
