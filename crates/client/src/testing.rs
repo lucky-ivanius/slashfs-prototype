@@ -15,7 +15,7 @@ use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerError};
 use crate::drives::DriveDirectory;
 use crate::keys::MasterKeys;
 use crate::secrets::{SecretKind, SecretStore};
-use crate::sign_in::ClerkApp;
+use crate::sign_in::{self, ClerkApp, Session};
 
 /// The account [`FakeDirectory::default`] signs in as.
 pub const TEST_USER: &str = "user_test";
@@ -40,15 +40,23 @@ impl MemorySecrets {
         MasterKeys::for_app(&app, Arc::clone(self) as Arc<dyn SecretStore>)
     }
 
-    /// The secret of `kind`, if the store keeps exactly one.
+    /// Keeps `session` as `app`'s session, as signing in would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session can't be encoded.
+    pub fn sign_in(&self, app: &ClerkApp, session: &Session) {
+        sign_in::save_session(app, self, session).expect("a session encodes");
+    }
+
+    /// `app`'s session, if the store keeps one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored session is unreadable.
     #[must_use]
-    pub fn only(&self, kind: SecretKind) -> Option<Vec<u8>> {
-        let secrets = lock(&self.0);
-        let mut of_kind = secrets.iter().filter(|((k, _), _)| *k == kind);
-        match (of_kind.next(), of_kind.next()) {
-            (Some((_, secret)), None) => Some(secret.clone()),
-            _ => None,
-        }
+    pub fn session(&self, app: &ClerkApp) -> Option<Session> {
+        sign_in::load_session(app, self).expect("the stored session is readable")
     }
 
     /// Deletes every secret, as when the Keychain items are deleted.

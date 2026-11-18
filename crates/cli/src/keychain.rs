@@ -34,7 +34,7 @@ impl Keychain {
     }
 
     /// What secrets of `kind` are, for messages.
-    fn what(kind: SecretKind) -> &'static str {
+    fn description(kind: SecretKind) -> &'static str {
         match kind {
             SecretKind::Session => "the sign-in session",
             SecretKind::MasterKey => "the Master Key",
@@ -49,13 +49,13 @@ impl SecretStore for Keychain {
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(e) => Err(anyhow!(
                 "reading {} from the Keychain: {e}",
-                Self::what(kind)
+                Self::description(kind)
             )),
         }
     }
 
     fn save(&self, kind: SecretKind, account: &str, secret: &[u8]) -> Result<()> {
         set_generic_password(Self::service(kind), account, secret)
-            .map_err(|e| anyhow!("saving {} to the Keychain: {e}", Self::what(kind)))
+            .map_err(|e| anyhow!("saving {} to the Keychain: {e}", Self::description(kind)))
     }
 }

@@ -32,7 +32,7 @@ impl MasterKeys {
     #[must_use]
     pub fn for_app(app: &ClerkApp, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
-            app: app.session_key(),
+            app: app.account(),
             secrets,
         }
     }

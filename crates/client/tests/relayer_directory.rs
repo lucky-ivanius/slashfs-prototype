@@ -9,7 +9,6 @@ use slashfs_client::keys::MasterKeys;
 use slashfs_client::network::Services;
 use slashfs_client::sign_in::{ClerkApp, Session};
 use slashfs_client::testing::MemorySecrets;
-use slashfs_client::{SecretKind, SecretStore};
 
 fn now() -> u64 {
     SystemTime::now()
@@ -37,10 +36,7 @@ fn signed_in(app: &ClerkApp, access_token: &str, expires_in: u64) -> Arc<MemoryS
         refresh_token: Some("rt-old".to_string()),
         expires_at: now() + expires_in,
     };
-    let bytes = serde_json::to_vec(&session).unwrap();
-    secrets
-        .save(SecretKind::Session, &app.session_key(), &bytes)
-        .unwrap();
+    secrets.sign_in(app, &session);
     secrets
 }
 

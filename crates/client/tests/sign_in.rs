@@ -11,7 +11,6 @@ use mockito::Matcher;
 use sha2::{Digest, Sha256};
 use slashfs_client::sign_in::{self, ClerkApp, Session};
 use slashfs_client::testing::MemorySecrets;
-use slashfs_client::{SecretKind, SecretStore};
 
 fn app(clerk: &mockito::Server) -> ClerkApp {
     ClerkApp {
@@ -25,19 +24,6 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-}
-
-/// The one session `secrets` keeps.
-fn stored_session(secrets: &MemorySecrets) -> Option<Session> {
-    let bytes = secrets.only(SecretKind::Session)?;
-    Some(serde_json::from_slice(&bytes).unwrap())
-}
-
-fn store_session(secrets: &MemorySecrets, app: &ClerkApp, session: &Session) {
-    let bytes = serde_json::to_vec(session).unwrap();
-    secrets
-        .save(SecretKind::Session, &app.session_key(), &bytes)
-        .unwrap();
 }
 
 /// A browser that signs the user in: it follows the sign-in URL straight to the redirect,
@@ -109,7 +95,7 @@ fn login_exchanges_the_code_with_its_pkce_verifier_and_stores_the_session() {
         query_param(&opened, "code_challenge"),
         URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.lock().unwrap().as_bytes()))
     );
-    let session = stored_session(&secrets).unwrap();
+    let session = secrets.session(&app(&clerk)).unwrap();
     assert_eq!(session.access_token, "at-1");
     assert_eq!(session.refresh_token.as_deref(), Some("rt-1"));
     assert!(session.expires_at >= now() + 86_000);
@@ -130,7 +116,7 @@ fn login_refuses_a_redirect_with_another_state_and_stores_nothing() {
 
     token.assert();
     assert!(err.to_string().contains("does not belong"), "{err}");
-    assert_eq!(stored_session(&secrets), None);
+    assert_eq!(secrets.session(&app(&clerk)), None);
 }
 
 #[test]
@@ -149,7 +135,7 @@ fn login_reports_a_declined_sign_in() {
     .unwrap_err();
 
     assert!(err.to_string().contains("The user denied access"), "{err}");
-    assert_eq!(stored_session(&secrets), None);
+    assert_eq!(secrets.session(&app(&clerk)), None);
 }
 
 #[test]
@@ -172,7 +158,7 @@ fn a_fresh_access_token_is_used_as_is() {
         refresh_token: Some("rt".into()),
         expires_at: now() + 3600,
     };
-    store_session(&secrets, &app, &session);
+    secrets.sign_in(&app, &session);
 
     assert_eq!(sign_in::access_token(&app, &secrets).unwrap(), "at-fresh");
     token.assert();
@@ -197,12 +183,12 @@ fn an_expiring_access_token_is_refreshed_and_the_new_session_stored() {
         refresh_token: Some("rt-old".into()),
         expires_at: now() + 30,
     };
-    store_session(&secrets, &app, &expiring);
+    secrets.sign_in(&app, &expiring);
 
     assert_eq!(sign_in::access_token(&app, &secrets).unwrap(), "at-new");
 
     token.assert();
-    let stored = stored_session(&secrets).unwrap();
+    let stored = secrets.session(&app).unwrap();
     assert_eq!(stored.access_token, "at-new");
     assert_eq!(stored.refresh_token.as_deref(), Some("rt-new"));
 }
@@ -222,7 +208,7 @@ fn a_revoked_refresh_token_tells_the_user_to_log_in_again() {
         refresh_token: Some("rt-old".into()),
         expires_at: now() - 10,
     };
-    store_session(&secrets, &app, &expired);
+    secrets.sign_in(&app, &expired);
 
     let err = sign_in::access_token(&app, &secrets).unwrap_err();
 
@@ -243,7 +229,7 @@ fn a_session_is_kept_apart_for_each_clerk_app() {
         refresh_token: None,
         expires_at: now() + 3600,
     };
-    store_session(&secrets, &galileo, &session);
+    secrets.sign_in(&galileo, &session);
 
     let err = sign_in::access_token(&other, &secrets).unwrap_err();
 

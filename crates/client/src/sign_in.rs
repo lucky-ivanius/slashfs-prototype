@@ -43,10 +43,10 @@ pub struct ClerkApp {
 }
 
 impl ClerkApp {
-    /// The account a session is kept under in a [`SecretStore`]. A session belongs to one
-    /// app on one instance.
-    #[must_use]
-    pub fn session_key(&self) -> String {
+    /// The account the app's secrets are kept under in a [`SecretStore`]: its session, and
+    /// with a user ID after it, each Master Key. A session belongs to one app on one
+    /// instance.
+    pub(crate) fn account(&self) -> String {
         format!("{} {}", self.issuer.trim_end_matches('/'), self.client_id)
     }
 
@@ -75,8 +75,8 @@ impl std::fmt::Debug for Session {
 }
 
 /// `app`'s session in `secrets`, if there is one.
-fn load_session(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Session>> {
-    let Some(bytes) = secrets.load(SecretKind::Session, &app.session_key())? else {
+pub(crate) fn load_session(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Session>> {
+    let Some(bytes) = secrets.load(SecretKind::Session, &app.account())? else {
         return Ok(None);
     };
     let session =
@@ -85,9 +85,13 @@ fn load_session(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Sess
 }
 
 /// Keeps `session` as `app`'s session in `secrets`.
-fn save_session(app: &ClerkApp, secrets: &dyn SecretStore, session: &Session) -> Result<()> {
+pub(crate) fn save_session(
+    app: &ClerkApp,
+    secrets: &dyn SecretStore,
+    session: &Session,
+) -> Result<()> {
     let bytes = serde_json::to_vec(session)?;
-    secrets.save(SecretKind::Session, &app.session_key(), &bytes)
+    secrets.save(SecretKind::Session, &app.account(), &bytes)
 }
 
 /// Signs in through the browser and keeps the session in `secrets`.
