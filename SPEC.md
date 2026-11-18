@@ -300,25 +300,36 @@ files only.
 
 ### 5.7 Mounting at login
 
-- The app registers its own executable as an `SMAppService.agent` job with
-  `KeepAlive = {SuccessfulExit: false}`, through "Launch at login" in Settings (on by
-  default). launchd starts the app at every login, and it mounts every Drive whose toggle is
-  on at `~/slashfs/<Drive name>`, with the Master Key from the Keychain
+- The app registers its own executable as an `SMAppService.agent` job with `RunAtLoad`,
+  `KeepAlive = {SuccessfulExit: false}`, `LimitLoadToSessionType = Aqua`,
+  `ProcessType = Interactive` and `ExitTimeOut = 50`, through "Launch at login" in Settings
+  (on by default). launchd starts the app at every login, and it mounts every Drive whose
+  toggle is on at `~/slashfs/<Drive name>`, with the Master Key from the Keychain
   ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
-- launchd starts the app again if it crashes or is killed, but not after Quit. A killed app
-  leaves a `hard` mount on a dead server; the restart force-unmounts it first. The app keeps
-  its Writer Lease holder ID in its Keychain group, so a restart gets back the lease it held
-  and mounts read-write
+- launchd starts the app again if it crashes or exits with a non-zero status, but not after
+  it exits 0. It restarts at once if the app ran at least 10 s, and otherwise 10 s after it
+  started. So Quit, Sign Out and every other deliberate stop exit 0. A killed app leaves a
+  `hard` mount on a dead server; the restart force-unmounts it first. The app keeps its Writer
+  Lease holder ID in its Keychain group, so a restart gets back the lease it held and mounts
+  read-write
   ([ADR-0012](docs/adr/0012-launchd-agent-keeps-its-lease-holder-across-restarts.md)).
-- Opening the app from Finder while the job is registered starts the launchd job and exits,
-  so only one copy runs. This and the restart behaviour need a spike. If they fail, the
-  fallback is an `SMAppService.mainApp` login item, and a crash hangs the Drive until the user
-  opens the app again, which then force-unmounts it.
-- At logout and shutdown the app unmounts every Drive, even with files open, and has 45 s to
-  Commit what is Pending. While it Commits, a record of the Pending byte count sits in
-  `~/Library/Application Support/slashfs/`. If the Commit fails, runs out of time or is
-  killed, the next start finds the record and tells the user, in a notification, how much was
-  lost on which Drive.
+- Only one copy runs. While the job runs, opening the app from Finder reaches the running
+  copy. While it doesn't, the copy Finder starts runs `launchctl kickstart` on the job and
+  exits 0, before it touches the Keychain, a mount or a lease.
+- At logout and shutdown, loginwindow sends the Quit Apple Event with a logout, restart or
+  shutdown reason, and launchd sends SIGTERM about 2–3 s later. The app starts on the Apple
+  Event: it replies `terminateLater` and treats the SIGTERM as the same request. It unmounts
+  every Drive, even with files open, and has 45 s from the Apple Event to Commit what is
+  Pending. launchd kills it 50 s after the SIGTERM. While it Commits, a record of the Pending
+  byte count sits in `~/Library/Application Support/slashfs/`. If the Commit fails, runs out
+  of time or is killed, the next start finds the record and tells the user, in a
+  notification, how much was lost on which Drive.
+- At logout the app can no longer reach the macOS certificate service (`trustd`) or rely on
+  the Keychain. So the Client checks TLS certificates against roots built into the binary
+  (`webpki-root-certs`), and holds everything a Commit needs, the session included, in memory
+  before the quit arrives.
+- The next login of the same user waits until the app has exited, so the app exits as soon as
+  nothing is Pending.
 - The app writes no log file, since messages name Drives. What the user must see goes to a
   notification.
 
@@ -380,7 +391,7 @@ process, through `slashfs-ffi` (§4.1).
 | Read-ahead | 4 Chunks when reads are sequential |
 | Chunk fetch timeout | 4 s, then `EIO` |
 | Writer Lease | renewed every 30 s, expires after 2 min |
-| Quitting at logout or shutdown | 45 s to Commit |
+| Quitting at logout or shutdown | 45 s to Commit, from the Quit Apple Event; launchd `ExitTimeOut` 50 s |
 | Quota | 100 GiB uploaded per user |
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
@@ -422,7 +433,8 @@ Checked against 0G source and mainnet in November 2026:
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
   data, up to the Pending buffer cap. The app's menu shows how much is at risk.
   Logging out or shutting down gives the app at most 45 s to Commit; what it can't Commit in
-  that time is lost, and the next login says so.
+  that time is lost, and the next login says so. Logging back in at once waits for that
+  Commit to finish.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
