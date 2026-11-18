@@ -50,5 +50,6 @@ The Recovery Phrase in `init-first-drive.jsonl` is of a fixed Master Key that on
 use. The phrase is the only secret any recording holds, and no event but `recovery_phrase`
 ever carries one.
 
-Change a recording only together with the code that writes it, and bump `v` for a change to
+Change a recording only together with the code that writes it. A new event, error code or
+optional field keeps `v`, since readers ignore what they don't know; bump `v` for a change to
 an event's shape.

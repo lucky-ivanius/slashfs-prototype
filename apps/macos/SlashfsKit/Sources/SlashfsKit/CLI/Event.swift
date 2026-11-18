@@ -62,7 +62,7 @@ enum Event: Sendable {
         case "recovery_phrase":
             guard let body = try? decoder.decode(RecoveryPhraseBody.self, from: data),
                 body.words.count == RecoveryPhrase.wordCount,
-                body.words.allSatisfy(Self.isWord)
+                body.words.allSatisfy(Self.isOneWord)
             else {
                 throw .unreadableOutput
             }
@@ -73,7 +73,7 @@ enum Event: Sendable {
     }
 
     /// Whether `text` is one word: not empty, and with no spaces in it.
-    private static func isWord(_ text: String) -> Bool {
+    private static func isOneWord(_ text: String) -> Bool {
         text.isEmpty == false && text.contains(where: \.isWhitespace) == false
     }
 

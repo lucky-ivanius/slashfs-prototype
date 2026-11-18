@@ -6,18 +6,23 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// Runs `slashfs` signed in to nothing, so no command can reach a Relayer.
-fn slashfs(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_slashfs"))
+/// `slashfs` with `args`, signed in to nothing, so no command can reach a Relayer.
+fn signed_out(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slashfs"));
+    command
         .args(args)
         .env(
             "SLASHFS_CLERK_ISSUER",
             "https://clerk.never-signed-in.invalid",
         )
         .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
-        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
-        .output()
-        .expect("run slashfs")
+        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9");
+    command
+}
+
+/// Runs [`signed_out`] `slashfs` to its end.
+fn slashfs(args: &[&str]) -> Output {
+    signed_out(args).output().expect("run slashfs")
 }
 
 fn stdout(output: &Output) -> String {
@@ -141,14 +146,7 @@ fn recover_on_a_mac_that_never_signed_in_ends_with_not_signed_in_and_repeats_no_
     let phrase = "foam ketchup cattle exist effort ugly excess truth actual slow midnight \
                   notice achieve survey castle fault all stock steak fit trigger arm repair \
                   bracket";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_slashfs"))
-        .args(["--json", "--network", "galileo", "recover"])
-        .env(
-            "SLASHFS_CLERK_ISSUER",
-            "https://clerk.never-signed-in.invalid",
-        )
-        .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
-        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
+    let mut child = signed_out(&["--json", "--network", "galileo", "recover"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

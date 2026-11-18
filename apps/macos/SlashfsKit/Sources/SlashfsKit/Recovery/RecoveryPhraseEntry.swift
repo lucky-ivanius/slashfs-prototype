@@ -47,7 +47,7 @@ public struct RecoveryPhraseEntry: Sendable, Equatable {
     /// pasted from a note, isn't a word, so it is left out too.
     private mutating func enter(_ text: String, at place: Int) {
         guard words.indices.contains(place) else { return }
-        let typed = text.split(whereSeparator: \.isWhitespace).filter { Self.isWord($0) }
+        let typed = text.split(whereSeparator: \.isWhitespace).filter { Self.isFieldNumber($0) == false }
         guard typed.count > 1 else {
             set(typed.first.map(String.init) ?? "", at: place)
             return
@@ -64,10 +64,10 @@ public struct RecoveryPhraseEntry: Sendable, Equatable {
         }
     }
 
-    /// Whether `token` could be a word, rather than a field number such as `3`, `3.` or `3)`.
-    private static func isWord(_ token: Substring) -> Bool {
+    /// Whether `token` is a field number, such as `3`, `3.` or `3)`, rather than a word.
+    private static func isFieldNumber(_ token: Substring) -> Bool {
         let number = token.trimmingCharacters(in: CharacterSet(charactersIn: ".)"))
-        return number.isEmpty || number.allSatisfy(\.isNumber) == false
+        return number.isEmpty == false && number.allSatisfy(\.isNumber)
     }
 }
 

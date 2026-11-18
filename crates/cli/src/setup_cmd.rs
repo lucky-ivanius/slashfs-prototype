@@ -201,7 +201,8 @@ mod tests {
     fn the_first_init_sends_the_recovery_phrase_once_then_the_result_as_recorded() {
         let (directory, keys) = (FakeDirectory::default(), MemoryKeys::default());
 
-        let out = init_stream(&directory, &keys, "Drive");
+        // The App suggests the same name, and its tests check it against this recording.
+        let out = init_stream(&directory, &keys, drives::DEFAULT_DRIVE_NAME);
 
         assert_eq!(
             out,

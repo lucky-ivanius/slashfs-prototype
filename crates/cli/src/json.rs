@@ -7,7 +7,9 @@
 //!
 //! The recorded event streams in `fixtures/cli-json/` are the contract's examples. The CLI's
 //! tests compare its output with them, and the macOS App's tests replay them. Changing an
-//! event's shape is a breaking change, and bumps [`VERSION`].
+//! event's shape is a breaking change, and bumps [`VERSION`]: removing or renaming a field,
+//! or changing what one means. A new event, a new error code, or a new field that readers can
+//! leave out, such as an `error`'s `word`, is not, so readers ignore what they don't know.
 
 use std::borrow::Cow;
 use std::io::Write;

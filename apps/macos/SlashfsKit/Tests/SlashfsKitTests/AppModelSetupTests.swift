@@ -27,6 +27,15 @@ struct AppModelSetupTests {
         #expect(phrase.words == Recording.recordedPhrase)
     }
 
+    @Test func onboardingSuggestsTheNameTheCLIGivesADriveNamedNone() async throws {
+        // The CLI's test of init-first-drive.jsonl makes the Drive with its default name.
+        try fake.replay(.initFirstDrive)
+
+        let outcome = await model.makeDrive(named: AppModel.defaultDriveName)
+
+        #expect(outcome == .made(name: AppModel.defaultDriveName))
+    }
+
     @Test func aLaterDriveOnASetUpMacShowsNoPhrase() async throws {
         try fake.replay(.initAnotherDrive)
 
@@ -70,7 +79,7 @@ struct AppModelSetupTests {
         _ = await model.makeDrive(named: "Drive")
         let phrase = try #require(model.recoveryPhrase)
         let answers = phrase.checkedWords.map { phrase.words[$0] }
-        #expect(phrase.isWrittenDown(answers: answers))
+        try #require(phrase.isWrittenDown(answers: answers))
 
         model.forgetRecoveryPhrase()
 

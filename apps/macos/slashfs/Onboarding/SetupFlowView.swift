@@ -29,6 +29,18 @@ struct SetupFlowView: View {
             }
         }
         .recoveryPhraseSheet(model: model)
+        .onChange(of: model.drives == .failed(.noMasterKey), initial: true) { _, needsPhrase in
+            startRecoveryIfNeeded(needsPhrase)
+        }
+    }
+
+    /// A Mac without the Master Key for the account's Drives can only recover, so it starts
+    /// there, as when the menu's "Enter Recovery Phrase…" opens onboarding. "Back" still
+    /// leads to setting up.
+    private func startRecoveryIfNeeded(_ needsPhrase: Bool) {
+        if needsPhrase, step == .choosing {
+            step = .recovering
+        }
     }
 
     private func madeDrive(_ name: String) {

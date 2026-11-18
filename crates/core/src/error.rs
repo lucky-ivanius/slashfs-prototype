@@ -153,7 +153,10 @@ pub enum Error {
 #[non_exhaustive]
 pub enum PhraseProblem {
     /// It does not have 24 words. Holds how many it has.
-    #[error("it has {0} words, but a Recovery Phrase has 24")]
+    #[error(
+        "it has {0} words, but a Recovery Phrase has {words}",
+        words = crate::crypto::RECOVERY_PHRASE_WORDS
+    )]
     WordCount(usize),
 
     /// One word is not in the BIP39 English word list. Holds its place, counting from 1.
