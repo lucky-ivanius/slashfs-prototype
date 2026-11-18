@@ -23,18 +23,21 @@
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
 //! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
 //!
-//! Every command defaults to 0G Galileo. See [`storage_backend`] for the networks and the
-//! services each one uses.
+//! Sign-in and the Drives themselves are `slashfs-client`'s; this binary parses commands
+//! and talks to the terminal. The CLI keeps its secrets in the legacy Keychain (see
+//! [`keychain`]).
+//!
+//! Every command defaults to 0G Galileo. See [`slashfs_client::network`] for the networks
+//! and the services each one uses.
 
 mod agent;
 mod drives;
-mod keys;
+mod keychain;
 mod memory_pressure;
 mod mount_cmd;
-mod sign_in;
+mod network_arg;
 mod source_walk;
 mod status;
-mod storage_backend;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,13 +45,17 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
+use slashfs_client::Network;
+use slashfs_client::keys::MasterKeys;
+use slashfs_client::network::{Access, Services};
+use slashfs_client::sign_in;
 use slashfs_core::lease::{LeaseConfig, LeaseHolder, LeaseStatus};
 use slashfs_core::relayer::RelayerError;
 use slashfs_core::{Head, SourceDir, Storage};
 
 use drives::DriveDirectory;
-use keys::MasterKeyStore;
-use storage_backend::{Access, Network, Services};
+use keychain::Keychain;
+use network_arg::NetworkArg;
 
 /// slashfs: a zero-disk virtual drive backed by 0G Storage.
 #[derive(Parser)]
@@ -66,8 +73,8 @@ enum Command {
     /// kept in the macOS Keychain.
     Login {
         /// The network to sign in for. Each 0G network has its own Relayer.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Set slashfs up on this Mac, and make a Drive.
@@ -81,8 +88,8 @@ enum Command {
         name: String,
 
         /// The network to make the Drive on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Put your Master Key on this Mac from your Recovery Phrase.
@@ -91,8 +98,8 @@ enum Command {
     /// read from the terminal without being shown, or from stdin if that is not a terminal.
     Recover {
         /// The network your Drives are on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Commit a local folder as the whole content of a Drive, and verify the round-trip.
@@ -104,8 +111,8 @@ enum Command {
         dir: PathBuf,
 
         /// The network the Drive is on. The Relayer pays.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Read a file back from a Drive and write it to stdout.
@@ -117,8 +124,8 @@ enum Command {
         path: String,
 
         /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Mount a Drive and serve it until it is unmounted.
@@ -139,8 +146,8 @@ enum Command {
         mountpoint: Option<PathBuf>,
 
         /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
 
         /// Take the Drive over from the Mac writing to it, and mount it for writing here.
         /// That Mac Commits what it has Pending and turns read-only first; this waits for
@@ -185,8 +192,8 @@ enum AgentCommand {
         drive: String,
 
         /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 
     /// Remove the agent: unmount its Drives once what they have Pending is Committed, and
@@ -200,8 +207,8 @@ enum AgentCommand {
         drive_id: String,
 
         /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = Network::Galileo)]
-        network: Network,
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
     },
 }
 
@@ -209,19 +216,19 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         None => ExitCode::SUCCESS, // `slashfs --version` / `--help` handled by clap.
-        Some(Command::Login { network }) => run(|| cmd_login(network)),
-        Some(Command::Init { name, network }) => run(|| cmd_init(&name, network)),
-        Some(Command::Recover { network }) => run(|| cmd_recover(network)),
+        Some(Command::Login { network }) => run(|| cmd_login(network.into())),
+        Some(Command::Init { name, network }) => run(|| cmd_init(&name, network.into())),
+        Some(Command::Recover { network }) => run(|| cmd_recover(network.into())),
         Some(Command::Seed {
             drive,
             dir,
             network,
-        }) => run(|| cmd_seed(&drive, &dir, network)),
+        }) => run(|| cmd_seed(&drive, &dir, network.into())),
         Some(Command::Cat {
             drive,
             path,
             network,
-        }) => run(|| cmd_cat(&drive, &path, network)),
+        }) => run(|| cmd_cat(&drive, &path, network.into())),
         Some(Command::Mount {
             drive,
             mountpoint,
@@ -229,18 +236,20 @@ fn main() -> ExitCode {
             take_over,
         }) => run(|| {
             init_logging();
-            mount_cmd::mount(&drive, mountpoint, network, take_over)
+            mount_cmd::mount(&drive, mountpoint, network.into(), take_over)
         }),
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
         Some(Command::Status) => run(mount_cmd::status),
         Some(Command::Agent { command }) => match command {
-            AgentCommand::Install { drive, network } => run(|| agent::cmd_install(&drive, network)),
+            AgentCommand::Install { drive, network } => {
+                run(|| agent::cmd_install(&drive, network.into()))
+            }
             AgentCommand::Uninstall => run(agent::cmd_uninstall),
             AgentCommand::Run { drive_id, network } => run(|| {
                 init_logging();
-                agent::cmd_run(&drive_id, network)
+                agent::cmd_run(&drive_id, network.into())
             }),
         },
     }
@@ -268,13 +277,23 @@ fn run(f: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
 
 fn cmd_login(network: Network) -> anyhow::Result<()> {
     let services = Services::for_network(network)?;
-    sign_in::login(&services.clerk, &sign_in::Keychain, |url| {
+    sign_in::login(&services.clerk, &Keychain, |url| {
         eprintln!(
             "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
         );
-        sign_in::open_in_browser(url)
+        open_in_browser(url)
     })?;
     eprintln!("slashfs: signed in for {}.", network.label());
+    Ok(())
+}
+
+/// Opens `url` in the user's browser.
+fn open_in_browser(url: &str) -> anyhow::Result<()> {
+    let status = std::process::Command::new("open")
+        .arg(url)
+        .status()
+        .context("running `open` to show the sign-in page")?;
+    anyhow::ensure!(status.success(), "`open` could not show the sign-in page");
     Ok(())
 }
 
@@ -345,7 +364,7 @@ fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
     drives::check_name(name)?;
     let source = source_walk::read_dir(dir)?;
     let (directory, keys) = drives::signed_in(network)?;
-    let store = storage_backend::connect(network, Access::Write)?;
+    let store = slashfs_client::network::connect(network, Access::Write(Keychain::shared()))?;
 
     seed_into(&store, &directory, &keys, name, &source)?;
 
@@ -366,7 +385,7 @@ fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
 fn seed_into<S: Storage>(
     store: &S,
     directory: &(dyn DriveDirectory + Sync),
-    keys: &dyn MasterKeyStore,
+    keys: &MasterKeys,
     name: &str,
     source: &SourceDir,
 ) -> anyhow::Result<Head> {
@@ -384,7 +403,7 @@ fn seed_into<S: Storage>(
 fn seed_renewing_every<S: Storage>(
     store: &S,
     directory: &(dyn DriveDirectory + Sync),
-    keys: &dyn MasterKeyStore,
+    keys: &MasterKeys,
     name: &str,
     source: &SourceDir,
     lease: &LeaseConfig,
@@ -463,7 +482,7 @@ fn seed_holding_lease<S: Storage>(
 fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
     let target = drives::open_signed_in(network, name)?;
     let head = drives::seeded_head(&target)?;
-    let store = storage_backend::connect(network, Access::Read)?;
+    let store = slashfs_client::network::connect(network, Access::Read)?;
     let bytes = slashfs_core::cat(&store, &target.drive, head, path)?;
 
     let mut out = std::io::stdout().lock();
@@ -481,8 +500,14 @@ mod tests {
     use slashfs_core::storage::TxSeq;
     use slashfs_core::storage::fake::FakeStorage;
 
+    use slashfs_client::testing::{FakeDirectory, MemorySecrets};
+
     use super::*;
-    use crate::drives::testing::{FakeDirectory, MemoryKeys};
+
+    /// The Master Keys of a Mac that has none yet.
+    fn new_mac() -> MasterKeys {
+        std::sync::Arc::new(MemorySecrets::default()).master_keys()
+    }
 
     fn folder(files: &[(&str, &[u8])]) -> SourceDir {
         let mut dir = SourceDir::new();
@@ -494,11 +519,7 @@ mod tests {
 
     #[test]
     fn after_init_and_seed_the_drive_opens_by_name_alone() {
-        let (store, directory, keys) = (
-            FakeStorage::new(),
-            FakeDirectory::default(),
-            MemoryKeys::default(),
-        );
+        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         drives::init(&directory, &keys, "Drive").unwrap();
 
         let head = seed_into(
@@ -519,11 +540,7 @@ mod tests {
 
     #[test]
     fn a_second_seed_moves_the_head_on_from_the_first() {
-        let (store, directory, keys) = (
-            FakeStorage::new(),
-            FakeDirectory::default(),
-            MemoryKeys::default(),
-        );
+        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         drives::init(&directory, &keys, "Drive").unwrap();
         let first = seed_into(
             &store,
@@ -554,11 +571,7 @@ mod tests {
 
     #[test]
     fn a_seed_while_another_mac_holds_the_writer_lease_is_refused_and_changes_nothing() {
-        let (store, directory, keys) = (
-            FakeStorage::new(),
-            FakeDirectory::default(),
-            MemoryKeys::default(),
-        );
+        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         let made = drives::init(&directory, &keys, "Drive").unwrap();
         directory.lease_to_another_device(&made.drive.drive.id);
 
@@ -607,7 +620,7 @@ mod tests {
         let (store, directory, keys) = (
             SlowStorage(FakeStorage::new()),
             FakeDirectory::default(),
-            MemoryKeys::default(),
+            new_mac(),
         );
         drives::init(&directory, &keys, "Drive").unwrap();
         let lease = LeaseConfig {
@@ -635,11 +648,7 @@ mod tests {
 
     #[test]
     fn a_seed_lets_go_of_the_writer_lease_once_it_is_done() {
-        let (store, directory, keys) = (
-            FakeStorage::new(),
-            FakeDirectory::default(),
-            MemoryKeys::default(),
-        );
+        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         let made = drives::init(&directory, &keys, "Drive").unwrap();
 
         seed_into(
@@ -699,11 +708,7 @@ mod tests {
 
     #[test]
     fn a_seed_that_another_commit_beat_to_the_head_is_refused_and_leaves_the_winner() {
-        let (store, directory, keys) = (
-            FakeStorage::new(),
-            FakeDirectory::default(),
-            MemoryKeys::default(),
-        );
+        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         drives::init(&directory, &keys, "Drive").unwrap();
         seed_into(
             &store,

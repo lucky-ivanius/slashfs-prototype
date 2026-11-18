@@ -14,7 +14,8 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 
 ## Repo layout
 
-- `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `cli`, `zg`). It uses `cargo`, not `vp`.
+- `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `client`, `cli`, `zg`). It uses `cargo`, not `vp`.
+  - `crates/client` (`slashfs-client`) is what every Client does beyond the engine, shared by the CLI and the macOS app (ADR-0013): sign-in, Drives and the network services. Its API carries no `clap`, no terminal output and no macOS types; platform pieces sit behind traits, such as `SecretStore`, which the CLI implements with the legacy Keychain. Front-end code goes in the front end, and anything both front ends need goes here.
   - `crates/zg` (`slashfs-zg`) is the client's own minimal 0G client (ADR-0007). It knows only 0G concepts, and must not depend on the 0G SDK, `ethers` or another EVM library.
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
 - `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session.

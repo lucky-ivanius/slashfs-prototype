@@ -1,10 +1,10 @@
-//! The 0G network a run reads from and commits to, and the slashfs services each network
+//! The 0G network a Client reads from and commits to, and the slashfs services each network
 //! uses.
 //!
 //! Drives live on 0G, and their state (the wrapped Drive Key and the Head) lives in the
 //! network's Relayer, so a Drive seeded in one run can be read or mounted in another.
-//! Commits are paid for by the Relayer (SPEC §4.2): every command needs a `slashfs login`
-//! session for the network, and no wallet. Reading 0G itself needs no sign-in.
+//! Commits are paid for by the Relayer (SPEC §4.2): they need a sign-in session for the
+//! network, and no wallet. Reading 0G itself needs no sign-in.
 //!
 //! Each 0G network has its own Relayer and Clerk app, built in. Galileo's are live; mainnet's
 //! are placeholders until the production Relayer and Clerk instance exist.
@@ -17,6 +17,7 @@ use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
 use std::sync::Arc;
 
+use crate::secrets::SecretStore;
 use crate::sign_in::{self, ClerkApp};
 
 /// Overrides the network's Relayer URL.
@@ -30,7 +31,7 @@ pub const CLERK_CLIENT_ID_ENV: &str = "SLASHFS_CLERK_CLIENT_ID";
 const PLACEHOLDER: &str = "REPLACE";
 
 /// Where a Drive lives (SPEC §2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Network {
     /// 0G-Galileo testnet (development).
     Galileo,
@@ -40,6 +41,7 @@ pub enum Network {
 
 impl Network {
     /// A name for messages.
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Galileo => "0G Galileo",
@@ -97,18 +99,27 @@ impl Services {
     }
 }
 
-/// Whether the run will commit, and so needs the Relayer to pay.
-#[derive(Clone, Copy)]
+/// Whether the connection will commit, and so needs the Relayer to pay.
+#[derive(Clone)]
 pub enum Access {
     /// Reads only. No session is looked at.
     Read,
-    /// Commits, paid for by the Relayer, signed in with the session kept in the
-    /// Keychain. Each Commit takes the session's token afresh, so a mount keeps
-    /// committing after its first token expires.
-    Write,
+    /// Commits, paid for by the Relayer, signed in with the session kept in this store.
+    /// Each Commit takes the session's token afresh, so a mount keeps committing after its
+    /// first token expires.
+    Write(Arc<dyn SecretStore>),
 }
 
-/// Connects to 0G for one run.
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Read => "Read",
+            Self::Write(_) => "Write",
+        })
+    }
+}
+
+/// Connects to 0G.
 ///
 /// # Errors
 ///
@@ -121,12 +132,12 @@ pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
     };
     let relayer = match access {
         Access::Read => None,
-        Access::Write => {
+        Access::Write(secrets) => {
             let services = Services::for_network(network)?;
             // Fail now, with the message that says to log in, rather than on a Commit.
-            sign_in::access_token(&services.clerk, &sign_in::Keychain)
+            sign_in::access_token(&services.clerk, secrets.as_ref())
                 .with_context(|| format!("committing to {}", network.label()))?;
-            let token = sign_in::SessionToken::new(services.clerk.clone(), sign_in::Keychain);
+            let token = sign_in::SessionToken::new(services.clerk.clone(), secrets);
             Some(RelayerClient::with_token(
                 &services.relayer_url,
                 Arc::new(token),

@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
+use slashfs_client::Network;
+use slashfs_client::network::Access;
 use slashfs_core::lease::{
     self, LeaseClaim, LeaseConfig, LeaseEvent, LeaseHolder, LeaseKeeper, LeaseStatus, LeaseStore,
 };
@@ -40,9 +42,9 @@ use slashfs_nfs::mount::{self, Mounted};
 
 use crate::agent::QUIT_DEADLINE;
 use crate::drives::{self, DriveLease, NamedDrive, RelayerDirectory};
+use crate::keychain::Keychain;
 use crate::memory_pressure;
 use crate::status::{self, Report, human_bytes, human_duration};
-use crate::storage_backend::{self, Access, Network};
 
 /// How often `mount` checks whether the Drive is still mounted.
 const MOUNT_POLL: Duration = Duration::from_millis(500);
@@ -233,7 +235,7 @@ fn run(
     let name = &target.name;
     let tag = drive_tag(&target.drive.id);
     raise_open_file_limit();
-    let store = storage_backend::connect(network, Access::Write)?;
+    let store = slashfs_client::network::connect(network, Access::Write(Keychain::shared()))?;
     let ram = total_ram()?;
     let config = ReaderConfig {
         cache_bytes: read_cache_capacity(ram),

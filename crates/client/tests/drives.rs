@@ -1,0 +1,291 @@
+//! Making, opening and recovering Drives by name, against the in-memory Relayer and secret
+//! store.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use slashfs_client::drives::{check_name, init, open, open_by_id, recover};
+use slashfs_client::keys::MasterKeys;
+use slashfs_client::testing::{FakeDirectory, MemorySecrets, TEST_USER};
+use slashfs_core::Head;
+use slashfs_core::crypto::MasterKey;
+use slashfs_core::manifest::Location;
+use slashfs_core::storage::TxSeq;
+
+/// The Master Keys of a Mac that has none yet.
+fn new_mac() -> MasterKeys {
+    Arc::new(MemorySecrets::default()).master_keys()
+}
+
+/// The Master Key `keys` keeps for the account [`FakeDirectory::default`] signs in as.
+fn stored(keys: &MasterKeys) -> Option<[u8; 32]> {
+    keys.load(TEST_USER).unwrap().map(|key| key.to_bytes())
+}
+
+fn head(tx_seq: u64) -> Head {
+    Head {
+        root: Location {
+            tx_seq: TxSeq(tx_seq),
+            offset: 0,
+            length: 120,
+        },
+    }
+}
+
+fn message(result: Result<impl std::fmt::Debug>) -> String {
+    format!("{:#}", result.unwrap_err())
+}
+
+#[test]
+fn the_first_init_creates_the_master_key_and_shows_its_recovery_phrase() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+
+    let made = init(&directory, &keys, "Drive").unwrap();
+
+    let phrase = made
+        .recovery_phrase
+        .expect("the first Drive shows the phrase");
+    assert_eq!(phrase.split(' ').count(), 24);
+    let stored = stored(&keys).expect("the Master Key is stored");
+    assert_eq!(
+        MasterKey::from_recovery_phrase(&phrase).unwrap().to_bytes(),
+        stored
+    );
+    assert_eq!(made.drive.name, "Drive");
+    assert_eq!(made.drive.head, None);
+    let drives = directory.drives();
+    assert_eq!(drives.len(), 1);
+    assert_eq!(drives[0].drive_id, made.drive.drive.id);
+    assert_eq!(drives[0].head, None);
+}
+
+#[test]
+fn a_second_account_on_the_same_mac_gets_its_own_master_key_and_phrase() {
+    let keys = new_mac();
+    let alice = FakeDirectory::for_user("user_alice");
+    let bob = FakeDirectory::for_user("user_bob");
+    let alices = init(&alice, &keys, "Drive")
+        .unwrap()
+        .recovery_phrase
+        .unwrap();
+
+    let bobs = init(&bob, &keys, "Drive").unwrap().recovery_phrase;
+
+    let bobs = bobs.expect("Bob's first Drive shows Bob's phrase");
+    assert_ne!(bobs, alices);
+    let wrapped = &bob.drives()[0];
+    let alices_key = MasterKey::from_recovery_phrase(&alices).unwrap();
+    assert!(
+        alices_key
+            .unwrap(&wrapped.drive_id, &wrapped.wrapped_key)
+            .is_err()
+    );
+    assert_eq!(
+        open(&alice, &keys, "Drive").unwrap().drive.id,
+        alice.drives()[0].drive_id
+    );
+}
+
+#[test]
+fn a_later_init_makes_another_drive_under_the_same_master_key_without_the_phrase() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+    let master = stored(&keys);
+
+    let made = init(&directory, &keys, "Photos").unwrap();
+
+    assert!(made.recovery_phrase.is_none());
+    assert_eq!(stored(&keys), master);
+    assert_eq!(directory.drives().len(), 2);
+    assert_ne!(
+        directory.drives()[0].drive_id,
+        directory.drives()[1].drive_id
+    );
+}
+
+#[test]
+fn the_relayer_gets_the_drive_key_and_name_only_wrapped_under_the_master_key() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+
+    let made = init(&directory, &keys, "Tax returns").unwrap();
+
+    let sent = &directory.drives()[0];
+    let contains = |needle: &[u8]| sent.wrapped_key.windows(needle.len()).any(|w| w == needle);
+    assert!(!contains(&made.drive.drive.key.to_bytes()));
+    assert!(!contains(b"Tax returns"));
+    let master = MasterKey::from_bytes(stored(&keys).unwrap());
+    let unwrapped = master.unwrap(&sent.drive_id, &sent.wrapped_key).unwrap();
+    assert_eq!(unwrapped.key.to_bytes(), made.drive.drive.key.to_bytes());
+    assert_eq!(unwrapped.name, "Tax returns");
+}
+
+#[test]
+fn init_refuses_a_name_the_user_already_has() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+
+    let err = message(init(&directory, &keys, "Drive"));
+
+    assert!(
+        err.contains("already have a Drive named \"Drive\""),
+        "{err}"
+    );
+    assert_eq!(directory.drives().len(), 1);
+}
+
+#[test]
+fn names_that_cannot_be_a_folder_under_slashfs_are_refused() {
+    for bad in [
+        "",
+        "a/b",
+        ".hidden",
+        "..",
+        " padded",
+        "tab\there",
+        &"x".repeat(65),
+    ] {
+        assert!(check_name(bad).is_err(), "{bad:?} was accepted");
+    }
+    for good in ["Drive", "Photos 2026", "Überweisungen", &"x".repeat(64)] {
+        assert!(check_name(good).is_ok(), "{good:?} was refused");
+    }
+}
+
+#[test]
+fn init_on_a_mac_without_the_accounts_master_key_says_to_recover_and_changes_nothing() {
+    let directory = FakeDirectory::default();
+    init(&directory, &new_mac(), "Drive").unwrap();
+    let new_mac = new_mac();
+
+    let err = message(init(&directory, &new_mac, "Photos"));
+
+    assert!(err.contains("slashfs recover"), "{err}");
+    assert_eq!(stored(&new_mac), None);
+    assert_eq!(directory.drives().len(), 1);
+}
+
+#[test]
+fn if_making_the_first_drive_fails_the_retry_still_shows_the_recovery_phrase() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    *directory.failing_creates.lock().unwrap() = 1;
+    assert!(init(&directory, &keys, "Drive").is_err());
+
+    let made = init(&directory, &keys, "Drive").unwrap();
+
+    let phrase = made.recovery_phrase.expect("the phrase was never shown");
+    assert_eq!(
+        MasterKey::from_recovery_phrase(&phrase).unwrap().to_bytes(),
+        stored(&keys).unwrap()
+    );
+}
+
+#[test]
+fn open_finds_a_drive_by_name_with_its_key_and_head() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+    let photos = init(&directory, &keys, "Photos").unwrap().drive;
+    directory.move_behind_the_clients_back(&photos.drive.id, head(42));
+
+    let opened = open(&directory, &keys, "Photos").unwrap();
+
+    assert_eq!(opened.drive.id, photos.drive.id);
+    assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
+    assert_eq!(opened.head, Some(head(42)));
+}
+
+#[test]
+fn open_by_id_finds_a_drive_with_its_name_key_and_head() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+    let photos = init(&directory, &keys, "Photos").unwrap().drive;
+    directory.move_behind_the_clients_back(&photos.drive.id, head(7));
+
+    let opened = open_by_id(&directory, &keys, &photos.drive.id).unwrap();
+
+    assert_eq!(opened.name, "Photos");
+    assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
+    assert_eq!(opened.head, Some(head(7)));
+}
+
+#[test]
+fn opening_an_id_the_account_does_not_have_says_so() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+
+    let err = message(open_by_id(&directory, &keys, &[9; 32]));
+
+    assert!(err.contains("not one of your Drives"), "{err}");
+}
+
+#[test]
+fn opening_a_name_the_user_does_not_have_lists_the_names_they_do() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+    init(&directory, &keys, "Photos").unwrap();
+
+    let err = message(open(&directory, &keys, "Music"));
+
+    assert!(err.contains("no Drive named \"Music\""), "{err}");
+    assert!(err.contains("\"Drive\", \"Photos\""), "{err}");
+}
+
+#[test]
+fn opening_a_drive_before_any_init_says_to_run_init() {
+    let err = message(open(&FakeDirectory::default(), &new_mac(), "Drive"));
+
+    assert!(err.contains("slashfs init"), "{err}");
+}
+
+#[test]
+fn after_the_stored_master_key_is_deleted_the_recovery_phrase_gives_access_again() {
+    let secrets = Arc::new(MemorySecrets::default());
+    let (directory, keys) = (FakeDirectory::default(), secrets.master_keys());
+    let made = init(&directory, &keys, "Drive").unwrap();
+    directory.move_behind_the_clients_back(&made.drive.drive.id, head(7));
+    secrets.clear();
+    let err = message(open(&directory, &keys, "Drive"));
+    assert!(err.contains("slashfs recover"), "{err}");
+
+    let opened_names = recover(&directory, &keys, &made.recovery_phrase.unwrap()).unwrap();
+
+    assert_eq!(opened_names, vec!["Drive".to_string()]);
+    let opened = open(&directory, &keys, "Drive").unwrap();
+    assert_eq!(opened.drive.key.to_bytes(), made.drive.drive.key.to_bytes());
+    assert_eq!(opened.head, Some(head(7)));
+}
+
+#[test]
+fn a_recovery_phrase_for_another_master_key_is_refused_and_nothing_is_saved() {
+    let directory = FakeDirectory::default();
+    init(&directory, &new_mac(), "Drive").unwrap();
+    let new_mac = new_mac();
+    let someone_elses = MasterKey::generate().recovery_phrase();
+
+    let err = message(recover(&directory, &new_mac, &someone_elses));
+
+    assert!(err.contains("does not open any of your Drives"), "{err}");
+    assert_eq!(stored(&new_mac), None);
+}
+
+#[test]
+fn a_mistyped_recovery_phrase_is_refused_before_asking_the_relayer() {
+    let new_mac = new_mac();
+
+    let err = message(recover(
+        &FakeDirectory::default(),
+        &new_mac,
+        "abandon ability",
+    ));
+
+    assert!(err.contains("not a valid Recovery Phrase"), "{err}");
+    assert_eq!(stored(&new_mac), None);
+}
+
+#[test]
+fn recovering_an_account_with_no_drives_says_to_run_init() {
+    let phrase = MasterKey::generate().recovery_phrase();
+
+    let err = message(recover(&FakeDirectory::default(), &new_mac(), &phrase));
+
+    assert!(err.contains("slashfs init"), "{err}");
+}

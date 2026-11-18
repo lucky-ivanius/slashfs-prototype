@@ -1,0 +1,28 @@
+[package]
+name = "slashfs-client"
+description = "What every slashfs Client does beyond the engine: sign-in, secrets and Drives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+slashfs-core.workspace = true
+# Sign-in: OAuth 2.0 with PKCE against Clerk (SPEC §4.2). The same reqwest release as
+# slashfs-core and slashfs-zg, so there is one HTTP stack. `form` posts the token request;
+# `blocking` because sign-in and the Drive calls are synchronous.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+# The Relayer client is async; the Drive calls are not. A runtime runs its calls.
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+[dev-dependencies]
+# A local fake Clerk and Relayer.
+mockito = "1.7"

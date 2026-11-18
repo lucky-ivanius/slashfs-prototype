@@ -89,7 +89,11 @@ One Cargo workspace:
   That is sign-in, the secret store, creating, listing and recovering Drives, mount and
   unmount, take-over, waiting for Pending on unmount, status, the lease holder ID kept across
   restarts, and the lost-Pending record. Every platform-specific piece sits behind a trait:
-  secret storage, the mount adapter, mounting at login, and memory-pressure signals.
+  secret storage, the mount adapter, mounting at login, and memory-pressure signals. A secret
+  store only keeps bytes under a kind (session, Master Key) and an account name;
+  `slashfs-client` names the accounts and encodes the secrets, so every platform keeps them
+  the same way. The crate has no terminal output and no `clap`, and `slashfs_client::testing`
+  has in-memory fakes of the Relayer and the secret store for front ends' tests.
 - `crates/ffi` (package `slashfs-ffi`): `slashfs-client` exposed to Swift through UniFFI,
   built as an Apple Silicon XCFramework. Its API has async calls, status callbacks and errors
   a UI can show, and no macOS types.
