@@ -10,6 +10,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchAgents"
 swiftc -O -swift-version 6 -parse-as-library -target arm64-apple-macos14 \
 	Sources/main.swift -o "$app/Contents/MacOS/LaunchdSpike"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+cargo build --release --quiet --manifest-path tls-probe/Cargo.toml
+cp tls-probe/target/release/tls-probe "$app/Contents/MacOS/tls-probe"
+codesign --force --sign - --options runtime "$app/Contents/MacOS/tls-probe"
 cp Resources/com.slashfs.spike.launchd.plist "$app/Contents/Library/LaunchAgents/"
 codesign --force --sign - --options runtime --identifier com.slashfs.spike.launchd "$app"
 

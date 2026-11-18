@@ -53,6 +53,48 @@ var holdSeconds: Double {
     return value > 0 ? value : 60
 }
 
+// MARK: - Probes run while the app holds off quitting
+
+/// Runs Contents/MacOS/tls-probe, which GETs over rustls with the platform verifier and with
+/// bundled roots, and returns its output on one line.
+func runTLSProbe() -> String {
+    let process = Process()
+    process.executableURL = Bundle.main.bundleURL.appending(path: "Contents/MacOS/tls-probe")
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    do {
+        try process.run()
+    } catch {
+        return "spawn failed: \(error)"
+    }
+    process.waitUntilExit()
+    let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    return output.split(separator: "\n").joined(separator: " | ")
+}
+
+private func keychainQuery() -> [String: Any] { [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: "com.slashfs.spike.launchd",
+    kSecAttrAccount as String: "probe",
+] }
+
+/// Makes sure the probe item exists, so a read during logout has something to find.
+func writeKeychainProbe() {
+    var item = keychainQuery()
+    item[kSecValueData as String] = Data("probe".utf8)
+    let status = SecItemAdd(item as CFDictionary, nil)
+    log("keychain write status=\(status)")
+}
+
+func readKeychainProbe() -> String {
+    var query = keychainQuery()
+    query[kSecReturnData as String] = true
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    return status == errSecSuccess ? "ok" : "status=\(status)"
+}
+
 func statusName(_ status: SMAppService.Status) -> String {
     switch status {
     case .notRegistered: "notRegistered"
@@ -146,6 +188,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         log("didFinishLaunching activationPolicy=\(NSApp.activationPolicy().rawValue)")
+        writeKeychainProbe()
+        log("keychain read \(readKeychainProbe()); rust-tls \(runTLSProbe())")
         for (number, name) in [
             (SIGTERM, "SIGTERM"), (SIGINT, "SIGINT"), (SIGHUP, "SIGHUP"),
             (SIGUSR1, "SIGUSR1"), (SIGUSR2, "SIGUSR2"),
@@ -241,15 +285,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     log(String(format: "main ok t+%.1fs (asked at t+%.1fs)", Date().timeIntervalSince(started), elapsed))
                 }
-                // Does the network still work? (A Commit needs it.)
+                // Does the network still work? (A Commit needs it.) URLSession, the Rust TLS
+                // stack with each verifier, and the Keychain the Client reads its session from.
                 if tick % 10 == 0 {
                     let url = URL(string: "https://www.apple.com/library/test/success.html")!
                     URLSession.shared.dataTask(with: url) { _, response, error in
                         let status = (response as? HTTPURLResponse)?.statusCode
                         log(String(format: "network t+%.1fs status=%@ error=%@",
                             Date().timeIntervalSince(started),
-                            status.map(String.init) ?? "-", error.map { "\($0)" } ?? "-"))
+                            status.map(String.init) ?? "-",
+                            error.map { "\(($0 as NSError).code)" } ?? "-"))
                     }.resume()
+                    let probe = runTLSProbe()
+                    log(String(format: "rust-tls t+%.1fs %@", Date().timeIntervalSince(started), probe))
+                    log(String(format: "keychain t+%.1fs %@", Date().timeIntervalSince(started), readKeychainProbe()))
                 }
             }
             timer.resume()

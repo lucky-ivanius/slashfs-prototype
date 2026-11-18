@@ -1,0 +1,15 @@
+[package]
+name = "tls-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Outside the Cargo workspace, like the other spikes.
+[workspace]
+
+[dependencies]
+# The versions the Client links today (Cargo.lock): reqwest's `rustls` feature verifies with
+# rustls-platform-verifier, which asks trustd on macOS.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+webpki-root-certs = "1"
