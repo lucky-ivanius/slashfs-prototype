@@ -1,2 +1,0 @@
-{"v":1,"event":"open_url","url":"https://clerk.slashfs.example/oauth/authorize?response_type=code&client_id=slashfs-cli-test&redirect_uri=http%3A%2F%2F127.0.0.1%3A52790%2Fcallback&scope=offline_access&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=2c7XqvPqk4D0b0mJ7nH3Ww"}
-{"v":1,"event":"error","code":"sign_in_timed_out","message":"sign-in timed out: nobody finished signing in in the browser within 5 minutes"}

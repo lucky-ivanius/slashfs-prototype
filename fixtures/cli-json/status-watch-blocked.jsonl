@@ -1,2 +1,0 @@
-{"v":1,"event":"status","drives":[{"mountpoint":"/Users/me/slashfs/Work","answering":true,"drive":"Work","read_only":false,"pending_bytes":4096,"pending":true,"committing":true,"blocked":false,"last_commit":null,"last_error":null}]}
-{"v":1,"event":"status","drives":[{"mountpoint":"/Users/me/slashfs/Work","answering":true,"drive":"Work","read_only":true,"pending_bytes":4096,"pending":true,"committing":false,"blocked":true,"last_commit":null,"last_error":"this device no longer holds the Drive's Writer Lease: another device took it over"}]}

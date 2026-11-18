@@ -1,7 +1,0 @@
-# XcodeGen writes the project from project.yml; it is never committed.
-/slashfs.xcodeproj
-# SwiftPM's build output and Xcode's per-user package state.
-/SlashfsKit/.build
-/SlashfsKit/.swiftpm
-# Xcode's build folder, when given with -derivedDataPath build (as CI does).
-/build

@@ -37,21 +37,6 @@ url = "2"
 security-framework = "3"
 # `slashfs recover` reads the Recovery Phrase from the terminal without echoing it.
 rpassword = "7"
-# Notifications posted as the App, through UNUserNotificationCenter, when the CLI runs from
-# inside the App bundle (ADR-0013).
-objc2 = "0.6"
-block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = [
-  "std",
-  "block2",
-  "UNError",
-  "UNNotificationContent",
-  "UNNotificationRequest",
-  "UNNotificationSettings",
-  "UNNotificationTrigger",
-  "UNUserNotificationCenter",
-] }
 
 [dev-dependencies]
 tempfile = "3"

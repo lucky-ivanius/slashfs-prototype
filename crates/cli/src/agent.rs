@@ -31,7 +31,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
@@ -40,7 +40,6 @@ use slashfs_core::lease::LeaseHolder;
 
 use crate::drives;
 use crate::mount_cmd::{self, ChangesLost, QuitRecord, Terminated};
-use crate::notify;
 use crate::sign_in::ERR_SEC_ITEM_NOT_FOUND;
 use crate::storage_backend::{CLERK_CLIENT_ID_ENV, CLERK_ISSUER_ENV, Network, RELAYER_URL_ENV};
 
@@ -57,6 +56,9 @@ pub const QUIT_DEADLINE: Duration = Duration::from_secs(45);
 
 /// The environment overrides a job keeps, so the agent signs in where `install` did.
 const KEPT_ENV: [&str; 3] = [RELAYER_URL_ENV, CLERK_ISSUER_ENV, CLERK_CLIENT_ID_ENV];
+
+/// How long a notification may take to show before it is given up on.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The label of the job that mounts Drive `drive_id`.
 pub fn label(drive_id: &[u8; 32]) -> String {
@@ -192,7 +194,7 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// `bytes` in lowercase hex.
-pub fn hex(bytes: &[u8]) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -407,13 +409,8 @@ impl QuitRecord for PendingRecord {
 }
 
 /// Where the user's launchd jobs live.
-pub fn launch_agents_dir() -> Result<PathBuf> {
+fn launch_agents_dir() -> Result<PathBuf> {
     Ok(home()?.join("Library").join("LaunchAgents"))
-}
-
-/// Whether a job in `dir`, the user's launchd jobs, mounts Drive `drive_id` at every login.
-pub fn mounts_at_login(dir: &Path, drive_id: &[u8; 32]) -> bool {
-    dir.join(format!("{}.plist", label(drive_id))).is_file()
 }
 
 /// Where the jobs keep their [`PendingRecord`]s.
@@ -637,7 +634,34 @@ fn lost_last_time(name: &str, pending_bytes: u64) -> String {
 /// Tells the user `message` in a macOS notification, and on stderr.
 fn warn(message: &str) {
     eprintln!("slashfs: {message}");
-    notify::notify(message);
+    // The message is passed as an argument, never as script text.
+    let child = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 1 of argv) with title \"slashfs\"",
+            "-e",
+            "end run",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return;
+    };
+    let give_up = Instant::now() + NOTIFY_TIMEOUT;
+    while Instant::now() < give_up {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A notification that hangs at logout must not hold the quit up.
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]

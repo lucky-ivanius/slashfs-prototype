@@ -33,7 +33,7 @@ Because old manifests are never changed, every commit is a complete version of t
 
 | Platform | Mount backend | Status |
 | :-- | :-- | :-- |
-| macOS | Menu bar App over a loopback NFS server in userspace (no kext, no reboot) | In progress |
+| macOS | Loopback NFS server in userspace (no kext, no reboot) | In progress |
 | Linux | libfuse | Planned |
 | Windows | WinFSP / ProjectedFS | Later |
 
@@ -43,9 +43,7 @@ Because old manifests are never changed, every commit is a complete version of t
 | :-- | :-- |
 | `crates/core` | The engine. No knowledge of NFS. |
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
-| `crates/cli` | The `slashfs` binary, the CLI. |
-| `apps/macos` | The macOS App (SwiftUI). It wraps the CLI bundled inside it (ADR-0013). |
-| `fixtures/cli-json` | Recorded `--json` event streams, read by the CLI's tests and the App's tests. |
+| `crates/cli` | The `slashfs` binary. |
 | `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 
@@ -80,7 +78,6 @@ browser to sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
 cargo run -q --release -p slashfs-cli -- login
-cargo run -q --release -p slashfs-cli -- session        # are you signed in?
 cargo run -q --release -p slashfs-cli -- init Drive
 cargo run -q --release -p slashfs-cli -- seed Drive ./some-folder
 cargo run -q --release -p slashfs-cli -- cat Drive path/in/folder.txt > out.txt

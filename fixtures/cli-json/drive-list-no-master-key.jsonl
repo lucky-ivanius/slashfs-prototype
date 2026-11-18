@@ -1,1 +1,0 @@
-{"v":1,"event":"error","code":"no_master_key","message":"this Mac has no Master Key to open your Drives; run `slashfs recover` and enter your Recovery Phrase"}
