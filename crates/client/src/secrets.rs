@@ -17,6 +17,9 @@ pub enum SecretKind {
     Session,
     /// A Master Key, one per account.
     MasterKey,
+    /// A Writer Lease holder ID kept across restarts, one per Drive (ADR-0012). Together
+    /// with the session, it lets a mount move the Drive's Head.
+    LeaseHolder,
 }
 
 /// A platform's secure storage for secrets.

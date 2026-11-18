@@ -617,6 +617,37 @@ fn a_take_over_keeps_waiting_through_a_few_failed_calls() {
 }
 
 #[test]
+fn a_cancelled_take_over_stops_waiting_and_leaves_the_lease_with_its_holder() {
+    let (_, relayer, _) = drive();
+    // A Mac that holds the lease and never renews, so it never hands over.
+    let a = Device {
+        relayer: Arc::clone(&relayer),
+        holder: LeaseHolder::generate(),
+    };
+    a.claim(false).unwrap();
+    let b = Device {
+        relayer: Arc::clone(&relayer),
+        holder: LeaseHolder::generate(),
+    };
+    let asked = AtomicBool::new(false);
+
+    let claim = lease::acquire_unless(
+        &b,
+        true,
+        &lease_config(),
+        |_| asked.store(true, Ordering::SeqCst),
+        || asked.load(Ordering::SeqCst),
+    )
+    .unwrap();
+
+    assert_eq!(claim, None);
+    assert!(matches!(
+        a.claim(false).unwrap().status,
+        LeaseStatus::Held { .. }
+    ));
+}
+
+#[test]
 fn a_mount_that_cannot_reach_the_relayer_at_all_says_so_at_once() {
     let (_, relayer, _) = drive();
     let b = Flaky {

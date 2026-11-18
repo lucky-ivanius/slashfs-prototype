@@ -1,19 +1,25 @@
-//! In-memory stand-ins for the Relayer and the secret store, for tests. They let a front
-//! end, or this crate's own tests, exercise sign-in and Drives with no Keychain and no
-//! network.
+//! In-memory stand-ins for the Relayer, the secret store, the record store, the mount
+//! adapter and memory pressure, for tests. They let a front end, or this crate's own
+//! tests, exercise sign-in, Drives and mounts with no Keychain, no network and no real
+//! mount.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
-use slashfs_core::Head;
+use anyhow::{Result, anyhow, bail};
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerError};
+use slashfs_core::view::{DriveView, ROOT};
+use slashfs_core::{Head, Storage};
 
 use crate::drives::DriveDirectory;
 use crate::keys::MasterKeys;
+use crate::memory::{MemoryPressure, MemoryPressureSignal};
+use crate::mount::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
+use crate::records::RecordStore;
 use crate::secrets::{SecretKind, SecretStore};
 use crate::sign_in::{self, ClerkApp, Session};
 
@@ -271,5 +277,237 @@ impl DriveDirectory for FakeDirectory {
             }
         }
         Ok(())
+    }
+}
+
+/// Records in memory, as a folder of files would keep them.
+#[derive(Debug, Default)]
+pub struct MemoryRecords(Mutex<HashMap<String, Vec<u8>>>);
+
+impl MemoryRecords {
+    /// The names of the records kept.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.0).keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+impl RecordStore for MemoryRecords {
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.0).get(name).cloned())
+    }
+
+    fn save(&self, name: &str, record: &[u8]) -> Result<()> {
+        lock(&self.0).insert(name.to_string(), record.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        lock(&self.0).remove(name);
+        Ok(())
+    }
+}
+
+/// A memory-pressure level a test sets.
+#[derive(Debug, Default)]
+pub struct FakeMemoryPressure(Mutex<MemoryPressure>);
+
+impl FakeMemoryPressure {
+    /// Sets the level the device reports from now on.
+    pub fn set(&self, level: MemoryPressure) {
+        *lock(&self.0) = level;
+    }
+}
+
+impl MemoryPressureSignal for FakeMemoryPressure {
+    fn level(&self) -> Option<MemoryPressure> {
+        Some(*lock(&self.0))
+    }
+}
+
+/// Saves a file into a served Drive, as an app would through the mount.
+type Saver = Arc<dyn Fn(&str, &[u8]) -> Result<()> + Send + Sync>;
+
+/// One mount the fake mount table lists.
+struct FakeMount {
+    tag: String,
+    read_only: bool,
+    /// How apps save into it, while a server serves it. `None` for a mount left by a
+    /// server that stopped.
+    saver: Option<Saver>,
+}
+
+/// The mount table and the mount adapter, in memory. A served Drive takes saves through
+/// [`save`](Self::save), and leaves the table when unmounted, as by Eject in Finder.
+#[derive(Default)]
+pub struct FakeMounts {
+    mounts: Mutex<HashMap<PathBuf, FakeMount>>,
+    /// Whether files are open on every mount, so only a forced unmount succeeds.
+    busy: AtomicBool,
+}
+
+impl std::fmt::Debug for FakeMounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mounted: Vec<PathBuf> = lock(&self.mounts).keys().cloned().collect();
+        f.debug_struct("FakeMounts")
+            .field("mounted", &mounted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeMounts {
+    /// Saves `content` as the file `name` at the top of the Drive mounted at
+    /// `mountpoint`, as an app would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nothing serves a Drive there, or the Drive refuses the save, as
+    /// a read-only one does.
+    pub fn save(&self, mountpoint: &Path, name: &str, content: &[u8]) -> Result<()> {
+        let saver = lock(&self.mounts)
+            .get(&canonical(mountpoint))
+            .and_then(|m| m.saver.clone())
+            .ok_or_else(|| anyhow!("no Drive is served at {}", mountpoint.display()))?;
+        saver(name, content)
+    }
+
+    /// Whether a Drive is mounted at `mountpoint`, and if so whether it is read-only.
+    #[must_use]
+    pub fn read_only(&self, mountpoint: &Path) -> Option<bool> {
+        lock(&self.mounts)
+            .get(&canonical(mountpoint))
+            .map(|m| m.read_only)
+    }
+
+    /// Unmounts the Drive at `mountpoint` from outside slashfs, as Eject in Finder does.
+    pub fn eject(&self, mountpoint: &Path) {
+        lock(&self.mounts).remove(&canonical(mountpoint));
+    }
+
+    /// Leaves a mount of the Drive with tag `tag` at `mountpoint` with no server behind it,
+    /// as a Client killed while serving leaves it.
+    pub fn leave_dead_mount(&self, mountpoint: &Path, tag: &str) {
+        let mount = FakeMount {
+            tag: tag.to_string(),
+            read_only: false,
+            saver: None,
+        };
+        lock(&self.mounts).insert(canonical(mountpoint), mount);
+    }
+
+    /// Opens files on every mount, or closes them: while they are open, only a forced
+    /// unmount succeeds.
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
+    }
+}
+
+/// `path` as the mount table lists it: with its parent resolved.
+fn canonical(path: &Path) -> PathBuf {
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// A Drive [`FakeMounts`] serves.
+pub struct FakeServed {
+    mounts: Arc<FakeMounts>,
+    mountpoint: PathBuf,
+}
+
+impl std::fmt::Debug for FakeServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeServed")
+            .field("mountpoint", &self.mountpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServedMount for FakeServed {
+    fn check(&mut self) -> Result<Serving> {
+        let mounts = lock(&self.mounts.mounts);
+        Ok(match mounts.get(&self.mountpoint) {
+            Some(m) if m.saver.is_some() => Serving::Mounted,
+            _ => Serving::Unmounted,
+        })
+    }
+}
+
+impl Drop for FakeServed {
+    fn drop(&mut self) {
+        // The server is gone, so nothing takes saves any more.
+        if let Some(mount) = lock(&self.mounts.mounts).get_mut(&self.mountpoint) {
+            mount.saver = None;
+        }
+    }
+}
+
+impl MountAdapter for Arc<FakeMounts> {
+    type Served = FakeServed;
+
+    fn serve<S: Storage + Send + Sync + 'static>(
+        &self,
+        view: Arc<DriveView<S>>,
+        tag: &str,
+        mountpoint: &Path,
+        read_only: bool,
+    ) -> Result<FakeServed> {
+        let saver: Saver = Arc::new(move |name, content| {
+            let file = view.create_file(ROOT, name, false)?;
+            view.write(file.id, 0, content)?;
+            Ok(())
+        });
+        let mountpoint = canonical(mountpoint);
+        let mount = FakeMount {
+            tag: tag.to_string(),
+            read_only,
+            saver: Some(saver),
+        };
+        let mut mounts = lock(&self.mounts);
+        if mounts.contains_key(&mountpoint) {
+            bail!(
+                "mount_nfs failed: something is mounted at {} already",
+                mountpoint.display()
+            );
+        }
+        mounts.insert(mountpoint.clone(), mount);
+        Ok(FakeServed {
+            mounts: Arc::clone(self),
+            mountpoint,
+        })
+    }
+
+    fn unmount(&self, mountpoint: &Path, force: bool) -> std::io::Result<()> {
+        if self.busy.load(Ordering::SeqCst) && !force {
+            return Err(std::io::Error::other("umount failed: Resource busy"));
+        }
+        match lock(&self.mounts).remove(&canonical(mountpoint)) {
+            Some(_) => Ok(()),
+            None => Err(std::io::Error::other(
+                "umount failed: not currently mounted",
+            )),
+        }
+    }
+
+    fn drives(&self) -> std::io::Result<Vec<MountedDrive>> {
+        let mut drives: Vec<MountedDrive> = lock(&self.mounts)
+            .iter()
+            .map(|(mountpoint, m)| MountedDrive {
+                tag: m.tag.clone(),
+                mountpoint: mountpoint.clone(),
+            })
+            .collect();
+        drives.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+        Ok(drives)
+    }
+
+    fn mounted_at(&self, mountpoint: &Path) -> std::io::Result<Option<MountedAt>> {
+        Ok(lock(&self.mounts).get(mountpoint).map(|m| MountedAt {
+            source: format!("localhost:/slashfs-{}", m.tag),
+            drive_tag: Some(m.tag.clone()),
+        }))
     }
 }

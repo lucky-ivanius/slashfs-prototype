@@ -1,8 +1,10 @@
 //! Where the CLI keeps its secrets: the macOS legacy Keychain, as generic passwords.
 //!
 //! Each [`SecretKind`] is its own Keychain service. The sign-in session is kept under
-//! `com.slashfs.session`, one item per Clerk app, and the Master Key under
-//! `com.slashfs.master-key`, one item per account. The macOS app keeps its own secrets in
+//! `com.slashfs.session`, one item per Clerk app, the Master Key under
+//! `com.slashfs.master-key`, one item per account, and a kept Writer Lease holder ID under
+//! `com.slashfs.lease-holder`, one item per Drive. The CLI's own mounts claim the lease with
+//! a new holder each time, so it keeps none of those. The macOS app keeps its own secrets in
 //! the data protection keychain, so the two never share a sign-in or prompt for each other
 //! (ADR-0013).
 
@@ -13,7 +15,7 @@ use security_framework::passwords::{get_generic_password, set_generic_password};
 use slashfs_client::{SecretKind, SecretStore};
 
 /// `errSecItemNotFound`.
-pub const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 /// The macOS legacy Keychain.
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,6 +32,7 @@ impl Keychain {
         match kind {
             SecretKind::Session => "com.slashfs.session",
             SecretKind::MasterKey => "com.slashfs.master-key",
+            SecretKind::LeaseHolder => "com.slashfs.lease-holder",
         }
     }
 
@@ -38,6 +41,7 @@ impl Keychain {
         match kind {
             SecretKind::Session => "the sign-in session",
             SecretKind::MasterKey => "the Master Key",
+            SecretKind::LeaseHolder => "the Writer Lease holder ID",
         }
     }
 }

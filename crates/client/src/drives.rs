@@ -33,8 +33,9 @@ pub const DEFAULT_DRIVE_NAME: &str = "Drive";
 /// The longest Drive name, in characters.
 const MAX_NAME_CHARS: usize = 64;
 
-/// The Relayer's record of the user's Drives (SPEC §4.2).
-pub trait DriveDirectory {
+/// The Relayer's record of the user's Drives (SPEC §4.2). It is shared between threads: a
+/// mount's Commits move the Head while its lease renews.
+pub trait DriveDirectory: Send + Sync {
     /// Every Drive the user owns, and which account they are signed in as.
     fn list(&self) -> Result<DriveListing>;
     /// Creates a Drive owned by the user, with no Head yet.
@@ -143,20 +144,20 @@ impl DriveDirectory for RelayerDirectory {
 /// The Writer Lease of one Drive, held by one mount, through the Relayer. It is both the
 /// [`LeaseStore`] of the mount's [`LeaseKeeper`](slashfs_core::lease::LeaseKeeper) and the
 /// [`HeadStore`] of its Committer, which moves the Head as the lease's holder.
-pub struct DriveLease<D> {
+pub struct DriveLease<D: ?Sized> {
     directory: Arc<D>,
     drive_id: [u8; 32],
     holder: LeaseHolder,
 }
 
-impl<D: DriveDirectory> DriveLease<D> {
+impl<D: DriveDirectory + ?Sized> DriveLease<D> {
     /// The lease of Drive `drive_id`, held by a new, random holder.
     pub fn new(directory: Arc<D>, drive_id: [u8; 32]) -> Self {
         Self::with_holder(directory, drive_id, LeaseHolder::generate())
     }
 
-    /// The lease of Drive `drive_id`, held by `holder`. The launchd agent keeps its holder
-    /// across restarts, so a restart gets back the lease it held (ADR-0012).
+    /// The lease of Drive `drive_id`, held by `holder`. A Client that restarts after a
+    /// crash claims with the holder it keeps, so it gets back the lease it held (ADR-0012).
     pub fn with_holder(directory: Arc<D>, drive_id: [u8; 32], holder: LeaseHolder) -> Self {
         Self {
             directory,
@@ -166,7 +167,7 @@ impl<D: DriveDirectory> DriveLease<D> {
     }
 }
 
-impl<D: DriveDirectory + Send + Sync> LeaseStore for DriveLease<D> {
+impl<D: DriveDirectory + ?Sized> LeaseStore for DriveLease<D> {
     fn claim(&self, take_over: bool) -> slashfs_core::Result<LeaseClaim> {
         self.directory
             .claim_lease(&self.drive_id, &self.holder, take_over)
@@ -180,7 +181,7 @@ impl<D: DriveDirectory + Send + Sync> LeaseStore for DriveLease<D> {
     }
 }
 
-impl<D: DriveDirectory + Send + Sync> HeadStore for DriveLease<D> {
+impl<D: DriveDirectory + ?Sized> HeadStore for DriveLease<D> {
     fn move_head(
         &self,
         drive_id: &[u8; 32],
@@ -433,8 +434,8 @@ pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
     )
 }
 
-/// The user's Drive with ID `drive_id`, with its name, Drive Key and Head. The launchd
-/// agent opens its Drive this way, so its job file names no Drive.
+/// The user's Drive with ID `drive_id`, with its name, Drive Key and Head. A Client that
+/// remembers Drives by ID, never by name, opens them this way.
 ///
 /// # Errors
 ///
