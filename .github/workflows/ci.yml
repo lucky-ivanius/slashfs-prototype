@@ -15,7 +15,7 @@ concurrency:
 jobs:
   rust:
     # The client targets Apple Silicon only (SPEC §3); macos-latest runs on arm64.
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -33,7 +33,7 @@ jobs:
   # trial: it has a short timeout and its failure doesn't fail the run. Drop
   # `continue-on-error` and make the job a required check once it has passed reliably.
   real-mount:
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
     continue-on-error: true
     steps:
@@ -46,7 +46,7 @@ jobs:
         timeout-minutes: 5
 
   relayer:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
