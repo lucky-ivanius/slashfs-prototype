@@ -141,7 +141,7 @@ struct SpikeApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
-    private var heartbeat: Timer?
+    private var heartbeat: DispatchSourceTimer?
     private var holdStarted: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -226,13 +226,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hold = holdSeconds
         log("hold start (\(reason)) for \(hold) s")
         if holdStarted == nil {
-            holdStarted = Date()
-            heartbeat = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let started = self?.holdStarted else { return }
-                    log(String(format: "alive t+%.1fs", Date().timeIntervalSince(started)))
+            let started = Date()
+            holdStarted = started
+            // A Timer would sit in the default run-loop mode, which AppKit does not run after
+            // terminateLater. A background dispatch timer runs whatever the main thread does.
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+            nonisolated(unsafe) var tick = 0
+            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            timer.setEventHandler { @Sendable in
+                tick += 1
+                let elapsed = Date().timeIntervalSince(started)
+                log(String(format: "alive t+%.1fs", elapsed))
+                // Does the main thread still run work? (It must, to drive a Commit.)
+                DispatchQueue.main.async {
+                    log(String(format: "main ok t+%.1fs (asked at t+%.1fs)", Date().timeIntervalSince(started), elapsed))
+                }
+                // Does the network still work? (A Commit needs it.)
+                if tick % 10 == 0 {
+                    let url = URL(string: "https://www.apple.com/library/test/success.html")!
+                    URLSession.shared.dataTask(with: url) { _, response, error in
+                        let status = (response as? HTTPURLResponse)?.statusCode
+                        log(String(format: "network t+%.1fs status=%@ error=%@",
+                            Date().timeIntervalSince(started),
+                            status.map(String.init) ?? "-", error.map { "\($0)" } ?? "-"))
+                    }.resume()
                 }
             }
+            timer.resume()
+            heartbeat = timer
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             MainActor.assumeIsolated { finish() }

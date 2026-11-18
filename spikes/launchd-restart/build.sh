@@ -17,4 +17,7 @@ mkdir -p ~/Applications
 install=${SPIKE_APP:-$HOME/Applications/LaunchdSpike.app}
 rm -rf "$install"
 ditto "$app" "$install"
+# Without this, SMAppService pins the job to a stale cdhash from an earlier ad hoc build and
+# launchd refuses to start it (Launch Constraint Violation). See README "Ad hoc signing".
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$install"
 echo "installed $install"
