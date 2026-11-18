@@ -21,8 +21,12 @@ The MVP proves these promises on macOS:
 **Audience:** a closed alpha of about 5–20 invited users. Sign-in is invite-only, there is no
 billing, and every user has a 100 GiB quota.
 
+**How users get it:** the macOS app, a menu bar app that runs the Client (§5.8). slashfs
+ships to users only as an app per platform. The `slashfs` CLI is an internal development tool
+and is not published ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
+
 **Out of scope for the MVP:** live sync between Macs that are mounted at the same time, a
-version browser, Drive fork, garbage collection, storage renewal, a Swift app, Linux, Windows.
+version browser, Drive fork, garbage collection, storage renewal, Linux, Windows.
 
 ## 2. Decisions
 
@@ -39,6 +43,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 | Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
 | Identity | Clerk, invite-only | §4.2 |
 | Concurrency | One Writer Lease per Drive, held per mount and checked on every Head move; other Macs mount read-only | [ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md) |
+| Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; the CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
 | Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
 ## 3. Architecture
@@ -47,7 +52,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 +------------------------------- Mac (Apple Silicon, macOS 14+) -------------------------------+
 |  Finder / apps / agents                                                                       |
 |        | POSIX file calls                                                                     |
-|  macOS kernel NFS client --- localhost NFSv3 ---> slashfs client (Rust, launchd agent)         |
+|  macOS kernel NFS client --- localhost NFSv3 ---> slashfs app (SwiftUI + Rust Client)         |
 |                                                     - NFS server (nfsserve)                   |
 |                                                     - Manifest tree (RAM)                     |
 |                                                     - read cache, read-ahead (RAM)            |
@@ -68,7 +73,7 @@ version browser, Drive fork, garbage collection, storage renewal, a Swift app, L
 
 ## 4. Components
 
-### 4.1 Client (Rust)
+### 4.1 Client (Rust, with a Swift app)
 
 One Cargo workspace:
 
@@ -80,10 +85,24 @@ One Cargo workspace:
   async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
   Packs, Drives or the Relayer.
 - `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
-- `crates/cli`: the `slashfs` binary (`login`, `init`, `recover`, `mount`, `unmount`,
-  `status`, `agent`, and the development commands `seed` and `cat`) and the `launchd` agent
-  that keeps a Drive mounted (§5.7). Commands name a Drive; the Head comes from the Relayer and
-  the keys from the Keychain.
+- `crates/client` (package `slashfs-client`): everything a Client does beyond the engine.
+  That is sign-in, the secret store, creating, listing and recovering Drives, mount and
+  unmount, take-over, waiting for Pending on unmount, status, the lease holder ID kept across
+  restarts, and the lost-Pending record. Every platform-specific piece sits behind a trait:
+  secret storage, the mount adapter, mounting at login, and memory-pressure signals.
+- `crates/ffi` (package `slashfs-ffi`): `slashfs-client` exposed to Swift through UniFFI,
+  built as an Apple Silicon XCFramework. Its API has async calls, status callbacks and errors
+  a UI can show, and no macOS types.
+- `crates/cli`: the internal `slashfs` binary (`login`, `init`, `recover`, `mount`,
+  `unmount`, `status`, and the development commands `seed` and `cat`), a thin front end over
+  `slashfs-client`. It is not published. Commands name a Drive; the Head comes from the
+  Relayer and the keys from the Keychain.
+
+Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
+(the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsCore` that
+wraps the generated bindings and the XCFramework, and a script that builds the Rust side for
+`aarch64-apple-darwin` and regenerates the bindings. Later platforms get their own
+`apps/<platform>/` over the same `slashfs-ffi`.
 
 The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official
 Rust SDK and `ethers` ([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)). The client signs
@@ -96,8 +115,8 @@ A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `rela
 sees plaintext or unwrapped keys. It provides:
 
 - **Sign-in check:** verifies the Clerk access token on every call; only invited accounts
-  pass. `slashfs login` signs in through Clerk's OAuth (authorization code with PKCE, a
-  loopback redirect) and keeps the session in the macOS Keychain. The Relayer verifies the
+  pass. The Client signs in through Clerk's OAuth (authorization code with PKCE, the system
+  browser and a loopback redirect) and keeps the session in the macOS Keychain. The Relayer verifies the
   access token with Clerk's SDK (`@clerk/hono`): its signature against the instance's keys,
   its type and its expiry. It then checks the token was issued to the slashfs OAuth
   application, because every OAuth application on the instance gets tokens signed with the
@@ -152,9 +171,10 @@ sees plaintext or unwrapped keys. It provides:
   XChaCha20-Poly1305 and stored in the Drive's Durable Object. The wrapping key is derived
   from the Master Key with HKDF. The wrapped key also seals the Drive's name, and is bound to
   the Drive ID, so it only unwraps for its own Drive (ADR-0009).
-- **First setup:** `slashfs init` creates the Master Key, keeps it in the Keychain, makes the
-  first Drive, and shows the Recovery Phrase. `slashfs recover` puts the Master Key back from
-  the Recovery Phrase, once it is shown to open one of the account's Drives.
+- **First setup:** onboarding (§5.8) creates the Master Key, keeps it in the Keychain, makes
+  the first Drive, and shows the Recovery Phrase. Entering the Recovery Phrase on another Mac
+  puts the Master Key back, once it is shown to open one of the account's Drives. The dev CLI
+  does the same with `slashfs init` and `slashfs recover`.
 - Keys for Chunk encryption, Chunk IDs and Manifest encryption are derived from the Drive Key
   with HKDF, one key per purpose.
 - No key rotation in the MVP.
@@ -248,8 +268,8 @@ files only.
    files. macOS still opens them by name. An orphaned `._` file stays listed, so the kernel can
    remove it before it removes the folder (ADR-0010). Deleted content stays on 0G: the MVP has
    no garbage collection.
-7. `slashfs status` shows Pending bytes and the last Commit. Unmount and quit wait until nothing
-   is Pending.
+7. The app's menu shows Pending bytes and the last Commit for each Drive (§5.8), as does
+   `slashfs status`. Unmount and quit wait until nothing is Pending.
 8. **While offline,** writes stay Pending up to the cap; then writes wait. Failed Commits retry
    with a growing delay (5 s up to 60 s), and the waiting writes go through once one lands.
 
@@ -264,7 +284,8 @@ files only.
   Pending is Committed, or the user has given up on it.
 - Any other Mac mounts read-only (`rdonly`) and sees the Drive as of the Head it read at mount.
   Writes on it fail with `EROFS`. It stays read-only until it is mounted again.
-- `slashfs mount --take-over` moves the lease. The old holder sees the request at its next
+- "Make writable here" in the app's menu (`slashfs mount --take-over` in the dev CLI) moves
+  the lease. The old holder sees the request at its next
   renewal, switches to read-only, Commits what is Pending, and only then lets the lease go
   to the new holder, which starts from the Head that Commit made. If the old holder has
   stopped, the new one gets the lease when it expires. The new holder asks every 2 s, and
@@ -273,30 +294,79 @@ files only.
   switches to read-only. What it has Pending can't be Committed.
 - `slashfs seed` holds and renews the lease while it runs, and refuses a Drive mounted for
   writing elsewhere.
-- **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase with `slashfs recover`.
+- **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase in onboarding (§5.8).
   The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
   Durable Object. A wrong phrase opens none of the account's Drives, so nothing is stored.
 
 ### 5.7 Mounting at login
 
-- `slashfs agent install <drive>` writes a launchd job to `~/Library/LaunchAgents` and loads
-  it. launchd runs the client at every login, and it mounts the Drive at
-  `~/slashfs/<Drive name>` with the Master Key from the Keychain. The job names the Drive by
-  its ID only. `slashfs agent uninstall` unloads and deletes every slashfs job.
-- launchd starts the client again if it fails, crashes or is killed, but not after a clean
-  unmount (`slashfs unmount`, or Eject in Finder): that Drive stays unmounted until the next
-  login. A killed client leaves a `hard` mount on a dead server; the restart force-unmounts it
-  first. The agent keeps its Writer Lease holder ID in the Keychain, so a restart gets back the
-  lease it held and mounts read-write
+- The app registers its own executable as an `SMAppService.agent` job with
+  `KeepAlive = {SuccessfulExit: false}`, through "Launch at login" in Settings (on by
+  default). launchd starts the app at every login, and it mounts every Drive whose toggle is
+  on at `~/slashfs/<Drive name>`, with the Master Key from the Keychain
+  ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
+- launchd starts the app again if it crashes or is killed, but not after Quit. A killed app
+  leaves a `hard` mount on a dead server; the restart force-unmounts it first. The app keeps
+  its Writer Lease holder ID in its Keychain group, so a restart gets back the lease it held
+  and mounts read-write
   ([ADR-0012](docs/adr/0012-launchd-agent-keeps-its-lease-holder-across-restarts.md)).
-- At logout and shutdown launchd sends SIGTERM and kills the client 60 s later (`ExitTimeOut`;
-  macOS may allow less at shutdown). The client unmounts, even with files open, and has 45 s
-  to Commit what is Pending. While it Commits, a record of the Pending byte count sits in
-  `~/Library/Application Support/slashfs/agent`. If the Commit fails, runs out of time or is
+- Opening the app from Finder while the job is registered starts the launchd job and exits,
+  so only one copy runs. This and the restart behaviour need a spike. If they fail, the
+  fallback is an `SMAppService.mainApp` login item, and a crash hangs the Drive until the user
+  opens the app again, which then force-unmounts it.
+- At logout and shutdown the app unmounts every Drive, even with files open, and has 45 s to
+  Commit what is Pending. While it Commits, a record of the Pending byte count sits in
+  `~/Library/Application Support/slashfs/`. If the Commit fails, runs out of time or is
   killed, the next start finds the record and tells the user, in a notification, how much was
-  lost on which Drive. `slashfs agent uninstall` reports such a loss too.
-- The job writes no log file, since messages name Drives. What the user must see goes to a
+  lost on which Drive.
+- The app writes no log file, since messages name Drives. What the user must see goes to a
   notification.
+
+### 5.8 The macOS app
+
+A SwiftUI menu bar app (`MenuBarExtra`, native menu style) for macOS 14 and later, signed
+with a Developer ID and notarized. It runs the Client, NFS server included, in its own
+process, through `slashfs-ffi` (§4.1).
+
+- **Builds and networks.** The network is fixed per build: Debug talks to Galileo as
+  `com.slashfs.app.dev`, Release to mainnet as `com.slashfs.app`. The UI has no network
+  setting. The two builds install side by side and share no Keychain items or login items.
+- **Secrets.** The session, the Master Key and the holder IDs live in the data protection
+  keychain under the app's own access group, which needs a Developer ID provisioning profile.
+  The dev CLI keeps its own sign-in in the legacy keychain.
+- **Onboarding** at first launch:
+  1. Sign in with Clerk in the system browser.
+  2. Choose "Create a Drive" (first Mac) or "Enter Recovery Phrase" (another Mac).
+  3. On first setup, show the 24-word Recovery Phrase once, then ask for 3 of its words,
+     picked at random, before going on.
+  4. Explain the network-volume prompt (§8).
+  5. Mount the Drive and open it in Finder.
+- **Menu.** A top line says "Uploading 12.4 MB…" while anything is Pending and "All changes
+  uploaded · 10:41" otherwise. The menu bar icon carries a badge while anything is Pending.
+  Under it is each Drive on the account, with:
+  - its state: writable, read-only because another Mac is writing, or not mounted;
+  - what is not yet uploaded, and when it last uploaded;
+  - a submenu with "Open in Finder", the "Mounted" toggle and, on a read-only Drive, "Make
+    writable here". The latter runs the take-over (§5.6) and shows "Waiting for the other Mac
+    to upload…" with Cancel while it runs.
+
+  Then "New Drive…" (a new Drive starts toggled on), quota use, the account with Sign Out,
+  Settings and Quit. The app remembers each Drive's toggle and mounts the toggled ones at
+  launch.
+- **Wording.** The UI says "uploaded", never "saved", "Commit" or "Pending", since a file is
+  already saved once it is encrypted in RAM (ADR-0005). It says "another Mac", because the
+  Writer Lease names a random holder ID, not a device.
+- **Quit, Sign Out and updates** unmount every Drive and wait until nothing is Pending. A
+  window shows what each Drive has left to upload. "Quit Anyway" discards it after a
+  warning. Sign Out then deletes the session and the holder IDs but keeps the Master Key, so
+  signing back in on this Mac needs no Recovery Phrase.
+- **Settings:** Launch at login, check for updates automatically, "Remove This Mac…" (which
+  also deletes the Master Key, after warning that the Recovery Phrase is needed to come
+  back), and About. The mount location is not configurable.
+- **Distribution.** A notarized DMG. The app updates itself with Sparkle 2 from a signed
+  appcast. Releases are built, signed and notarized by `apps/macos/scripts/release.sh` on a
+  developer's Mac; CI builds the app unsigned and runs its tests on every PR.
+- **Sign-in** uses the same Clerk flow and OAuth application as the dev CLI (§4.2).
 
 ## 6. Defaults
 
@@ -310,7 +380,7 @@ files only.
 | Read-ahead | 4 Chunks when reads are sequential |
 | Chunk fetch timeout | 4 s, then `EIO` |
 | Writer Lease | renewed every 30 s, expires after 2 min |
-| Quitting at logout or shutdown | 45 s to Commit, killed by launchd after 60 s |
+| Quitting at logout or shutdown | 45 s to Commit |
 | Quota | 100 GiB uploaded per user |
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
@@ -350,9 +420,9 @@ Checked against 0G source and mainnet in November 2026:
   `st_blocks` from the file size. So tools that guess at sparse files from `st_blocks`
   (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
-  data, up to the Pending buffer cap. `slashfs status` shows how much is at risk.
-  Logging out or shutting down gives the launchd agent at most 45 s to Commit; what it can't
-  Commit in that time is lost, and the next login says so.
+  data, up to the Pending buffer cap. The app's menu shows how much is at risk.
+  Logging out or shutting down gives the app at most 45 s to Commit; what it can't Commit in
+  that time is lost, and the next login says so.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
@@ -384,8 +454,9 @@ rethought, not tuned.
 These were not decided explicitly; change them here if they are wrong.
 
 - Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
-- The alpha ships as a signed, notarized binary through a Homebrew tap, using an Apple
-  Developer ID.
+- The alpha ships as a notarized DMG of the macOS app, signed with an Apple Developer ID and
+  updated through Sparkle. The CLI is not distributed.
+- The app supports Apple Silicon only, like the rest of the Client (§3).
 - Drive names are only stored sealed with the wrapped Drive Key, and file names only inside
   encrypted Manifest nodes.
 - Logs never contain file names or content.
@@ -394,5 +465,5 @@ These were not decided explicitly; change them here if they are wrong.
 
 Live sync across mounted Macs through the Durable Object, a version browser, Drive fork, garbage
 collection with Pack compaction, storage renewal, a durable-save mode (UNSTABLE writes plus
-COMMIT), an FSKit mount, a Swift menubar app, Linux (libfuse), Windows (WinFSP or ProjectedFS),
-billing, team Drives.
+COMMIT), an FSKit mount (an extension of the macOS app), Linux and Windows apps over
+`slashfs-ffi` (libfuse; WinFSP or ProjectedFS), billing, team Drives.

@@ -58,6 +58,10 @@ _Avoid_: Dirty, unsynced, cached
 
 ## Infrastructure
 
+**Client**:
+The slashfs program on a user's device that signs in, holds the Master Key, and mounts Drives. Each platform has its own Client.
+_Avoid_: App (an app is any program that uses a Drive), front end, daemon
+
 **Relayer**:
 The slashfs service that checks a user's sign-in and quota and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
 _Avoid_: Backend, proxy, gas station
