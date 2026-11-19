@@ -47,6 +47,11 @@ impl Relayer {
         self.state.lock().unwrap().head
     }
 
+    /// When the current Writer Lease runs out unless it is renewed.
+    fn lease_expires(&self) -> Option<Instant> {
+        self.state.lock().unwrap().lease.as_ref().map(|l| l.expires)
+    }
+
     fn claim(&self, holder: LeaseHolder, take_over: bool) -> LeaseClaim {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
@@ -408,11 +413,14 @@ fn if_the_holder_crashes_another_mac_can_write_once_its_lease_expires() {
     a.save("a.txt", b"committed before the crash").unwrap();
     assert!(a.view.wait_until_committed(Duration::from_secs(10)));
     a.crash();
+    // Timed from A's last renewal, not from the crash, so a renewal that ran late on a busy
+    // machine doesn't shorten the wait.
+    let expires = relayer.lease_expires().unwrap();
+    assert!(expires > Instant::now());
 
-    let started = Instant::now();
     let b = mount(&store, &relayer, &drive, true);
 
-    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(Instant::now() >= expires);
     assert!(!b.view.is_read_only());
     assert_eq!(b.read("a.txt"), b"committed before the crash");
     b.save("b.txt", b"written after").unwrap();
