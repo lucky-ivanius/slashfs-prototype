@@ -1850,17 +1850,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "libc",
- "nfsserve",
  "rpassword",
  "security-framework",
- "serde",
- "serde_json",
  "slashfs-client",
  "slashfs-core",
- "slashfs-nfs",
  "tempfile",
- "thiserror",
  "tokio",
  "tracing-subscriber",
 ]
@@ -1871,15 +1865,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "libc",
  "mockito",
+ "nfsserve",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "slashfs-core",
+ "slashfs-nfs",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 

@@ -5,20 +5,46 @@
 //!   access token every Relayer call carries, refreshed when it is about to expire.
 //! - [`drives`] creates, lists, opens and recovers the user's Drives by name, through the
 //!   Relayer, with the Master Key kept by [`keys`].
+//! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, takes the Writer
+//!   Lease over from another device, and reports each mount's state as a
+//!   [`mount::DriveStatus`] and [`mount::MountEvent`]s. [`holder`] keeps the lease holder
+//!   ID a restart claims with (ADR-0012), and [`records`] the lost-Pending record.
 //! - [`network`] says which Relayer and Clerk app each 0G network uses, and connects to 0G.
 //!
-//! Every platform-specific piece sits behind a trait the front end implements. Secrets (the
-//! sign-in session and the Master Key) go to a [`secrets::SecretStore`], such as the macOS
-//! Keychain. The crate has no terminal output and no platform types in its API.
+//! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
+//! secrets go to a [`secrets::SecretStore`], such as the macOS Keychain; Drives mount
+//! through a [`mount::MountAdapter`]; memory pressure comes from a
+//! [`memory::MemoryPressureSignal`]; and starting at login is a [`login::LoginItem`]. The
+//! crate has no terminal output, no platform types in its API, and no English for a UI to
+//! show: front ends word the status and events themselves.
 //!
-//! [`testing`] has in-memory stand-ins for the Relayer and the secret store.
+//! [`testing`] has in-memory stand-ins for the Relayer, the stores and the mount adapter.
 
 pub mod drives;
+pub mod holder;
 pub mod keys;
+pub mod login;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod memory;
+pub mod mount;
 pub mod network;
+pub mod records;
 pub mod secrets;
 pub mod sign_in;
 pub mod testing;
 
 pub use network::Network;
 pub use secrets::{SecretKind, SecretStore};
+
+/// `bytes` in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            // Writing to a String can't fail.
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}

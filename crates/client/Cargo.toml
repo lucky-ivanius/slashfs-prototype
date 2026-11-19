@@ -1,6 +1,6 @@
 [package]
 name = "slashfs-client"
-description = "What every slashfs Client does beyond the engine: sign-in, secrets and Drives."
+description = "What every slashfs Client does beyond the engine: sign-in, secrets, Drives and mounts."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,9 +20,21 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
-# The Relayer client is async; the Drive calls are not. A runtime runs its calls.
-tokio = { version = "1", features = ["rt", "net", "time"] }
+# The Relayer client is async; the Drive calls are not. A runtime runs its calls. A mount's
+# status socket answers on a runtime of its own, and the NFS server runs on another.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util"] }
+# Warnings a front end need not show, such as a memory-pressure watcher that could not
+# start. Never with file names (SPEC §10). The crate installs no subscriber.
+tracing = "0.1"
+
+# The macOS implementations of the platform traits: the loopback NFS mount (ADR-0001), the
+# memory-pressure sysctl, and the user's temporary folder.
+[target.'cfg(target_os = "macos")'.dependencies]
+slashfs-nfs.workspace = true
+nfsserve = "0.11"
+libc = "0.2"
 
 [dev-dependencies]
 # A local fake Clerk and Relayer.
 mockito = "1.7"
+tempfile = "3"

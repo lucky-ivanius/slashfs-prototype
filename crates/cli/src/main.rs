@@ -16,24 +16,21 @@
 //!   mounts read-only. `--take-over` moves the lease to this Mac (SPEC §5.6).
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
-//! - `slashfs agent install <drive>` installs a launchd agent that mounts the Drive at
-//!   every login and keeps it mounted; `slashfs agent uninstall` removes it (see [`agent`]).
 //!
 //! Drives are named: the Head comes from the Relayer and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
 //! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
 //!
-//! Sign-in and the Drives themselves are `slashfs-client`'s; this binary parses commands
-//! and talks to the terminal. The CLI keeps its secrets in the legacy Keychain (see
-//! [`keychain`]).
+//! Sign-in, the Drives and their mounts are `slashfs-client`'s; this binary parses
+//! commands and talks to the terminal. The CLI keeps its secrets in the legacy Keychain (see
+//! [`keychain`]). It is for development only, and never mounts at login: the macOS app
+//! does (ADR-0013).
 //!
 //! Every command defaults to 0G Galileo. See [`slashfs_client::network`] for the networks
 //! and the services each one uses.
 
-mod agent;
 mod drives;
 mod keychain;
-mod memory_pressure;
 mod mount_cmd;
 mod network_arg;
 mod source_walk;
@@ -170,46 +167,6 @@ enum Command {
 
     /// Show how much each mounted Drive has Pending, and when it last Committed.
     Status,
-
-    /// Mount a Drive whenever you log in, with no terminal open.
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum AgentCommand {
-    /// Mount a Drive at `~/slashfs/<Drive name>` now and at every login, and keep it
-    /// mounted.
-    ///
-    /// A launchd agent mounts it with the Master Key from the Keychain, and starts it again
-    /// if it stops. Unmounting the Drive, with `slashfs unmount` or Eject in Finder, leaves
-    /// it unmounted until the next login. At logout or shutdown it Commits what is Pending
-    /// first, and tells you at the next login if it could not.
-    Install {
-        /// The Drive's name.
-        drive: String,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
-        network: NetworkArg,
-    },
-
-    /// Remove the agent: unmount its Drives once what they have Pending is Committed, and
-    /// stop mounting them at login.
-    Uninstall,
-
-    /// What launchd runs: mount the Drive with this ID and serve it.
-    #[command(hide = true)]
-    Run {
-        /// The Drive's ID, in hex.
-        drive_id: String,
-
-        /// The network the Drive is on.
-        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
-        network: NetworkArg,
-    },
 }
 
 fn main() -> ExitCode {
@@ -242,20 +199,10 @@ fn main() -> ExitCode {
             run(|| mount_cmd::unmount(mountpoint, force))
         }
         Some(Command::Status) => run(mount_cmd::status),
-        Some(Command::Agent { command }) => match command {
-            AgentCommand::Install { drive, network } => {
-                run(|| agent::cmd_install(&drive, network.into()))
-            }
-            AgentCommand::Uninstall => run(agent::cmd_uninstall),
-            AgentCommand::Run { drive_id, network } => run(|| {
-                init_logging();
-                agent::cmd_run(&drive_id, network.into())
-            }),
-        },
     }
 }
 
-/// Sends the NFS server's warnings to stderr.
+/// Sends the warnings of the NFS server and the mount to stderr.
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)

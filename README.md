@@ -87,24 +87,13 @@ cargo run -q --release -p slashfs-cli -- status         # from another terminal
 cargo run -q --release -p slashfs-cli -- unmount
 ```
 
-To have a Drive mounted at every login, with no terminal open, install the launchd agent.
-It starts the client again if it is killed, and at logout or shutdown it Commits what is
-Pending first, or tells you at the next login that it couldn't. One command removes it:
-
-```sh
-cargo run -q --release -p slashfs-cli -- agent install Drive
-cargo run -q --release -p slashfs-cli -- agent uninstall
-```
-
-The agent runs the binary you installed it with, so reinstall it after moving or rebuilding
-that binary. A rebuilt binary is a new app to the Keychain, which may ask again before it
-lets the agent read your session and Master Key.
-
 The mount is read-write. A new Drive mounts empty, so you can fill it by saving into it
 instead of seeding it. A save returns as soon as it is encrypted in RAM, and is Committed to 0G
 a few seconds after the last change. `slashfs status` shows how much is Pending and when the
 last Commit happened. `slashfs unmount`, or Ctrl-C in the mount's terminal, waits until
-everything saved is Committed.
+everything saved is Committed; a second Ctrl-C gives up on it. `slashfs mount --take-over`
+takes a Drive over from the Mac writing to it, and Ctrl-C while it waits stops the take-over.
+Mounting at login belongs to the macOS app, not the CLI (ADR-0013).
 
 The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a
 24-word Recovery Phrase. Write it down. Each Drive's key goes to the Relayer wrapped under the

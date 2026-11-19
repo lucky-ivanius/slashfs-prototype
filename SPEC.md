@@ -84,16 +84,21 @@ One Cargo workspace:
   Merkle tree (Pack root, submission `nodes`, segment proofs) and the shard config, and talks
   async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
   Packs, Drives or the Relayer.
-- `crates/nfs`: the `MountAdapter` for macOS, built on `nfsserve`.
+- `crates/nfs`: the loopback NFS server for macOS, built on `nfsserve`. `slashfs-client`'s
+  macOS `MountAdapter` serves and mounts Drives through it.
 - `crates/client` (package `slashfs-client`): everything a Client does beyond the engine.
   That is sign-in, the secret store, creating, listing and recovering Drives, mount and
   unmount, take-over, waiting for Pending on unmount, status, the lease holder ID kept across
   restarts, and the lost-Pending record. Every platform-specific piece sits behind a trait:
   secret storage, the mount adapter, mounting at login, and memory-pressure signals. A secret
-  store only keeps bytes under a kind (session, Master Key) and an account name;
+  store only keeps bytes under a kind (session, Master Key, lease holder ID) and an account name;
   `slashfs-client` names the accounts and encodes the secrets, so every platform keeps them
-  the same way. The crate has no terminal output and no `clap`, and `slashfs_client::testing`
-  has in-memory fakes of the Relayer and the secret store for front ends' tests.
+  the same way. Mounts report a structured status per Drive (writable, read-only because
+  another holder has the lease, read-only after losing it, or not mounted; bytes not yet
+  uploaded; the last Commit; the Head time a read-only mount shows; the take-over phase) and
+  events, with no wording for a UI. The crate has no terminal output and no `clap`, and
+  `slashfs_client::testing` has in-memory fakes of the Relayer, the secret and record
+  stores, the mount adapter and memory pressure for front ends' tests.
 - `crates/ffi` (package `slashfs-ffi`): `slashfs-client` exposed to Swift through UniFFI,
   built as an Apple Silicon XCFramework. Its API has async calls, status callbacks and errors
   a UI can show, and no macOS types.

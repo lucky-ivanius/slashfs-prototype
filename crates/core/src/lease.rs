@@ -155,11 +155,34 @@ pub fn acquire(
     leases: &dyn LeaseStore,
     take_over: bool,
     config: &LeaseConfig,
-    mut waiting: impl FnMut(Duration),
+    waiting: impl FnMut(Duration),
 ) -> Result<LeaseClaim> {
+    let claimed = acquire_unless(leases, take_over, config, waiting, || false)?;
+    claimed.ok_or(Error::Internal(
+        "a claim that can't be cancelled was cancelled",
+    ))
+}
+
+/// [`acquire`], giving up once `cancelled` says so. It asks `cancelled` before each call
+/// to the Relayer, so a take-over stops waiting within one [`LeaseConfig::poll`]. Returns
+/// `None` if it gave up. A take-over request it leaves behind lapses on its own (SPEC §5.6).
+///
+/// # Errors
+///
+/// As [`acquire`].
+pub fn acquire_unless(
+    leases: &dyn LeaseStore,
+    take_over: bool,
+    config: &LeaseConfig,
+    mut waiting: impl FnMut(Duration),
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<LeaseClaim>> {
     let mut told = false;
     let mut failures = 0;
     loop {
+        if cancelled() {
+            return Ok(None);
+        }
         let claim = match leases.claim(take_over) {
             Ok(claim) => {
                 failures = 0;
@@ -182,7 +205,7 @@ pub fn acquire(
                 }
                 std::thread::sleep(config.poll);
             }
-            _ => return Ok(claim),
+            _ => return Ok(Some(claim)),
         }
     }
 }

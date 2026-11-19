@@ -12,8 +12,8 @@ use crate::keychain::Keychain;
 use crate::status::human_duration;
 
 pub use slashfs_client::drives::{
-    DEFAULT_DRIVE_NAME, DriveDirectory, DriveLease, NamedDrive, RelayerDirectory, check_name, init,
-    open, open_by_id, recover,
+    DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, RelayerDirectory, check_name, init, open,
+    recover,
 };
 
 /// The user's Drives on `network`'s Relayer, signed in with the Keychain session, and the
