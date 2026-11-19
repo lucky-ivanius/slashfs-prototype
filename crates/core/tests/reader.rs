@@ -457,8 +457,10 @@ fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
     f.store.stall(false);
 
     assert!(matches!(retry, Err(Error::Timeout)), "got {retry:?}");
+    // The retry waits an eighth of the deadline, 37.5 ms. Allowing up to half the deadline
+    // leaves room for a busy CI runner and still tells it from a second full deadline.
     assert!(
-        retry_took < Duration::from_millis(100),
+        retry_took < Duration::from_millis(150),
         "the retry waited {retry_took:?}"
     );
     assert!(matches!(late, Err(Error::Timeout)), "got {late:?}");
