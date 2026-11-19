@@ -450,10 +450,13 @@ fn a_quit_that_runs_out_of_time_keeps_the_lost_pending_record_for_the_next_start
             ..mac.options()
         },
     );
-    handle
-        .control()
-        .quit_by(Instant::now() + Duration::from_millis(200));
     quit_with_hello_stuck(&world, &mac, &handle);
+    // The deadline comes once a Commit has failed, as a logout can, so the loss says why
+    // however slowly the mount got to quitting.
+    eventually("a Commit has failed", || {
+        handle.status().last_error.is_some()
+    });
+    handle.control().quit_by(Instant::now());
 
     let err = handle.wait().unwrap_err();
 
