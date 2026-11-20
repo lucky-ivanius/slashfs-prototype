@@ -46,10 +46,14 @@
       { "name": "USER_DRIVES", "class_name": "UserDrives" },
     ],
   },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["SponsorWallet", "UserQuota"] },
-    { "tag": "v2", "new_sqlite_classes": ["DriveState", "UserDrives"] },
-  ],
+  // The Durable Object classes, declared by state rather than as a list of migrations.
+  // Named environments inherit this block, and each keeps its own namespaces.
+  "exports": {
+    "SponsorWallet": { "type": "durable-object", "storage": "sqlite" },
+    "UserQuota": { "type": "durable-object", "storage": "sqlite" },
+    "DriveState": { "type": "durable-object", "storage": "sqlite" },
+    "UserDrives": { "type": "durable-object", "storage": "sqlite" },
+  },
   "env": {
     "production": {
       "name": "slashfs-relayer",
