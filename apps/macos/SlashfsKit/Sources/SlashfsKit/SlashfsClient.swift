@@ -20,6 +20,16 @@ public protocol SlashfsClient: AnyObject, Sendable {
 
     /// Every Drive on the account, as this Mac sees them.
     func drives() async throws -> DriveList
+    /// Makes a Drive called `name`. The account's first Drive also makes the Master Key, and
+    /// comes with its Recovery Phrase. It is not mounted.
+    func createDrive(name: String) async throws -> CreatedDrive
+    /// Keeps the Master Key `phrase` spells on this Mac, once it opens at least one of the
+    /// account's Drives, and returns the Drives as this Mac now sees them. A wrong phrase
+    /// keeps nothing.
+    func recover(phrase: String) async throws -> DriveList
+    /// The Recovery Phrase of the Master Key this Mac keeps, if it keeps one. The app reads
+    /// it only while setting up.
+    func recoveryPhrase() async throws -> String?
     /// Starts mounting Drive `driveId` at `~/slashfs/<name>`. The listener given to
     /// `watchMounts(listener:)` hears how it goes.
     func mount(driveId: String) async throws

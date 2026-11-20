@@ -6,7 +6,7 @@ struct MenuModelSignOutTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
 
     func signedIn() async -> MenuModel {
-        let model = MenuModel(client: client, toggles: MemoryToggles(), openURL: { _ in })
+        let model = MenuModel(client: client, toggles: MemoryToggles(), progress: MemoryOnboarding(), openURL: { _ in })
         await model.start()
         return model
     }
@@ -31,14 +31,15 @@ struct MenuModelSignOutTests {
             model.menu == [
                 .label("Sign-out didn't complete"),
                 .label("deleting the sign-in session from the Keychain"),
-                .label("All changes uploaded"), .divider, .label("No Drives yet"), .divider,
+                .label("All changes uploaded"), .divider,
+                .button("Continue Setup…", .showOnboarding), .label("No Drives yet"), .divider,
                 .label("Ada Lovelace"), .button("Sign Out", .signOut),
             ])
     }
 
     @Test func aKeychainThatCantBeReadSaysSoAndOffersSignIn() async {
         client.failReadingTheAccount(with: .Failed(detail: "reading the sign-in session"))
-        let model = MenuModel(client: client, toggles: MemoryToggles(), openURL: { _ in })
+        let model = MenuModel(client: client, toggles: MemoryToggles(), progress: MemoryOnboarding(), openURL: { _ in })
 
         await model.start()
 
@@ -50,7 +51,7 @@ struct MenuModelSignOutTests {
     }
 
     @Test func untilTheKeychainIsReadTheMenuSaysItIsChecking() {
-        let model = MenuModel(client: client, toggles: MemoryToggles(), openURL: { _ in })
+        let model = MenuModel(client: client, toggles: MemoryToggles(), progress: MemoryOnboarding(), openURL: { _ in })
 
         #expect(model.menu == [.label("Checking sign-in…")])
     }

@@ -34,7 +34,23 @@ final class FakeClient: SlashfsClient, Sendable {
         /// Whether `unmountAll()` waits for `letUnmountingAllFinish()`.
         var holdsUnmountingAll = false
         var unmountingAll: CheckedContinuation<Void, Never>?
+        /// The Recovery Phrase of the Master Key this Mac keeps, if it keeps one.
+        var keptPhrase: String?
+        /// The Recovery Phrase of the account's Master Key, once it has one.
+        var accountPhrase: String?
+        /// Every Drive on the account, whether or not this Mac opens it.
+        var accountDrives: [DriveInfo] = []
+        var createFailure: ClientError?
+        var created: [String] = []
+        var phraseReads = 0
+        var recoveries = 0
     }
+
+    /// The phrase the fake gives the account's Master Key when it makes one.
+    static let phrase = """
+        abandon ability able about above absent absorb abstract absurd abuse access accident \
+        account accuse achieve acid acoustic acquire across act action actor actress actual
+        """
 
     static let signInPage = "https://clerk.slashfs.invalid/oauth/authorize?state=1"
 
@@ -81,8 +97,29 @@ final class FakeClient: SlashfsClient, Sendable {
         waiting?.resume(with: outcome.mapError { $0 })
     }
 
+    /// The account has `drives`, and this Mac opens them.
     func have(_ drives: [DriveInfo], unopened: UInt32 = 0) {
-        state.withLock { $0.drives = .success(DriveList(drives: drives, unopened: unopened)) }
+        state.withLock { state in
+            state.drives = .success(DriveList(drives: drives, unopened: unopened))
+            state.accountDrives = drives
+            state.keptPhrase = Self.phrase
+            state.accountPhrase = Self.phrase
+        }
+    }
+
+    /// The account has `drives` under the Master Key `phrase` spells, which this Mac doesn't
+    /// keep, as on a second Mac.
+    func accountHas(_ drives: [DriveInfo], phrase: String = FakeClient.phrase) {
+        state.withLock { state in
+            state.drives = .success(DriveList(drives: [], unopened: UInt32(drives.count)))
+            state.accountDrives = drives
+            state.accountPhrase = phrase
+            state.keptPhrase = nil
+        }
+    }
+
+    func failCreatingDrives(with error: ClientError) {
+        state.withLock { $0.createFailure = error }
     }
 
     func failListingDrives(with error: ClientError) {
@@ -139,6 +176,10 @@ final class FakeClient: SlashfsClient, Sendable {
     var isWatched: Bool { state.withLock { $0.listener != nil } }
     var calls: [String] { state.withLock { $0.calls } }
     var isUnmountingAll: Bool { state.withLock { $0.unmountingAll != nil } }
+    var keptPhrase: String? { state.withLock { $0.keptPhrase } }
+    var created: [String] { state.withLock { $0.created } }
+    var phraseReads: Int { state.withLock { $0.phraseReads } }
+    var recoveries: Int { state.withLock { $0.recoveries } }
 
     // MARK: SlashfsClient
 
@@ -184,6 +225,55 @@ final class FakeClient: SlashfsClient, Sendable {
 
     func drives() async throws -> DriveList {
         try state.withLock { $0.drives }.get()
+    }
+
+    func createDrive(name: String) async throws -> CreatedDrive {
+        try state.withLock { state in
+            if let failure = state.createFailure { throw failure }
+            if name.isEmpty { throw ClientError.DriveNameInvalid(problem: .empty) }
+            if state.keptPhrase == nil, !state.accountDrives.isEmpty {
+                throw ClientError.NeedsRecoveryPhrase
+            }
+            if state.accountDrives.contains(where: { $0.name == name }) {
+                throw ClientError.DriveNameTaken
+            }
+            let first = state.accountDrives.isEmpty
+            if first {
+                state.keptPhrase = state.keptPhrase ?? FakeClient.phrase
+                state.accountPhrase = state.keptPhrase
+            }
+            let drive = DriveInfo(id: name.lowercased(), name: name)
+            state.accountDrives.append(drive)
+            state.drives = .success(DriveList(drives: state.accountDrives, unopened: 0))
+            state.created.append(name)
+            return CreatedDrive(drive: drive, recoveryPhrase: first ? state.keptPhrase : nil)
+        }
+    }
+
+    func recover(phrase: String) async throws -> DriveList {
+        try state.withLock { state in
+            state.recoveries += 1
+            let words = phrase.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
+            guard words.count == 24 else {
+                throw ClientError.RecoveryPhraseInvalid(
+                    detail: "it has \(words.count) words, but a Recovery Phrase has 24")
+            }
+            guard !state.accountDrives.isEmpty else { throw ClientError.NothingToRecover }
+            guard words.joined(separator: " ") == state.accountPhrase else {
+                throw ClientError.RecoveryPhraseOpensNoDrives
+            }
+            state.keptPhrase = state.accountPhrase
+            let list = DriveList(drives: state.accountDrives, unopened: 0)
+            state.drives = .success(list)
+            return list
+        }
+    }
+
+    func recoveryPhrase() async throws -> String? {
+        state.withLock { state in
+            state.phraseReads += 1
+            return state.keptPhrase
+        }
     }
 
     func mount(driveId: String) async throws {
@@ -236,6 +326,17 @@ final class MemoryToggles: MountToggles {
 
     init(_ driveIDs: Set<String> = []) {
         self.driveIDs = driveIDs
+    }
+}
+
+/// Onboarding progress kept in memory, as it would be in the user defaults between
+/// launches.
+@MainActor
+final class MemoryOnboarding: OnboardingProgressStore {
+    var progress: OnboardingProgress?
+
+    init(_ progress: OnboardingProgress? = nil) {
+        self.progress = progress
     }
 }
 

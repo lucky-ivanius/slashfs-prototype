@@ -23,4 +23,8 @@ public enum MenuAction: Equatable, Sendable {
     case openInFinder(String)
     /// Mounts the Drive with this ID, or unmounts it, and remembers that.
     case setMounted(String, Bool)
+    /// Asks for a name and makes a Drive.
+    case newDrive
+    /// Shows the setup window.
+    case showOnboarding
 }

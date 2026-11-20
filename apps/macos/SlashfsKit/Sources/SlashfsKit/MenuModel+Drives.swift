@@ -161,7 +161,7 @@ extension MenuModel {
         }
     }
 
-    private func apply(_ reports: [MountReport]) {
+    func apply(_ reports: [MountReport]) {
         let earlier = mounts
         mounts = Dictionary(reports.map { ($0.driveId, $0) }, uniquingKeysWith: { _, last in last })
         guard case .signedIn = signIn, !isUnmountingAll else { return }
@@ -171,9 +171,11 @@ extension MenuModel {
                 remember(report.driveId, on: false)
             }
         }
+        openMountedDrives()
+        checkSetUpDrivesOpened()
     }
 
-    private func remember(_ id: String, on: Bool) {
+    func remember(_ id: String, on: Bool) {
         if on {
             toggledOn.insert(id)
         } else {
@@ -182,7 +184,7 @@ extension MenuModel {
         toggles?.driveIDs = toggledOn
     }
 
-    private func name(of id: String) -> String {
+    func name(of id: String) -> String {
         guard case .listed(let list) = drives, let drive = list.drives.first(where: { $0.id == id })
         else { return String(localized: "the Drive") }
         return drive.name
@@ -259,7 +261,7 @@ extension MenuModel {
     }
 
     /// Why Drive `id` didn't mount, if it didn't.
-    private func failure(of id: String) -> String? {
+    func failure(of id: String) -> String? {
         if let failure = mountFailures[id] { return failure }
         if case .failed(let detail) = mounts[id]?.state { return detail }
         return nil

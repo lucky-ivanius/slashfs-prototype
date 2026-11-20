@@ -9,15 +9,20 @@
 //! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key
 //!   and returns its Recovery Phrase to show the user.
 //! - [`recover`] puts the Master Key back on a device from the Recovery Phrase, which is
-//!   how a second Mac gets the user's Drives (SPEC §5.6).
+//!   how a second Mac gets the user's Drives (SPEC §5.6). [`recovery_phrase`] reads the
+//!   phrase back, for an app that shows it while setting up.
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
 //!   Drive on the account.
 //! - [`DriveLease`] holds a Drive's Writer Lease for one mount, and moves the Head as its
 //!   holder.
+//!
+//! The failures a front end words itself come as a [`DriveError`] inside the
+//! [`anyhow::Error`]; a phrase that isn't a Recovery Phrase at all is
+//! [`slashfs_core::Error::RecoveryPhrase`].
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail};
 use slashfs_core::crypto::MasterKey;
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
@@ -258,29 +263,90 @@ impl std::fmt::Debug for Initialized {
     }
 }
 
+/// Why making or recovering a Drive failed, for a front end to tell apart. The CLI shows
+/// its message as it is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DriveError {
+    /// The name can't be a Drive's name.
+    #[error("{name:?} can't be a Drive name: {problem}")]
+    InvalidName {
+        /// The name the user gave.
+        name: String,
+        /// What is wrong with it.
+        problem: NameProblem,
+    },
+    /// The user already has a Drive with this name.
+    #[error("you already have a Drive named {0:?}")]
+    NameTaken(String),
+    /// The account has Drives this Mac's Master Key, or lack of one, does not open: the
+    /// user must enter their Recovery Phrase first.
+    #[error("{why}; run `slashfs recover` and enter your Recovery Phrase")]
+    NeedsRecoveryPhrase {
+        /// Why, in English, for the CLI.
+        why: String,
+    },
+    /// The account has no Drives, so a Recovery Phrase has nothing to open.
+    #[error(
+        "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
+         to set slashfs up"
+    )]
+    NothingToRecover,
+    /// The Recovery Phrase is valid but opens none of the account's Drives, so it belongs to
+    /// another Master Key. Nothing was saved.
+    #[error("this Recovery Phrase does not open any of your Drives; check each word and try again")]
+    PhraseOpensNoDrives,
+}
+
+/// What is wrong with a Drive name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NameProblem {
+    /// It has no characters.
+    #[error("it is empty")]
+    Empty,
+    /// It is longer than 64 characters.
+    #[error("it is longer than {MAX_NAME_CHARS} characters")]
+    TooLong,
+    /// It has a `/`, which can't be in a folder name.
+    #[error("it has a `/` in it")]
+    Slash,
+    /// It starts with `.`, which would hide its folder.
+    #[error("it starts with `.`")]
+    LeadingDot,
+    /// It starts or ends with a space.
+    #[error("it starts or ends with a space")]
+    EdgeSpace,
+    /// It has a control character, such as a tab.
+    #[error("it has a control character in it")]
+    ControlCharacter,
+}
+
 /// Checks a name can be a Drive's name. It becomes a folder name under `~/slashfs`.
 ///
 /// # Errors
 ///
-/// Returns an error saying what is wrong with the name.
+/// Returns a [`DriveError::InvalidName`] saying what is wrong with the name.
 pub fn check_name(name: &str) -> Result<()> {
     let problem = if name.is_empty() {
-        Some("it is empty".to_string())
+        Some(NameProblem::Empty)
     } else if name.chars().count() > MAX_NAME_CHARS {
-        Some(format!("it is longer than {MAX_NAME_CHARS} characters"))
+        Some(NameProblem::TooLong)
     } else if name.contains('/') {
-        Some("it has a `/` in it".to_string())
+        Some(NameProblem::Slash)
     } else if name.starts_with('.') {
-        Some("it starts with `.`".to_string())
+        Some(NameProblem::LeadingDot)
     } else if name.trim() != name {
-        Some("it starts or ends with a space".to_string())
+        Some(NameProblem::EdgeSpace)
     } else if name.chars().any(char::is_control) {
-        Some("it has a control character in it".to_string())
+        Some(NameProblem::ControlCharacter)
     } else {
         None
     };
     match problem {
-        Some(problem) => bail!("{name:?} can't be a Drive name: {problem}"),
+        Some(problem) => Err(DriveError::InvalidName {
+            name: name.to_string(),
+            problem,
+        }
+        .into()),
         None => Ok(()),
     }
 }
@@ -316,9 +382,12 @@ impl Unlocked {
     }
 }
 
-/// Tells the user to run `slashfs recover`, for `why`.
+/// Tells the user to enter their Recovery Phrase, for `why`.
 fn run_recover(why: &str) -> anyhow::Error {
-    anyhow!("{why}; run `slashfs recover` and enter your Recovery Phrase")
+    DriveError::NeedsRecoveryPhrase {
+        why: why.to_string(),
+    }
+    .into()
 }
 
 /// Sets slashfs up on this Mac if needed, and makes a Drive called `name`.
@@ -355,10 +424,9 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
             "the Master Key on this Mac does not open your account's Drives",
         ));
     }
-    ensure!(
-        !unlocked.drives.iter().any(|d| d.name == name),
-        "you already have a Drive named {name:?}"
-    );
+    if unlocked.drives.iter().any(|d| d.name == name) {
+        return Err(DriveError::NameTaken(name.to_string()).into());
+    }
 
     let drive = Drive::generate();
     let wrapped = master.wrap(&drive.id, &drive.key, name)?;
@@ -376,31 +444,45 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
 }
 
 /// Puts the Master Key the Recovery Phrase spells on this Mac, once it is shown to open
-/// at least one of the account's Drives. Returns the names of the Drives it opens.
+/// at least one of the account's Drives. Returns the Drives it opens.
 ///
 /// # Errors
 ///
-/// Returns an error if the phrase is not a valid Recovery Phrase, the account has no
-/// Drives, or the phrase opens none of them. Nothing is saved then.
+/// Returns [`slashfs_core::Error::RecoveryPhrase`] if the phrase is not a valid Recovery
+/// Phrase, [`DriveError::NothingToRecover`] if the account has no Drives, and
+/// [`DriveError::PhraseOpensNoDrives`] if the phrase opens none of them. Nothing is saved
+/// then.
 pub fn recover(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
     phrase: &str,
-) -> Result<Vec<String>> {
+) -> Result<DriveList> {
     let master = MasterKey::from_recovery_phrase(phrase)?;
     let DriveListing { user_id, drives } = directory.list()?;
-    ensure!(
-        !drives.is_empty(),
-        "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
-         to set slashfs up"
-    );
-    let unlocked = Unlocked::new(&master, drives);
-    ensure!(
-        !unlocked.drives.is_empty(),
-        "this Recovery Phrase does not open any of your Drives; check each word and try again"
-    );
+    if drives.is_empty() {
+        return Err(DriveError::NothingToRecover.into());
+    }
+    let Unlocked { drives, unopened } = Unlocked::new(&master, drives);
+    if drives.is_empty() {
+        return Err(DriveError::PhraseOpensNoDrives.into());
+    }
     keys.save(&user_id, &master)?;
-    Ok(unlocked.names())
+    Ok(DriveList { drives, unopened })
+}
+
+/// The Recovery Phrase of the Master Key this Mac keeps for the signed-in account, if it
+/// keeps one. An app that sets slashfs up shows it until the user has written it down,
+/// even across a relaunch, and never after.
+///
+/// # Errors
+///
+/// Returns an error if the Relayer or the secret store fails.
+pub fn recovery_phrase(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+) -> Result<Option<String>> {
+    let DriveListing { user_id, .. } = directory.list()?;
+    Ok(keys.load(&user_id)?.map(|master| master.recovery_phrase()))
 }
 
 /// The user's Drive called `name`, with its Drive Key and Head.

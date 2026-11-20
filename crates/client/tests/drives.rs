@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use slashfs_client::drives::{check_name, init, list, open, open_by_id, recover};
+use slashfs_client::drives::{
+    DriveError, NameProblem, check_name, init, list, open, open_by_id, recover, recovery_phrase,
+};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::testing::{FakeDirectory, MemorySecrets, TEST_USER};
 use slashfs_core::Head;
@@ -287,9 +289,10 @@ fn after_the_stored_master_key_is_deleted_the_recovery_phrase_gives_access_again
     let err = message(open(&directory, &keys, "Drive"));
     assert!(err.contains("slashfs recover"), "{err}");
 
-    let opened_names = recover(&directory, &keys, &made.recovery_phrase.unwrap()).unwrap();
+    let recovered = recover(&directory, &keys, &made.recovery_phrase.unwrap()).unwrap();
 
-    assert_eq!(opened_names, vec!["Drive".to_string()]);
+    let names: Vec<_> = recovered.drives.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["Drive"]);
     let opened = open(&directory, &keys, "Drive").unwrap();
     assert_eq!(opened.drive.key.to_bytes(), made.drive.drive.key.to_bytes());
     assert_eq!(opened.head, Some(head(7)));
@@ -329,4 +332,124 @@ fn recovering_an_account_with_no_drives_says_to_run_init() {
     let err = message(recover(&FakeDirectory::default(), &new_mac(), &phrase));
 
     assert!(err.contains("slashfs init"), "{err}");
+}
+
+// The app tells these failures apart by their `DriveError`, and words them itself.
+
+fn drive_error(result: Result<impl std::fmt::Debug>) -> DriveError {
+    result
+        .unwrap_err()
+        .downcast::<DriveError>()
+        .expect("the error is a DriveError")
+}
+
+#[test]
+fn the_recovery_phrase_of_the_master_key_this_mac_keeps_reads_back_until_it_is_deleted() {
+    let secrets = Arc::new(MemorySecrets::default());
+    let (directory, keys) = (FakeDirectory::default(), secrets.master_keys());
+    let made = init(&directory, &keys, "Drive").unwrap();
+
+    let phrase = recovery_phrase(&directory, &keys).unwrap();
+
+    assert_eq!(phrase, made.recovery_phrase);
+    secrets.clear();
+    assert_eq!(recovery_phrase(&directory, &keys).unwrap(), None);
+}
+
+#[test]
+fn recover_gives_the_drives_the_phrase_opens_with_their_ids() {
+    let directory = FakeDirectory::default();
+    let first_mac = new_mac();
+    let made = init(&directory, &first_mac, "Drive").unwrap();
+    let photos = init(&directory, &first_mac, "Photos").unwrap();
+
+    let recovered = recover(&directory, &new_mac(), &made.recovery_phrase.unwrap()).unwrap();
+
+    let mut ids: Vec<_> = recovered
+        .drives
+        .iter()
+        .map(|d| (d.name.clone(), d.drive.id))
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            ("Drive".to_string(), made.drive.drive.id),
+            ("Photos".to_string(), photos.drive.drive.id),
+        ]
+    );
+    assert_eq!(recovered.unopened, 0);
+}
+
+#[test]
+fn a_phrase_that_opens_none_of_the_drives_is_its_own_error() {
+    let directory = FakeDirectory::default();
+    init(&directory, &new_mac(), "Drive").unwrap();
+
+    let error = drive_error(recover(
+        &directory,
+        &new_mac(),
+        &MasterKey::generate().recovery_phrase(),
+    ));
+
+    assert!(
+        matches!(error, DriveError::PhraseOpensNoDrives),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn recovering_an_account_with_no_drives_is_its_own_error() {
+    let error = drive_error(recover(
+        &FakeDirectory::default(),
+        &new_mac(),
+        &MasterKey::generate().recovery_phrase(),
+    ));
+
+    assert!(matches!(error, DriveError::NothingToRecover), "{error:?}");
+}
+
+#[test]
+fn making_a_drive_on_a_mac_that_needs_the_phrase_is_its_own_error() {
+    let directory = FakeDirectory::default();
+    init(&directory, &new_mac(), "Drive").unwrap();
+
+    let error = drive_error(init(&directory, &new_mac(), "Photos"));
+
+    assert!(
+        matches!(error, DriveError::NeedsRecoveryPhrase { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_taken_name_is_its_own_error() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    init(&directory, &keys, "Drive").unwrap();
+
+    let error = drive_error(init(&directory, &keys, "Drive"));
+
+    assert!(
+        matches!(error, DriveError::NameTaken(ref name) if name == "Drive"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn each_reason_a_name_is_refused_is_its_own_problem() {
+    let too_long = "x".repeat(65);
+    for (bad, expected) in [
+        ("", NameProblem::Empty),
+        (too_long.as_str(), NameProblem::TooLong),
+        ("a/b", NameProblem::Slash),
+        (".hidden", NameProblem::LeadingDot),
+        (" padded", NameProblem::EdgeSpace),
+        ("tab\there", NameProblem::ControlCharacter),
+    ] {
+        let error = drive_error(check_name(bad));
+        assert!(
+            matches!(error, DriveError::InvalidName { problem, .. } if problem == expected),
+            "{bad:?}: {error:?}"
+        );
+    }
 }

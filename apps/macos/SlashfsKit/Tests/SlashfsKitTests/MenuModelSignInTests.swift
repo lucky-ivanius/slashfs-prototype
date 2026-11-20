@@ -8,7 +8,7 @@ struct MenuModelSignInTests {
     let opened = OpenedPages()
 
     func model(client: FakeClient? = nil) -> MenuModel {
-        MenuModel(client: client ?? self.client, toggles: MemoryToggles(), openURL: opened.open)
+        MenuModel(client: client ?? self.client, toggles: MemoryToggles(), progress: MemoryOnboarding(), openURL: opened.open)
     }
 
     @Test func aMacNobodyIsSignedInToOffersSignIn() async {
@@ -27,7 +27,8 @@ struct MenuModelSignInTests {
 
         #expect(
             model.menu == [
-                .label("All changes uploaded"), .divider, .label("No Drives yet"), .divider,
+                .label("All changes uploaded"), .divider,
+                .button("Continue Setup…", .showOnboarding), .label("No Drives yet"), .divider,
                 .label("Ada Lovelace"), .button("Sign Out", .signOut),
             ])
     }

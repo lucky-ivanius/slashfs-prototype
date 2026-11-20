@@ -19,7 +19,7 @@ struct MenuModelDrivesTests {
 
     func model(toggles: MemoryToggles? = nil) -> MenuModel {
         MenuModel(
-            client: client, toggles: toggles ?? self.toggles,
+            client: client, toggles: toggles ?? self.toggles, progress: MemoryOnboarding(),
             format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
             openURL: opened.open)
     }
@@ -59,6 +59,7 @@ struct MenuModelDrivesTests {
                         .label("Open in Finder"),
                         .toggle("Mounted", isOn: false, .setMounted("work", true)),
                     ]),
+                .button("New Drive…", .newDrive),
                 .divider,
                 .label("Ada Lovelace"),
                 .button("Sign Out", .signOut),
@@ -127,7 +128,7 @@ struct MenuModelDrivesTests {
         let relaunched = FakeClient(account: Account(name: "Ada Lovelace"))
         relaunched.have([Self.work, Self.photos])
 
-        await MenuModel(client: relaunched, toggles: kept, openURL: { _ in }).start()
+        await MenuModel(client: relaunched, toggles: kept, progress: MemoryOnboarding(), openURL: { _ in }).start()
 
         #expect(relaunched.mounts == ["work"])
     }
@@ -322,7 +323,7 @@ struct MenuModelDrivesTests {
         let client = FakeClient()
         client.have([Self.work])
         let model = MenuModel(
-            client: client, toggles: MemoryToggles(["work"]), format: .current,
+            client: client, toggles: MemoryToggles(["work"]), progress: MemoryOnboarding(), format: .current,
             openURL: { _ in })
         await model.start()
 

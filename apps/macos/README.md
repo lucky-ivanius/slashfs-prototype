@@ -53,6 +53,20 @@ copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`, set your team I
 `xcodegen generate` again. Xcode makes the provisioning profile the keychain access group
 needs.
 
+At a launch that needs it, the app opens its setup window: sign in, then "Create a Drive" (a
+first Mac) or "Enter Recovery Phrase" (another Mac). Create names the first Drive, shows its
+24-word Recovery Phrase, and asks for 3 of its words, picked at random, before going on.
+Recover takes the phrase, and a wrong one keeps nothing; the right one lists the account's
+Drives to pick. Both paths then explain the macOS network-volume prompt, mount the Drives and
+open them in Finder. The app keeps the step in its user defaults, with Drive IDs but never a
+name or a word of the phrase, so a relaunch resumes there; the phrase itself is read back
+from the Keychain only while setup shows it. While it shows the phrase, the window is left
+out of screenshots and screen sharing. Until setup is over, the menu has "Continue Setup…".
+
+The setup window and the "New Drive…" window take slashfs.com's look (DESIGN.md in the
+slashfs-website repo): a dark ground, hairlines, and one lime button per screen. The menu
+stays a native menu.
+
 The menu shows "Sign In…". It opens Clerk's sign-in page in your default browser and shows
 "Finish signing in in your browser…" with Cancel until you finish, then your account's name
 with Sign Out. Sign Out deletes the session from the Keychain.
@@ -67,6 +81,7 @@ and "All changes uploaded · 10:41" otherwise; the menu bar icon has a dot while
 Under it is every Drive on the account, with its state, and a submenu with "Open in Finder"
 and the "Mounted" toggle. Drives mount at `~/slashfs/<Drive name>`. The app keeps the IDs of
 the Drives toggled on in its user defaults, never their names, and mounts them at every
-launch. Ejecting a Drive in Finder toggles it off. Quit and Sign Out unmount every Drive and
+launch. Ejecting a Drive in Finder toggles it off. "New Drive…", under the Drives, asks
+for a name and makes a Drive that starts toggled on and opens in Finder once it is mounted. Quit and Sign Out unmount every Drive and
 wait until each has uploaded what it had left; until a window shows that wait, the menu
 says "Quitting once everything is uploaded…".
