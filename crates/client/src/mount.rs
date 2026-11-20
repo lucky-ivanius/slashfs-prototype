@@ -50,7 +50,7 @@ use slashfs_core::view::{DriveView, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, HeadStore, Status, Storage};
 
 pub use adapter::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
-pub use mounts::{MountReport, MountWatch, Mounts};
+pub use mounts::{MountReport, MountWatch, Mounts, NotReadOnly, TakeOverState};
 pub use status::{DriveStatus, LastCommit, MountState, ReadOnlyReason, TakeOverPhase};
 
 use crate::drives::{DriveDirectory, DriveLease, NamedDrive};

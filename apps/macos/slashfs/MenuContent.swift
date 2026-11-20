@@ -35,6 +35,10 @@ struct MenuContent: View {
             model.openInFinder(id)
         case .setMounted(let id, let on):
             Task { await model.setMounted(id, on) }
+        case .makeWritable(let id):
+            Task { await model.makeWritable(id) }
+        case .cancelMakingWritable(let id):
+            model.cancelMakingWritable(id)
         case .newDrive:
             openWindow.inFront(id: NewDriveView.windowID)
         case .showOnboarding:
