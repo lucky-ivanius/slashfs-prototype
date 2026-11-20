@@ -28,7 +28,7 @@ targets:
     dependencies:
       - package: SlashfsKit
     configFiles:
-      # Each sets the developer's signing team from Config/Local.xcconfig, if it exists.
+      # How each configuration is signed; Config/Local.xcconfig, if it exists, adds a team.
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
     settings:
@@ -40,11 +40,8 @@ targets:
         INFOPLIST_KEY_LSUIElement: YES
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
-        # The data protection keychain needs the app's own access group, which needs a
-        # provisioning profile, so the app is signed with a team. CI builds it unsigned.
-        CODE_SIGN_STYLE: Automatic
-        CODE_SIGN_ENTITLEMENTS: slashfs/slashfs.entitlements
         ENABLE_HARDENED_RUNTIME: YES
+        # Signing is set in Config/, so that Config/Local.xcconfig can change it.
       configs:
         # The network is fixed per build (ADR-0013): Debug is Galileo, Release mainnet.
         Debug:

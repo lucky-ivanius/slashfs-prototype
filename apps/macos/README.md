@@ -8,6 +8,11 @@ The app keeps its sign-in session in the data protection keychain, under its own
 group and services named after its bundle ID. The CLI keeps its session in the legacy
 keychain, so the two never share a sign-in or prompt for each other's items.
 
+A Debug build signed without a team has no access group, which the data protection keychain
+needs. It keeps its session in the login keychain instead, still under its own services, so
+local development needs no Apple Developer Program membership. Release builds always need
+the data protection keychain.
+
 | Path | What it is |
 | :-- | :-- |
 | `project.yml` | The XcodeGen spec. The generated `slashfs.xcodeproj` is not committed. |
@@ -31,12 +36,22 @@ Run `scripts/build-rust.sh` again after every Rust change, so the app runs the c
 
 ## Run it
 
-The data protection keychain refuses an app that isn't signed with a team, so an unsigned
-build starts but only says it couldn't start. To sign in:
+```sh
+scripts/build-rust.sh
+xcodegen generate
+xcodebuild -scheme slashfs -configuration Debug -destination 'platform=macOS,arch=arm64' -derivedDataPath build build
+open build/Build/Products/Debug/slashfs.app
+```
 
-1. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your team ID.
-2. Run `xcodegen generate`, open `slashfs.xcodeproj`, and run the `slashfs` scheme. Xcode
-   makes the development provisioning profile the keychain access group needs.
+Or open `slashfs.xcodeproj` and run the `slashfs` scheme. Either way the Debug build is
+signed ad hoc and keeps its session in the login keychain. After a rebuild, macOS may ask
+for your login password the first time the new build reads the session, because the item
+trusts the build that made it; choose Always Allow.
+
+To use the data protection keychain as Release does, sign with your Apple Developer team:
+copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`, set your team ID, and run
+`xcodegen generate` again. Xcode makes the provisioning profile the keychain access group
+needs.
 
 The menu shows "Sign In…". It opens Clerk's sign-in page in your default browser and shows
 "Finish signing in in your browser…" with Cancel until you finish, then your account's name

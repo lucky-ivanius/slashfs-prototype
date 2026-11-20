@@ -48,7 +48,7 @@ xcodegen generate
 xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64' -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
 ```
 
-`scripts/build-rust.sh` rebuilds the XCFramework and the Swift bindings; run it after every Rust change. To run the app and sign in, sign it with your team (see `Config/Local.xcconfig.example`): the data protection keychain refuses an unsigned build.
+`scripts/build-rust.sh` rebuilds the XCFramework and the Swift bindings; run it after every Rust change. Debug builds are signed ad hoc and keep their session in the login keychain, so running the app needs no Apple Developer team. `Config/Local.xcconfig` (see `Local.xcconfig.example`) signs it with a team, for the data protection keychain that Release builds require.
 
 ## Relayer conventions
 

@@ -1,2 +1,12 @@
-// The Debug build's settings beyond project.yml: the developer's own signing team.
+// How the Debug build is signed.
+//
+// With no team, it is signed ad hoc with no entitlements, so it runs with no Apple Developer
+// Program membership. It then has no keychain access group, and keeps its session in the
+// login keychain instead of the data protection keychain, under its own item names.
+// Config/Local.xcconfig, which git ignores, can sign it with a team instead; see
+// Local.xcconfig.example.
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_ENTITLEMENTS =
+
 #include? "Local.xcconfig"

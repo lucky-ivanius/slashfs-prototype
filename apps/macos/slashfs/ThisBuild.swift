@@ -30,15 +30,19 @@ enum ThisBuild {
     }
 
     /// The Client's setup: this build's network, and its own keychain access group, from
-    /// its entitlements.
+    /// its entitlements. A Debug build signed ad hoc has none, so the Client keeps its
+    /// session in the login keychain; a Release build must have one.
     static func clientConfig() throws -> ClientConfig {
         guard let bundleID = Bundle.main.bundleIdentifier else {
             throw ClientError.Failed(detail: "the app has no bundle ID")
         }
-        guard let accessGroup = keychainAccessGroup() else {
-            throw ClientError.Failed(
-                detail: "this build has no keychain access group: sign it with a team")
-        }
+        let accessGroup = keychainAccessGroup()
+        #if !DEBUG
+            guard accessGroup != nil else {
+                throw ClientError.Failed(
+                    detail: "this build has no keychain access group: sign it with a team")
+            }
+        #endif
         return ClientConfig(
             network: network, keychainAccessGroup: accessGroup,
             keychainServicePrefix: bundleID)

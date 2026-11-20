@@ -11,7 +11,7 @@
 //! sign-in runs at a time.
 //!
 //! The API carries no macOS types, though the secret store behind it is the macOS data
-//! protection keychain. It has no tests of its own: `slashfs-client`'s tests cover what it
+//! protection keychain, or for an ad hoc Debug build the login keychain. It has no tests of its own: `slashfs-client`'s tests cover what it
 //! wraps, and the app's tests cover the Swift side.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,8 +50,9 @@ impl From<Network> for slashfs_client::Network {
 pub struct ClientConfig {
     /// The network this build works on.
     pub network: Network,
-    /// The keychain access group the app's secrets are kept in, from its entitlements.
-    pub keychain_access_group: String,
+    /// The keychain access group the app's secrets are kept in, from its entitlements. A
+    /// Debug build signed ad hoc has none, and keeps them in the login keychain instead.
+    pub keychain_access_group: Option<String>,
     /// What the app's Keychain services start with: its bundle ID.
     pub keychain_service_prefix: String,
 }
@@ -281,7 +282,7 @@ impl Client {
 
 #[cfg(target_os = "macos")]
 fn secret_store(config: ClientConfig) -> Result<Arc<dyn SecretStore>, ClientError> {
-    Ok(Arc::new(keychain::DataProtectionKeychain::new(
+    Ok(Arc::new(keychain::AppKeychain::new(
         config.keychain_access_group,
         config.keychain_service_prefix,
     )))

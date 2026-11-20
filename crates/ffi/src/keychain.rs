@@ -5,6 +5,12 @@
 //! and Release builds keep theirs apart as well as in separate access groups. The CLI keeps
 //! its secrets in the legacy keychain, which a data protection keychain query never reads,
 //! so the two front ends never share a sign-in or prompt for each other's items.
+//!
+//! A Debug build signed ad hoc, with no team, has no access group, and the data protection
+//! keychain refuses it. It keeps its secrets in the login keychain instead, under the same
+//! services. Those still differ from the CLI's, so neither front end reads the other's
+//! items, but macOS may ask for the login password after each rebuild, since the item trusts
+//! the build that made it.
 
 use anyhow::{Result, anyhow};
 use security_framework::passwords::{
@@ -16,17 +22,18 @@ use slashfs_client::{SecretKind, SecretStore};
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
-/// The data protection keychain, as one app's access group sees it.
+/// The app's keychain items.
 #[derive(Debug, Clone)]
-pub(crate) struct DataProtectionKeychain {
-    access_group: String,
+pub(crate) struct AppKeychain {
+    access_group: Option<String>,
     service_prefix: String,
 }
 
-impl DataProtectionKeychain {
-    /// The items of `access_group` whose services start with `service_prefix`, such as the
-    /// app's bundle ID.
-    pub(crate) fn new(access_group: String, service_prefix: String) -> Self {
+impl AppKeychain {
+    /// The items whose services start with `service_prefix`, such as the app's bundle ID: in
+    /// the data protection keychain under `access_group`, or with none, in the login
+    /// keychain.
+    pub(crate) fn new(access_group: Option<String>, service_prefix: String) -> Self {
         Self {
             access_group,
             service_prefix,
@@ -41,8 +48,10 @@ impl DataProtectionKeychain {
         };
         let service = format!("{}.{name}", self.service_prefix);
         let mut options = PasswordOptions::new_generic_password(&service, account);
-        options.use_protected_keychain();
-        options.set_access_group(&self.access_group);
+        if let Some(access_group) = &self.access_group {
+            options.use_protected_keychain();
+            options.set_access_group(access_group);
+        }
         options
     }
 }
@@ -56,7 +65,7 @@ fn description(kind: SecretKind) -> &'static str {
     }
 }
 
-impl SecretStore for DataProtectionKeychain {
+impl SecretStore for AppKeychain {
     fn load(&self, kind: SecretKind, account: &str) -> Result<Option<Vec<u8>>> {
         match generic_password(self.options(kind, account)) {
             Ok(secret) => Ok(Some(secret)),
