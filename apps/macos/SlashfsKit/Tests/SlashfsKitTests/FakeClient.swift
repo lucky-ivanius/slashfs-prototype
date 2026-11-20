@@ -12,6 +12,12 @@ final class FakeClient: SlashfsClient, Sendable {
         var signOut: Result<Void, ClientError> = .success(())
         /// The `finishSignIn()` waiting for the browser.
         var waiting: CheckedContinuation<Account, any Error>?
+        /// Whether `beginSignIn()` waits for `letSignInBegin()`.
+        var holdsBeginning = false
+        var beginning: CheckedContinuation<Void, Never>?
+        /// Whether a begun sign-in is listening: from `beginSignIn()` until it finishes or
+        /// is cancelled.
+        var isListening = false
         var cancels = 0
         var signOuts = 0
     }
@@ -38,18 +44,34 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.signOut = .failure(error) }
     }
 
+    /// Makes `beginSignIn()` wait until `letSignInBegin()`.
+    func holdBeginningSignIn() {
+        state.withLock { $0.holdsBeginning = true }
+    }
+
+    func letSignInBegin() {
+        let beginning = state.withLock { state in
+            defer { state.beginning = nil }
+            return state.beginning
+        }
+        beginning?.resume()
+    }
+
     /// The browser comes back to the waiting sign-in with `outcome`.
     func browserComesBack(with outcome: Result<Account, ClientError>) {
         let waiting = state.withLock { state in
             defer { state.waiting = nil }
             return state.waiting
         }
+        state.withLock { $0.isListening = false }
         waiting?.resume(with: outcome.mapError { $0 })
     }
 
     // MARK: What the test reads
 
     var isWaitingForBrowser: Bool { state.withLock { $0.waiting != nil } }
+    var isBeginningSignIn: Bool { state.withLock { $0.beginning != nil } }
+    var isListening: Bool { state.withLock { $0.isListening } }
     var cancels: Int { state.withLock { $0.cancels } }
     var signOuts: Int { state.withLock { $0.signOuts } }
 
@@ -60,7 +82,14 @@ final class FakeClient: SlashfsClient, Sendable {
     }
 
     func beginSignIn() async throws -> String {
-        try state.withLock { $0.signInPage }.get()
+        if state.withLock({ $0.holdsBeginning }) {
+            await withCheckedContinuation { continuation in
+                state.withLock { $0.beginning = continuation }
+            }
+        }
+        let page = try state.withLock { $0.signInPage }.get()
+        state.withLock { $0.isListening = true }
+        return page
     }
 
     func finishSignIn() async throws -> Account {
@@ -72,6 +101,7 @@ final class FakeClient: SlashfsClient, Sendable {
     func cancelSignIn() {
         let waiting = state.withLock { state in
             state.cancels += 1
+            state.isListening = false
             defer { state.waiting = nil }
             return state.waiting
         }

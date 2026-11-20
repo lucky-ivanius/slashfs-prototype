@@ -55,7 +55,14 @@ public final class MenuModel {
         problem = nil
         do {
             let page = try await client.beginSignIn()
-            guard attempt == attempts else { return }
+            guard attempt == attempts else {
+                // Cancelled while it began, so the Client didn't have it to stop yet. A newer
+                // sign-in that is waiting replaced it in the Client already.
+                if signIn != .waitingForBrowser {
+                    client.cancelSignIn()
+                }
+                return
+            }
             guard let url = URL(string: page), url.scheme == "https" || url.scheme == "http"
             else {
                 client.cancelSignIn()

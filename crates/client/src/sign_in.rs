@@ -258,7 +258,7 @@ impl SignIn {
             }
             if param("state") != Some(state.as_str()) {
                 return Err(anyhow!(
-                    "the sign-in redirect does not belong to this login; run `slashfs login` again"
+                    "the sign-in redirect does not belong to this sign-in; sign in again"
                 )
                 .into());
             }

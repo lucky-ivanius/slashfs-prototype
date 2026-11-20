@@ -70,7 +70,9 @@ impl From<sign_in::Account> for Account {
     }
 }
 
-/// Why a call failed. The detail strings are for diagnosis, not for the menu.
+/// Why a call failed. The cases a UI words itself; the detail strings are English for
+/// diagnosis, which the app shows only under its own heading for a failure it has no words
+/// for.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ClientError {
     /// The sign-in was cancelled, or none had begun.
@@ -114,7 +116,7 @@ impl From<SignInError> for ClientError {
 }
 
 /// A sign-in that has begun.
-struct Pending {
+struct BegunSignIn {
     /// Tells this sign-in from a later one.
     id: u64,
     stage: Stage,
@@ -127,7 +129,7 @@ enum Stage {
     Waiting(CancelSignIn),
 }
 
-impl Pending {
+impl BegunSignIn {
     /// Stops the sign-in: a begun one stops listening at once, a waiting one within a
     /// moment.
     fn cancel(self) {
@@ -143,8 +145,8 @@ impl Pending {
 pub struct Client {
     app: ClerkApp,
     secrets: Arc<dyn SecretStore>,
-    sign_in: Mutex<Option<Pending>>,
-    sign_ins: AtomicU64,
+    sign_in: Mutex<Option<BegunSignIn>>,
+    next_sign_in_id: AtomicU64,
 }
 
 impl std::fmt::Debug for Client {
@@ -171,7 +173,7 @@ impl Client {
             app: services.clerk,
             secrets: secret_store(config)?,
             sign_in: Mutex::default(),
-            sign_ins: AtomicU64::default(),
+            next_sign_in_id: AtomicU64::default(),
         }))
     }
 
@@ -196,8 +198,8 @@ impl Client {
     pub async fn begin_sign_in(&self) -> Result<String, ClientError> {
         let sign_in = SignIn::start(&self.app)?;
         let url = sign_in.url().to_owned();
-        let id = self.sign_ins.fetch_add(1, Ordering::Relaxed);
-        let earlier = self.pending().replace(Pending {
+        let id = self.next_sign_in_id.fetch_add(1, Ordering::Relaxed);
+        let earlier = self.begun().replace(BegunSignIn {
             id,
             stage: Stage::Begun(sign_in),
         });
@@ -218,20 +220,20 @@ impl Client {
     /// [`ClientError::Failed`] for anything else.
     pub async fn finish_sign_in(&self) -> Result<Account, ClientError> {
         let (id, sign_in) = {
-            let mut pending = self.pending();
-            match pending.take() {
-                Some(Pending {
+            let mut begun = self.begun();
+            match begun.take() {
+                Some(BegunSignIn {
                     id,
                     stage: Stage::Begun(sign_in),
                 }) => {
-                    *pending = Some(Pending {
+                    *begun = Some(BegunSignIn {
                         id,
                         stage: Stage::Waiting(sign_in.canceller()),
                     });
                     (id, sign_in)
                 }
                 other => {
-                    *pending = other;
+                    *begun = other;
                     return Err(ClientError::SignInCancelled);
                 }
             }
@@ -239,9 +241,9 @@ impl Client {
         let secrets = Arc::clone(&self.secrets);
         let finished = on_thread(move || sign_in.finish(secrets.as_ref())).await;
         {
-            let mut pending = self.pending();
-            if pending.as_ref().is_some_and(|p| p.id == id) {
-                *pending = None;
+            let mut begun = self.begun();
+            if begun.as_ref().is_some_and(|b| b.id == id) {
+                *begun = None;
             }
         }
         Ok(finished??.into())
@@ -250,9 +252,9 @@ impl Client {
     /// Stops the sign-in that has begun, if any. Its [`Client::finish_sign_in`] returns
     /// [`ClientError::SignInCancelled`].
     pub fn cancel_sign_in(&self) {
-        let pending = self.pending().take();
-        if let Some(pending) = pending {
-            pending.cancel();
+        let begun = self.begun().take();
+        if let Some(begun) = begun {
+            begun.cancel();
         }
     }
 
@@ -272,7 +274,7 @@ impl Client {
 }
 
 impl Client {
-    fn pending(&self) -> MutexGuard<'_, Option<Pending>> {
+    fn begun(&self) -> MutexGuard<'_, Option<BegunSignIn>> {
         self.sign_in.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

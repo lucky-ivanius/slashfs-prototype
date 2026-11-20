@@ -81,10 +81,27 @@ extension MenuModelSignInTests {
         model.cancelSignIn()
 
         #expect(client.cancels == 1)
+        #expect(!client.isListening)
         #expect(model.menu == [.button("Sign In…", .signIn)])
         await signingIn.value
         #expect(model.signIn == .signedOut)
         #expect(model.problem == nil)
+    }
+
+    @Test func cancellingWhileTheSignInBeginsLeavesNothingListening() async throws {
+        client.holdBeginningSignIn()
+        let model = model()
+        await model.start()
+        let signingIn = Task { await model.startSignIn() }
+        try await waitUntil { client.isBeginningSignIn }
+
+        model.cancelSignIn()
+        client.letSignInBegin()
+        await signingIn.value
+
+        #expect(!client.isListening)
+        #expect(opened.urls.isEmpty)
+        #expect(model.signIn == .signedOut)
     }
 
     @Test func aSignInNobodyFinishesSaysTheInviteListMayBeWhy() async throws {
