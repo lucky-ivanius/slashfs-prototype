@@ -4,7 +4,8 @@
 //! mount of the same Drive replaces it, so a front end can still see how a mount ended. It
 //! reports every mount as a [`MountReport`], at once with [`Mounts::reports`] or whenever
 //! one changes with [`Mounts::watch`]. [`Mounts::unmount_all`] unmounts every Drive and
-//! waits until each has Committed what it had Pending, as Quit does.
+//! waits until each has Committed what it had Pending, as Quit does, unless
+//! [`Mounts::discard_all`] gives up on it ("Quit Anyway").
 //!
 //! [`Mounts::take_over`] makes a Drive mounted read-only here writable ("Make writable
 //! here", SPEC §5.6). The read-only mount keeps serving while the device holding the Writer
@@ -402,6 +403,22 @@ impl<A: MountAdapter> Mounts<A> {
                 .ended
                 .wait(entries)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Gives up on what every mount still running has Pending once it is unmounted, instead
+    /// of waiting for it to be Committed ("Quit Anyway"), as [`MountControl::discard`]
+    /// does. A [`Mounts::unmount_all`] waiting for them then returns, and each mount's
+    /// [`MountReport::failure`] says what was discarded. Call it only while unmounting
+    /// every Drive: a mount still serving discards at its unmount too.
+    pub fn discard_all(&self) {
+        let running: Vec<MountControl> = lock(&self.table.entries)
+            .values()
+            .filter(|e| e.outcome.is_none())
+            .map(|e| e.control.clone())
+            .collect();
+        for control in running {
+            control.discard();
         }
     }
 

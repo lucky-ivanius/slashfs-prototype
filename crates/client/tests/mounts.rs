@@ -3,6 +3,7 @@
 //! Relayer and an in-RAM 0G, so nothing mounts for real.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use slashfs_client::testing::{FakeDirectory, FakeMemoryPressure, FakeMounts, Mem
 use slashfs_core::CommitConfig;
 use slashfs_core::lease::LeaseConfig;
 use slashfs_core::storage::fake::FakeStorage;
+use slashfs_core::storage::{Storage, TxSeq};
 use slashfs_core::view::ReaderConfig;
 
 /// Mount timings fast enough for tests. Commits start 50 ms after the last change.
@@ -41,13 +43,43 @@ fn quick() -> Timings {
     }
 }
 
+/// The in-RAM 0G, which can be cut off.
+#[derive(Default)]
+struct Net {
+    store: FakeStorage,
+    down: AtomicBool,
+}
+
+impl Net {
+    fn go_down(&self) {
+        self.down.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Storage for Net {
+    fn commit(
+        &self,
+        drive_id: &[u8; 32],
+        packs: &[slashfs_core::pack::Pack],
+    ) -> slashfs_core::Result<Vec<TxSeq>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(slashfs_core::Error::Storage("the network is down".into()));
+        }
+        self.store.commit(drive_id, packs)
+    }
+
+    fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> slashfs_core::Result<Vec<u8>> {
+        self.store.read_range(tx_seq, offset, length)
+    }
+}
+
 /// One Mac with one account's Drives, on one Relayer and one 0G.
 struct Mac {
     mounts: Mounts<Arc<FakeMounts>>,
     table: Arc<FakeMounts>,
     directory: Arc<FakeDirectory>,
     keys: MasterKeys,
-    net: Arc<FakeStorage>,
+    net: Arc<Net>,
     home: tempfile::TempDir,
     _sockets: tempfile::TempDir,
 }
@@ -57,7 +89,7 @@ impl Mac {
         Self::on(
             Arc::new(FakeDirectory::default()),
             Arc::new(MemorySecrets::default()).master_keys(),
-            Arc::new(FakeStorage::default()),
+            Arc::new(Net::default()),
         )
     }
 
@@ -70,7 +102,7 @@ impl Mac {
         )
     }
 
-    fn on(directory: Arc<FakeDirectory>, keys: MasterKeys, net: Arc<FakeStorage>) -> Self {
+    fn on(directory: Arc<FakeDirectory>, keys: MasterKeys, net: Arc<Net>) -> Self {
         let table = Arc::new(FakeMounts::default());
         let sockets = tempfile::tempdir().unwrap();
         let env = Arc::new(MountEnv {
@@ -286,6 +318,44 @@ fn unmounting_every_drive_waits_until_what_was_saved_on_each_is_uploaded() {
         assert!(!report.status.busy());
         assert_eq!(mac.table.read_only(&mac.mountpoint(drive)), None);
     }
+}
+
+#[test]
+fn discarding_ends_unmounting_every_drive_without_uploading_what_was_left() {
+    let mac = Mac::new();
+    let work = mac.make("Work");
+    mac.mount(&work).unwrap();
+    eventually("the Drive is mounted", || {
+        mac.phase(&work) == Some(MountPhase::Serving)
+    });
+    mac.net.go_down();
+    mac.table
+        .save(&mac.mountpoint(&work), "a.txt", b"hello")
+        .unwrap();
+
+    std::thread::scope(|s| {
+        let unmounting = s.spawn(|| mac.mounts.unmount_all(false));
+        eventually("the Drive waits to upload what was saved", || {
+            mac.report(&work)
+                .is_some_and(|r| r.phase == MountPhase::Quitting && r.status.pending_bytes == 5)
+        });
+
+        mac.mounts.discard_all();
+
+        unmounting.join().unwrap();
+    });
+    let report = mac.report(&work).unwrap();
+    assert_eq!(report.phase, MountPhase::Done);
+    assert!(
+        report
+            .failure
+            .as_deref()
+            .is_some_and(|f| f.contains("discarded")),
+        "{:?}",
+        report.failure
+    );
+    assert_eq!(mac.head(&work), None, "nothing was uploaded");
+    assert_eq!(mac.directory.lease_holder(&work.drive.id), None);
 }
 
 #[test]

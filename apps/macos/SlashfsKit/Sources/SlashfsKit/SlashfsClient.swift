@@ -15,8 +15,12 @@ public protocol SlashfsClient: AnyObject, Sendable {
     func finishSignIn() async throws -> Account
     /// Stops the sign-in that has begun, so nothing is left listening.
     func cancelSignIn()
-    /// Deletes the session from the Keychain. The Master Key stays.
+    /// Deletes the session and the Writer Lease holder IDs from the Keychain. The Master Key
+    /// stays, so signing back in on this Mac needs no Recovery Phrase.
     func signOut() async throws
+    /// Signs out as `signOut()` does, and deletes the Master Key from the Keychain too, so
+    /// opening the Drives on this Mac again needs the Recovery Phrase. It needs no sign-in.
+    func removeDevice() async throws
 
     /// Every Drive on the account, as this Mac sees them.
     func drives() async throws -> DriveList
@@ -43,8 +47,12 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Stops making Drive `driveId` writable while it still waits for the other Mac. The
     /// Drive stays read-only.
     func cancelTakeOver(driveId: String) throws
-    /// Unmounts every Drive, and returns once each has uploaded what it had left.
+    /// Unmounts every Drive, and returns once each has uploaded what it had left, or once
+    /// `discardPending()` gives up on it.
     func unmountAll() async
+    /// Gives up on what every Drive being unmounted still has to upload, so a waiting
+    /// `unmountAll()` returns within moments. What it gives up on is lost.
+    func discardPending()
     /// Tells `listener` about every mount now, then whenever one changes.
     func watchMounts(listener: any MountListener) throws
 }

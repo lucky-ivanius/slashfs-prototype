@@ -13,6 +13,7 @@
 //! the build that made it.
 
 use anyhow::{Result, anyhow};
+use security_framework::item::{ItemClass, ItemSearchOptions};
 use security_framework::passwords::{
     PasswordOptions, delete_generic_password_options, generic_password,
     set_generic_password_options,
@@ -21,6 +22,10 @@ use slashfs_client::{SecretKind, SecretStore};
 
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+/// How many deletions [`SecretStore::delete_all`] makes at most. Each deletes at least one
+/// item, and a store keeps one holder ID per Drive, at most 100 (SPEC §4.2).
+const DELETE_ALL_TRIES: usize = 1000;
 
 /// The app's keychain items.
 #[derive(Debug, Clone)]
@@ -40,14 +45,18 @@ impl AppKeychain {
         }
     }
 
-    fn options(&self, kind: SecretKind, account: &str) -> PasswordOptions {
+    /// The service secrets of `kind` are kept under.
+    fn service(&self, kind: SecretKind) -> String {
         let name = match kind {
             SecretKind::Session => "session",
             SecretKind::MasterKey => "master-key",
             SecretKind::LeaseHolder => "lease-holder",
         };
-        let service = format!("{}.{name}", self.service_prefix);
-        let mut options = PasswordOptions::new_generic_password(&service, account);
+        format!("{}.{name}", self.service_prefix)
+    }
+
+    fn options(&self, kind: SecretKind, account: &str) -> PasswordOptions {
+        let mut options = PasswordOptions::new_generic_password(&self.service(kind), account);
         if let Some(access_group) = &self.access_group {
             options.use_protected_keychain();
             options.set_access_group(access_group);
@@ -90,5 +99,34 @@ impl SecretStore for AppKeychain {
             )),
             _ => Ok(()),
         }
+    }
+
+    fn delete_all(&self, kind: SecretKind) -> Result<()> {
+        let mut query = ItemSearchOptions::new();
+        query
+            .class(ItemClass::generic_password())
+            .service(&self.service(kind));
+        if let Some(access_group) = &self.access_group {
+            query.ignore_legacy_keychains().access_group(access_group);
+        }
+        // The login keychain may delete one matching item per call, so this deletes until
+        // none is left. A store never keeps this many of one kind, so the bound only stops
+        // a Keychain that reports deletions it didn't make.
+        for _ in 0..DELETE_ALL_TRIES {
+            match query.delete() {
+                Ok(()) => {}
+                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(()),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "deleting {} from the Keychain: {e}",
+                        description(kind)
+                    ));
+                }
+            }
+        }
+        Err(anyhow!(
+            "deleting {} from the Keychain: some are still there",
+            description(kind)
+        ))
     }
 }

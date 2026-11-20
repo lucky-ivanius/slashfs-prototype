@@ -11,7 +11,8 @@
 //! Sign-in takes three calls: [`Client::begin_sign_in`] starts listening for the browser
 //! and returns Clerk's sign-in page for the app to open, [`Client::finish_sign_in`] waits
 //! for the user to finish there, and [`Client::cancel_sign_in`] stops the wait. Only one
-//! sign-in runs at a time.
+//! sign-in runs at a time. [`Client::sign_out`] deletes the session and keeps the Master
+//! Key; [`Client::remove_device`] deletes the Master Key too ("Remove This Mac…").
 //!
 //! The API carries no macOS types, though the secret store behind it is the macOS data
 //! protection keychain, or for an ad hoc Debug build the login keychain. It has no tests of its own: `slashfs-client`'s tests cover what it
@@ -348,8 +349,9 @@ impl Client {
     }
 
     /// Signs this Mac out: cancels any sign-in, forgets the Relayer and 0G connections, and
-    /// deletes the session from the Keychain. The Master Key stays. Drives still mounted
-    /// can't upload after this, so unmount them first ([`Client::unmount_all`]).
+    /// deletes the Writer Lease holder IDs and the session from the Keychain. The Master
+    /// Key stays, so signing back in needs no Recovery Phrase. Drives still mounted can't
+    /// upload after this, so unmount them first ([`Client::unmount_all`]).
     ///
     /// # Errors
     ///
@@ -360,6 +362,23 @@ impl Client {
         let app = self.app.clone();
         let secrets = Arc::clone(&self.secrets);
         on_thread(move || sign_in::sign_out(&app, secrets.as_ref())).await??;
+        Ok(())
+    }
+
+    /// Takes this device off slashfs: signs out as [`Client::sign_out`] does, and deletes
+    /// the Master Key from the Keychain too, so opening the Drives here again needs the
+    /// Recovery Phrase. It needs no sign-in. Unmount the Drives first
+    /// ([`Client::unmount_all`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if the Keychain can't be written.
+    pub async fn remove_device(&self) -> Result<(), ClientError> {
+        self.cancel_sign_in();
+        self.drives.disconnect();
+        let app = self.app.clone();
+        let secrets = Arc::clone(&self.secrets);
+        on_thread(move || sign_in::remove_device(&app, secrets.as_ref())).await??;
         Ok(())
     }
 }

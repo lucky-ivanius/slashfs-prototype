@@ -10,6 +10,7 @@ final class FakeClient: SlashfsClient, Sendable {
         var account: Result<Account?, ClientError> = .success(nil)
         var signInPage: Result<String, ClientError> = .success(FakeClient.signInPage)
         var signOut: Result<Void, ClientError> = .success(())
+        var removeDevice: Result<Void, ClientError> = .success(())
         /// The `finishSignIn()` waiting for the browser.
         var waiting: CheckedContinuation<Account, any Error>?
         /// Whether `beginSignIn()` waits for `letSignInBegin()`.
@@ -29,6 +30,9 @@ final class FakeClient: SlashfsClient, Sendable {
         var takeOvers: [String] = []
         var takeOverCancels: [String] = []
         var unmountAlls = 0
+        var discards = 0
+        /// Whether `discardPending()` gave up on what the Drives being unmounted had left.
+        var discarded = false
         var listener: (any MountListener)?
         /// Every mount the Client keeps, as the listener last heard.
         var reports: [String: MountReport] = [:]
@@ -75,6 +79,10 @@ final class FakeClient: SlashfsClient, Sendable {
 
     func failSigningOut(with error: ClientError) {
         state.withLock { $0.signOut = .failure(error) }
+    }
+
+    func failRemovingTheDevice(with error: ClientError) {
+        state.withLock { $0.removeDevice = .failure(error) }
     }
 
     /// Makes `beginSignIn()` wait until `letSignInBegin()`.
@@ -183,6 +191,7 @@ final class FakeClient: SlashfsClient, Sendable {
     var takeOvers: [String] { state.withLock { $0.takeOvers } }
     var takeOverCancels: [String] { state.withLock { $0.takeOverCancels } }
     var unmountAlls: Int { state.withLock { $0.unmountAlls } }
+    var discards: Int { state.withLock { $0.discards } }
     var isWatched: Bool { state.withLock { $0.listener != nil } }
     var calls: [String] { state.withLock { $0.calls } }
     var isUnmountingAll: Bool { state.withLock { $0.unmountingAll != nil } }
@@ -231,6 +240,18 @@ final class FakeClient: SlashfsClient, Sendable {
             return state.signOut
         }.get()
         state.withLock { $0.account = .success(nil) }
+    }
+
+    func removeDevice() async throws {
+        try state.withLock { state in
+            state.calls.append("removeDevice")
+            return state.removeDevice
+        }.get()
+        state.withLock { state in
+            state.account = .success(nil)
+            state.keptPhrase = nil
+            state.drives = .success(DriveList(drives: [], unopened: UInt32(state.accountDrives.count)))
+        }
     }
 
     func drives() async throws -> DriveList {
@@ -334,9 +355,25 @@ final class FakeClient: SlashfsClient, Sendable {
                 state.withLock { $0.unmountingAll = continuation }
             }
         }
-        for id in running.sorted() {
-            report(id, .unmounted)
+        let discarded = state.withLock { state in
+            defer { state.discarded = false }
+            return state.discarded
         }
+        for id in running.sorted() {
+            report(id, discarded ? .failed(detail: "changes were lost: they were discarded") : .unmounted)
+        }
+    }
+
+    func discardPending() {
+        let waiting = state.withLock { state in
+            state.discards += 1
+            state.calls.append("discardPending")
+            state.discarded = true
+            defer { state.unmountingAll = nil }
+            return state.unmountingAll
+        }
+        // Giving up on what is left ends the wait, as it does in the Client.
+        waiting?.resume()
     }
 
     func watchMounts(listener: any MountListener) throws {

@@ -448,13 +448,16 @@ struct MenuModelDrivesTests {
         client.report("work", .writable)
         try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
 
-        await model.quit()
-        try await Task.sleep(for: .milliseconds(20))
+        client.holdUnmountingAll()
+        let quitting = Task { await model.quit() }
+        try await waitUntil { client.isUnmountingAll }
 
+        #expect(model.menu.contains(.button("Quitting once everything is uploaded…", .showUploadWait)))
+        #expect(submenu("Work", in: model)?.1.last == .toggle("Mounted", isOn: true, nil))
+        client.letUnmountingAllFinish()
+        await quitting.value
         #expect(client.unmountAlls == 1)
         #expect(toggles.driveIDs == ["work"])
-        #expect(model.menu.contains(.label("Quitting once everything is uploaded…")))
-        #expect(submenu("Work", in: model)?.1.last == .toggle("Mounted", isOn: true, nil))
     }
 
     @Test func signOutUnmountsEveryDriveBeforeDeletingTheSession() async throws {

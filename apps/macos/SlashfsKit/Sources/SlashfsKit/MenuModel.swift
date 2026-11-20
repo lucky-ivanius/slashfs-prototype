@@ -19,8 +19,14 @@ public final class MenuModel {
     /// Why the Client refused to make a Drive writable, by Drive ID, until it is asked
     /// again.
     public internal(set) var takeOverFailures: [String: String] = [:]
-    /// Whether the app is unmounting every Drive to quit.
+    /// Whether the app is quitting, once every Drive has uploaded what it had left.
     public internal(set) var isQuitting = false
+    /// The wait while every Drive uploads what it had left, before the app quits, signs out
+    /// or removes this Mac. The wait window shows it.
+    public internal(set) var uploadWait: UploadWait?
+    /// Goes up each time the app should show the wait window: when a wait begins with
+    /// something left to upload, and from the menu while it waits.
+    public internal(set) var uploadWaitWindowRequests = 0
     /// The Drives toggled on, by Drive ID. They mount at every launch.
     public internal(set) var toggledOn: Set<String>
     /// The step of setting slashfs up the setup window shows, or `nil` once this Mac is set
@@ -51,6 +57,8 @@ public final class MenuModel {
     /// Whether every Drive is being unmounted, for Quit or Sign Out. The mounts ending then
     /// is not the user unmounting them, and no Drive may mount meanwhile.
     var isUnmountingAll = false
+    /// Signing out or removing this Mac, from its wait until it is done. Quit waits for it.
+    var leaving: Task<Void, Never>?
     /// Hears the Client's mount reports, in order, for as long as the app runs.
     @ObservationIgnored var updates: Task<Void, Never>?
     /// The Recovery Phrase's words, only while setup shows them or asks for some of them.
@@ -159,30 +167,117 @@ public final class MenuModel {
         problem = nil
     }
 
-    /// Signs this Mac out, once every Drive is unmounted and has uploaded what it had
-    /// left. The Master Key stays in the Keychain, and the toggles stay for the next
-    /// sign-in.
+    /// Signs this Mac out, once every Drive is unmounted and has uploaded what it had left
+    /// or the user signs out anyway. The session and the holder IDs go, and the Master Key
+    /// stays in the Keychain, so signing back in needs no Recovery Phrase. The toggles stay
+    /// for the next sign-in.
     public func signOut() async {
-        guard let client, case .signedIn = signIn, !isQuitting else { return }
-        let attempt = nextAttempt()
-        problem = nil
-        isUnmountingAll = true
-        await client.unmountAll()
-        do {
-            try await client.signOut()
-            isUnmountingAll = false
-            guard attempt == attempts else { return }
-            signIn = .signedOut
-            drives = .notListed
-            phraseWords = []
-            await resumeOnboarding()
-        } catch {
-            isUnmountingAll = false
-            guard attempt == attempts else { return }
-            problem = .signOutFailed(Self.detail(of: error))
-            // Still signed in, so the Drives toggled on mount again.
-            await listDrives()
+        guard let client, case .signedIn = signIn, !isQuitting, leaving == nil else { return }
+        await leave {
+            let attempt = self.nextAttempt()
+            self.problem = nil
+            await self.waitForUploads(.signOut)
+            do {
+                try await client.signOut()
+                self.isUnmountingAll = false
+                guard attempt == self.attempts else { return }
+                await self.signedOut()
+            } catch {
+                self.isUnmountingAll = false
+                guard attempt == self.attempts else { return }
+                self.problem = .signOutFailed(Self.detail(of: error))
+                // Still signed in, so the Drives toggled on mount again.
+                await self.listDrives()
+            }
         }
+    }
+
+    /// Whether "Remove This Mac…" can run now: the app has a Client and isn't already
+    /// quitting, signing out or removing this Mac.
+    public var canRemoveThisMac: Bool {
+        guard client != nil, !isQuitting, leaving == nil else { return false }
+        switch signIn {
+        case .signedIn, .signedOut, .waitingForBrowser: return true
+        case .checking, .unavailable: return false
+        }
+    }
+
+    /// Who this Mac is signed in as, for Settings.
+    public var thisMacLine: String {
+        guard case .signedIn(let account) = signIn else { return String(localized: "Not signed in") }
+        return account.name.map { String(localized: "Signed in as \($0)") } ?? String(localized: "Signed in")
+    }
+
+    /// The warning before "Remove This Mac…": coming back needs the Recovery Phrase.
+    public var removeThisMacWarning: Warning {
+        Warning(
+            title: String(localized: "Remove this Mac from slashfs?"),
+            message: String(
+                localized:
+                    "slashfs signs out and deletes your Master Key from this Mac. To open your Drives here again, you’ll need your Recovery Phrase."
+            ),
+            confirm: String(localized: "Remove This Mac"), cancel: String(localized: "Cancel"))
+    }
+
+    /// Takes this Mac off slashfs once every Drive has uploaded what it had left or the
+    /// user removes it anyway: signs out, and deletes the Master Key, so opening the Drives
+    /// here again needs the Recovery Phrase. The toggles and how far setting up went go
+    /// too. It works signed out as well, since signing out keeps the Master Key.
+    public func removeThisMac() async {
+        guard let client, canRemoveThisMac else { return }
+        await leave {
+            let attempt = self.nextAttempt()
+            self.problem = nil
+            await self.waitForUploads(.removeThisMac)
+            do {
+                try await client.removeDevice()
+                self.isUnmountingAll = false
+                self.toggledOn = []
+                self.toggles?.driveIDs = []
+                self.keptProgress?.progress = nil
+                self.opensWhenMounted = []
+                guard attempt == self.attempts else { return }
+                await self.signedOut()
+            } catch {
+                self.isUnmountingAll = false
+                guard attempt == self.attempts else { return }
+                self.problem = .removeFailed(Self.detail(of: error))
+                if case .signedIn = self.signIn {
+                    await self.listDrives()
+                }
+            }
+        }
+    }
+
+    /// Quits once every Drive is unmounted and has uploaded what it had left, or the user
+    /// quits anyway. Signing out or removing this Mac finishes first, if one is waiting
+    /// already. The toggles stay, so the same Drives mount at the next launch.
+    public func quit() async {
+        guard !isQuitting else { return }
+        isQuitting = true
+        if let leaving {
+            uploadWait?.reason = .quit
+            await leaving.value
+        } else {
+            await waitForUploads(.quit)
+        }
+    }
+
+    /// Runs `work`, signing out or removing this Mac, as the one thing leaving. Quit waits
+    /// for it.
+    private func leave(_ work: @escaping @MainActor () async -> Void) async {
+        let task = Task { await work() }
+        leaving = task
+        await task.value
+        leaving = nil
+    }
+
+    /// The state once nobody is signed in on this Mac.
+    private func signedOut() async {
+        signIn = .signedOut
+        drives = .notListed
+        phraseWords = []
+        await resumeOnboarding()
     }
 
     @discardableResult
@@ -222,7 +317,7 @@ extension MenuModel {
     public var menu: [MenuEntry] {
         switch signIn {
         case .signedIn:
-            problemEntries + uploadEntries + [.divider] + setupEntries + driveEntries
+            problemEntries + uploadEntries + waitEntries + [.divider] + setupEntries + driveEntries
                 + newDriveEntries + [.divider] + signInEntries
         default:
             problemEntries + signInEntries
@@ -284,6 +379,8 @@ extension MenuModel {
             [.label(String(localized: "Sign-in didn't complete")), .label(Self.cut(detail))]
         case .signOutFailed(let detail):
             [.label(String(localized: "Sign-out didn't complete")), .label(Self.cut(detail))]
+        case .removeFailed(let detail):
+            [.label(String(localized: "Couldn't remove this Mac")), .label(Self.cut(detail))]
         case .keychainUnreadable(let detail):
             [.label(String(localized: "slashfs couldn't read the Keychain")), .label(Self.cut(detail))]
         case .unmountFailed(let drive, let detail):

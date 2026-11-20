@@ -332,14 +332,34 @@ pub fn account(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Accou
     Ok(load_session(app, secrets)?.map(|session| session.account.unwrap_or_default()))
 }
 
-/// Signs out of `app`: deletes its session from `secrets`. The account's Master Key stays,
-/// so signing back in needs no Recovery Phrase.
+/// Signs out of `app`: deletes the Writer Lease holder IDs kept for restarts (ADR-0012),
+/// then its session, from `secrets`. The account's Master Key stays, so signing back in
+/// needs no Recovery Phrase. The session goes last, so a sign-out that fails leaves the
+/// user signed in, to try again.
 ///
 /// # Errors
 ///
 /// Returns an error if the store can't be written.
 pub fn sign_out(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
+    secrets
+        .delete_all(SecretKind::LeaseHolder)
+        .context("deleting the Writer Lease holder IDs")?;
     secrets.delete(SecretKind::Session, &app.account())
+}
+
+/// Takes this device off slashfs: signs out of `app` as [`sign_out`] does, and deletes
+/// every Master Key `secrets` keeps as well, so opening the Drives here again needs the
+/// Recovery Phrase. The Master Keys go first, so a removal that fails part way leaves the
+/// user signed in, to try again.
+///
+/// # Errors
+///
+/// Returns an error if the store can't be written.
+pub fn remove_device(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
+    secrets
+        .delete_all(SecretKind::MasterKey)
+        .context("deleting the Master Key")?;
+    sign_out(app, secrets)
 }
 
 /// The access token for `app`, refreshed first if it is about to expire.

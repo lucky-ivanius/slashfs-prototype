@@ -2,19 +2,26 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The menu bar menu: the model's items, then Quit. It is a native menu, so labels show as
-/// disabled items and keyboard and VoiceOver users get the menu they know.
+/// The menu bar menu: the model's items, then Settings and Quit. It is a native menu, so
+/// labels show as disabled items and keyboard and VoiceOver users get the menu they know.
 struct MenuContent: View {
     let model: MenuModel
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         MenuEntries(entries: model.menu, perform: perform)
         Divider()
+        Button("Settings…") {
+            openSettings()
+            // A menu bar app isn't active, so its window would open behind the others.
+            NSApplication.shared.activate()
+        }
+        .keyboardShortcut(",")
         Button("Quit slashfs") {
             Task {
-                // Every Drive uploads what it has left first; the menu says so meanwhile.
+                // Every Drive uploads what it has left first, in the wait window.
                 await model.quit()
                 NSApplication.shared.terminate(nil)
             }
@@ -43,6 +50,8 @@ struct MenuContent: View {
             openWindow.inFront(id: NewDriveView.windowID)
         case .showOnboarding:
             model.showOnboarding()
+        case .showUploadWait:
+            model.showUploadWait()
         }
     }
 }

@@ -127,14 +127,6 @@ extension MenuModel {
         openURL(URL(filePath: report.mountpoint, directoryHint: .isDirectory))
     }
 
-    /// Unmounts every Drive and returns once each has uploaded what it had left, so the
-    /// app can quit. The toggles stay, so the same Drives mount at the next launch.
-    public func quit() async {
-        isQuitting = true
-        isUnmountingAll = true
-        await client?.unmountAll()
-    }
-
     /// Whether the menu bar icon shows a badge: while anything is not yet uploaded.
     public var showsBadge: Bool {
         mounts.values.contains { $0.pending }
@@ -225,24 +217,19 @@ extension MenuModel {
     /// The top line: whether everything has reached 0G.
     var uploadEntries: [MenuEntry] {
         let reports = mounts.values
-        var entries: [MenuEntry]
         if reports.contains(where: \.pending) {
             let bytes = reports.reduce(UInt64(0)) { $0 + $1.pendingBytes }
-            entries = [
+            return [
                 .label(
                     bytes > 0
                         ? String(localized: "Uploading \(format.size(bytes))…")
                         : String(localized: "Uploading changes…"))
             ]
         } else if let last = reports.compactMap(\.lastCommitAt).max() {
-            entries = [.label(String(localized: "All changes uploaded · \(format.time(last))"))]
+            return [.label(String(localized: "All changes uploaded · \(format.time(last))"))]
         } else {
-            entries = [.label(String(localized: "All changes uploaded"))]
+            return [.label(String(localized: "All changes uploaded"))]
         }
-        if isQuitting {
-            entries.append(.label(String(localized: "Quitting once everything is uploaded…")))
-        }
-        return entries
     }
 
     /// Each Drive with its state and its submenu, by name, or why there are none.
