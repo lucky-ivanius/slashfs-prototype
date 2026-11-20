@@ -10,7 +10,8 @@
 //!   and returns its Recovery Phrase to show the user.
 //! - [`recover`] puts the Master Key back on a device from the Recovery Phrase, which is
 //!   how a second Mac gets the user's Drives (SPEC §5.6).
-//! - [`open`] finds a Drive by name, with its Drive Key and Head.
+//! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
+//!   Drive on the account.
 //! - [`DriveLease`] holds a Drive's Writer Lease for one mount, and moves the Head as its
 //!   holder.
 
@@ -454,6 +455,34 @@ pub fn open_by_id(
         )),
         None => bail!("this Drive is not one of your Drives on this network"),
     }
+}
+
+/// The user's Drives as this Mac sees them, from [`list`].
+#[derive(Debug, Clone)]
+pub struct DriveList {
+    /// The Drives this Mac's Master Key opens, in the Relayer's order.
+    pub drives: Vec<NamedDrive>,
+    /// How many of the account's Drives it does not open: all of them on a Mac with no
+    /// Master Key yet, which needs the Recovery Phrase.
+    pub unopened: usize,
+}
+
+/// Every Drive on the account, unwrapped with this Mac's Master Key where it can be. Unlike
+/// [`open`], a Mac with no Master Key is not an error: it opens none of them.
+///
+/// # Errors
+///
+/// Returns an error if the Relayer or the secret store fails.
+pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
+    let DriveListing { user_id, drives } = directory.list()?;
+    let Some(master) = keys.load(&user_id)? else {
+        return Ok(DriveList {
+            drives: Vec::new(),
+            unopened: drives.len(),
+        });
+    };
+    let Unlocked { drives, unopened } = Unlocked::new(&master, drives);
+    Ok(DriveList { drives, unopened })
 }
 
 /// The account's Drives that this Mac's Master Key opens.

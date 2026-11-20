@@ -61,3 +61,12 @@ Clerk keeps an account that isn't on the invite list on its own sign-in page and
 the browser back, so for the app that sign-in ends after 5 minutes, or at Cancel. The menu
 says only invited accounts can sign in while it waits, and that the invite list may be why
 when it times out.
+
+Signed in, the menu's top line says "Uploading 12.4 MB…" while anything is not yet uploaded,
+and "All changes uploaded · 10:41" otherwise; the menu bar icon has a dot while it uploads.
+Under it is every Drive on the account, with its state, and a submenu with "Open in Finder"
+and the "Mounted" toggle. Drives mount at `~/slashfs/<Drive name>`. The app keeps the IDs of
+the Drives toggled on in its user defaults, never their names, and mounts them at every
+launch. Ejecting a Drive in Finder toggles it off. Quit and Sign Out unmount every Drive and
+wait until each has uploaded what it had left; until a window shows that wait, the menu
+says "Quitting once everything is uploaded…".

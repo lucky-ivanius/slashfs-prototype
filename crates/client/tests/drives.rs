@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use slashfs_client::drives::{check_name, init, open, open_by_id, recover};
+use slashfs_client::drives::{check_name, init, list, open, open_by_id, recover};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::testing::{FakeDirectory, MemorySecrets, TEST_USER};
 use slashfs_core::Head;
@@ -215,6 +215,47 @@ fn opening_an_id_the_account_does_not_have_says_so() {
     let err = message(open_by_id(&directory, &keys, &[9; 32]));
 
     assert!(err.contains("not one of your Drives"), "{err}");
+}
+
+#[test]
+fn list_gives_every_drive_this_mac_opens_with_its_name() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    let drive = init(&directory, &keys, "Drive").unwrap().drive;
+    let photos = init(&directory, &keys, "Photos").unwrap().drive;
+
+    let listed = list(&directory, &keys).unwrap();
+
+    let mut names: Vec<_> = listed
+        .drives
+        .iter()
+        .map(|d| (d.name.as_str(), d.drive.id))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [("Drive", drive.drive.id), ("Photos", photos.drive.id)]
+    );
+    assert_eq!(listed.unopened, 0);
+}
+
+#[test]
+fn list_counts_the_drives_a_mac_without_the_master_key_cant_open() {
+    let (directory, first_mac) = (FakeDirectory::default(), new_mac());
+    init(&directory, &first_mac, "Drive").unwrap();
+    init(&directory, &first_mac, "Photos").unwrap();
+
+    let listed = list(&directory, &new_mac()).unwrap();
+
+    assert!(listed.drives.is_empty());
+    assert_eq!(listed.unopened, 2);
+}
+
+#[test]
+fn list_on_an_account_with_no_drives_is_empty() {
+    let listed = list(&FakeDirectory::default(), &new_mac()).unwrap();
+
+    assert!(listed.drives.is_empty());
+    assert_eq!(listed.unopened, 0);
 }
 
 #[test]

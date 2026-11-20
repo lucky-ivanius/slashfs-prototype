@@ -5,6 +5,9 @@
 //! Swift can await it from the main actor. Failures come back as a [`ClientError`] whose
 //! cases a UI can tell apart; the app words them itself, as it words everything else.
 //!
+//! The Drives are in [`drives`]: listing them, mounting and unmounting them by Drive ID, and
+//! a [`MountListener`] that hears about every mount as it changes.
+//!
 //! Sign-in takes three calls: [`Client::begin_sign_in`] starts listening for the browser
 //! and returns Clerk's sign-in page for the app to open, [`Client::finish_sign_in`] waits
 //! for the user to finish there, and [`Client::cancel_sign_in`] stops the wait. Only one
@@ -21,8 +24,11 @@ use slashfs_client::SecretStore;
 use slashfs_client::network::Services;
 use slashfs_client::sign_in::{self, CancelSignIn, ClerkApp, SignIn, SignInError};
 
+mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
+
+pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, ReadOnlyReason};
 
 uniffi::setup_scaffolding!();
 
@@ -146,6 +152,7 @@ impl BegunSignIn {
 pub struct Client {
     app: ClerkApp,
     secrets: Arc<dyn SecretStore>,
+    drives: Arc<drives::DriveState>,
     sign_in: Mutex<Option<BegunSignIn>>,
     next_sign_in_id: AtomicU64,
 }
@@ -166,13 +173,16 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if the network's services aren't set up in this
-    /// build, or the platform has no secret store.
+    /// build, or the platform has no secret store or mount adapter.
     #[uniffi::constructor]
     pub fn new(config: ClientConfig) -> Result<Arc<Self>, ClientError> {
-        let services = Services::for_network(config.network.into())?;
+        let network = config.network.into();
+        let services = Services::for_network(network)?;
+        let secrets = secret_store(config)?;
         Ok(Arc::new(Self {
             app: services.clerk,
-            secrets: secret_store(config)?,
+            drives: Arc::new(drives::DriveState::new(network, Arc::clone(&secrets))?),
+            secrets,
             sign_in: Mutex::default(),
             next_sign_in_id: AtomicU64::default(),
         }))
@@ -259,14 +269,16 @@ impl Client {
         }
     }
 
-    /// Signs this Mac out: cancels any sign-in and deletes the session from the Keychain.
-    /// The Master Key stays.
+    /// Signs this Mac out: cancels any sign-in, forgets the Relayer and 0G connections, and
+    /// deletes the session from the Keychain. The Master Key stays. Drives still mounted
+    /// can't upload after this, so unmount them first ([`Client::unmount_all`]).
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if the Keychain can't be written.
     pub async fn sign_out(&self) -> Result<(), ClientError> {
         self.cancel_sign_in();
+        self.drives.disconnect();
         let app = self.app.clone();
         let secrets = Arc::clone(&self.secrets);
         on_thread(move || sign_in::sign_out(&app, secrets.as_ref())).await??;
