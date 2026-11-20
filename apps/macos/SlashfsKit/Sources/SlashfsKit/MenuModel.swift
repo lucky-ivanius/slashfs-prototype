@@ -28,9 +28,9 @@ public final class MenuModel {
     /// Counts reads and sign-ins, so a call that a newer one replaced, such as a cancelled
     /// sign-in still unwinding, leaves the state alone.
     @ObservationIgnored private var attempts = 0
-    /// Whether every Drive is being unmounted, for Quit or Sign Out, so the mounts ending
-    /// is not the user unmounting them.
-    @ObservationIgnored var isUnmountingAll = false
+    /// Whether every Drive is being unmounted, for Quit or Sign Out. The mounts ending then
+    /// is not the user unmounting them, and no Drive may mount meanwhile.
+    var isUnmountingAll = false
     /// Hears the Client's mount reports, in order, for as long as the app runs.
     @ObservationIgnored var updates: Task<Void, Never>?
 

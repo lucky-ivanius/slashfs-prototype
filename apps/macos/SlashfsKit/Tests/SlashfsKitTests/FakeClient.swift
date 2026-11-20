@@ -31,6 +31,9 @@ final class FakeClient: SlashfsClient, Sendable {
         var reports: [String: MountReport] = [:]
         /// The order of the calls that matter to Sign Out and Quit.
         var calls: [String] = []
+        /// Whether `unmountAll()` waits for `letUnmountingAllFinish()`.
+        var holdsUnmountingAll = false
+        var unmountingAll: CheckedContinuation<Void, Never>?
     }
 
     static let signInPage = "https://clerk.slashfs.invalid/oauth/authorize?state=1"
@@ -94,6 +97,20 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.unmountFailures[id] = error }
     }
 
+    /// Makes `unmountAll()` wait until `letUnmountingAllFinish()`, as it does while Drives
+    /// upload what they have left.
+    func holdUnmountingAll() {
+        state.withLock { $0.holdsUnmountingAll = true }
+    }
+
+    func letUnmountingAllFinish() {
+        let waiting = state.withLock { state in
+            defer { state.unmountingAll = nil }
+            return state.unmountingAll
+        }
+        waiting?.resume()
+    }
+
     /// The Client's mount of Drive `id` is now as `report` says, and the listener hears it.
     func report(
         _ id: String, _ mountState: MountState, pendingBytes: UInt64 = 0, pending: Bool = false,
@@ -121,6 +138,7 @@ final class FakeClient: SlashfsClient, Sendable {
     var unmountAlls: Int { state.withLock { $0.unmountAlls } }
     var isWatched: Bool { state.withLock { $0.listener != nil } }
     var calls: [String] { state.withLock { $0.calls } }
+    var isUnmountingAll: Bool { state.withLock { $0.unmountingAll != nil } }
 
     // MARK: SlashfsClient
 
@@ -191,6 +209,11 @@ final class FakeClient: SlashfsClient, Sendable {
             state.unmountAlls += 1
             state.calls.append("unmountAll")
             return state.reports.values.filter { $0.state != .unmounted }.map(\.driveId)
+        }
+        if state.withLock({ $0.holdsUnmountingAll }) {
+            await withCheckedContinuation { continuation in
+                state.withLock { $0.unmountingAll = continuation }
+            }
         }
         for id in running.sorted() {
             report(id, .unmounted)

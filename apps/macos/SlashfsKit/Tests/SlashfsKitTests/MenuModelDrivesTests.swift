@@ -294,6 +294,30 @@ struct MenuModelDrivesTests {
         #expect(model.menu == [.button("Sign In…", .signIn)])
     }
 
+    @Test func noDriveMountsWhileSignOutUnmountsThemAll() async throws {
+        let model = await started(toggles: MemoryToggles(["work"]))
+        client.report("work", .writable)
+        client.holdUnmountingAll()
+        let signingOut = Task { await model.signOut() }
+        try await waitUntil { client.isUnmountingAll }
+
+        await model.setMounted("photos", true)
+
+        #expect(submenu("Photos", in: model)?.1.last == .toggle("Mounted", isOn: false, nil))
+        client.letUnmountingAllFinish()
+        await signingOut.value
+        #expect(client.mounts == ["work"])
+    }
+
+    @Test func theIconSaysWhenItIsUploading() async throws {
+        let model = await started(toggles: MemoryToggles(["work"]))
+        #expect(model.iconDescription == "slashfs")
+
+        client.report("work", .writable, pendingBytes: 5, pending: true)
+
+        try await waitUntil { model.iconDescription == "slashfs, uploading" }
+    }
+
     @Test func signingInMountsTheToggledDrives() async throws {
         let client = FakeClient()
         client.have([Self.work])

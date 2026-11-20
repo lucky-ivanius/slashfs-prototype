@@ -10,8 +10,7 @@ struct MenuBarIcon: View {
 
     var body: some View {
         Image(nsImage: model.showsBadge ? Self.badged : Self.plain)
-            .accessibilityLabel(
-                model.showsBadge ? Text("slashfs, uploading") : Text("slashfs"))
+            .accessibilityLabel(Text(verbatim: model.iconDescription))
             .task {
                 await model.start()
             }

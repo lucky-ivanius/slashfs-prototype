@@ -171,7 +171,8 @@ impl<A: MountAdapter> Mounts<A> {
 
     /// Unmounts every Drive, and waits until each mount is over: with what it had Pending
     /// Committed, or given up on as its [`MountReport::failure`] says. A Drive that won't
-    /// unmount is not waited for; the failure is logged.
+    /// unmount is not waited for; the failure is logged by Drive tag, since the error names
+    /// the mountpoint and so the Drive.
     pub fn unmount_all(&self, force: bool) {
         let running: Vec<([u8; 32], MountControl)> = lock(&self.table.entries)
             .iter()
@@ -182,7 +183,11 @@ impl<A: MountAdapter> Mounts<A> {
         for (id, control) in running {
             match control.unmount(force) {
                 Ok(()) => waiting.push(id),
-                Err(error) => tracing::warn!(%error, "a Drive could not be unmounted"),
+                Err(error) => tracing::warn!(
+                    drive = super::drive_tag(&id),
+                    kind = %error.kind(),
+                    "a Drive could not be unmounted"
+                ),
             }
         }
         let mut entries = lock(&self.table.entries);

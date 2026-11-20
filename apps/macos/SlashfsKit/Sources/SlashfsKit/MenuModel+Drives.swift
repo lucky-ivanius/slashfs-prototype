@@ -77,7 +77,7 @@ extension MenuModel {
     /// Mounts Drive `id` and remembers it for the next launch, or unmounts it and forgets
     /// it. A Drive that won't unmount stays toggled on.
     public func setMounted(_ id: String, _ on: Bool) async {
-        guard let client, case .signedIn = signIn, !isQuitting else { return }
+        guard let client, case .signedIn = signIn, !isUnmountingAll else { return }
         problem = nil
         if on {
             remember(id, on: true)
@@ -111,6 +111,11 @@ extension MenuModel {
     /// Whether the menu bar icon shows a badge: while anything is not yet uploaded.
     public var showsBadge: Bool {
         mounts.values.contains { $0.pending }
+    }
+
+    /// What VoiceOver says for the menu bar icon.
+    public var iconDescription: String {
+        showsBadge ? String(localized: "slashfs, uploading") : String(localized: "slashfs")
     }
 
     /// Starts hearing the Client's mount reports.
@@ -245,7 +250,7 @@ extension MenuModel {
             report?.isMounted == true
                 ? .button(String(localized: "Open in Finder"), .openInFinder(drive.id))
                 : .label(String(localized: "Open in Finder")))
-        let canToggle = !isQuitting && report?.state != .unmounting
+        let canToggle = !isUnmountingAll && report?.state != .unmounting
         entries.append(
             .toggle(
                 String(localized: "Mounted"), isOn: on,
