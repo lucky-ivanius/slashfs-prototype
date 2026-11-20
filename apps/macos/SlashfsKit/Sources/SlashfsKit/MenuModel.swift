@@ -7,33 +7,63 @@ import Observation
 @Observable
 public final class MenuModel {
     /// Whether this Mac is signed in, and how a sign-in is going.
-    public private(set) var signIn: SignInState
+    public internal(set) var signIn: SignInState
     /// What went wrong with the last thing the user asked for, if anything.
-    public private(set) var problem: Problem?
+    public internal(set) var problem: Problem?
+    /// The Drives on the account, once signed in.
+    public internal(set) var drives: DrivesState = .notListed
+    /// Every mount the Client keeps, running or over, by Drive ID.
+    public internal(set) var mounts: [String: MountReport] = [:]
+    /// Why the Client refused to mount a Drive, by Drive ID, until it is mounted again.
+    public internal(set) var mountFailures: [String: String] = [:]
+    /// Whether the app is unmounting every Drive to quit.
+    public internal(set) var isQuitting = false
+    /// The Drives toggled on, by Drive ID. They mount at every launch.
+    public internal(set) var toggledOn: Set<String>
 
-    @ObservationIgnored private let client: (any SlashfsClient)?
-    @ObservationIgnored private let openURL: @MainActor (URL) -> Void
+    @ObservationIgnored let client: (any SlashfsClient)?
+    @ObservationIgnored let toggles: (any MountToggles)?
+    @ObservationIgnored let format: MenuFormat
+    @ObservationIgnored let openURL: @MainActor (URL) -> Void
     /// Counts reads and sign-ins, so a call that a newer one replaced, such as a cancelled
     /// sign-in still unwinding, leaves the state alone.
     @ObservationIgnored private var attempts = 0
+    /// Whether every Drive is being unmounted, for Quit or Sign Out, so the mounts ending
+    /// is not the user unmounting them.
+    @ObservationIgnored var isUnmountingAll = false
+    /// Hears the Client's mount reports, in order, for as long as the app runs.
+    @ObservationIgnored var updates: Task<Void, Never>?
 
-    /// A model over `client`. `openURL` shows a web page in the default browser.
-    public init(client: any SlashfsClient, openURL: @escaping @MainActor (URL) -> Void) {
+    /// A model over `client`, which keeps the Drives' toggles in `toggles` and words times
+    /// and sizes with `format`. `openURL` shows a web page in the default browser, or a
+    /// folder in Finder.
+    public init(
+        client: any SlashfsClient, toggles: any MountToggles, format: MenuFormat = .current,
+        openURL: @escaping @MainActor (URL) -> Void
+    ) {
         self.client = client
+        self.toggles = toggles
+        self.format = format
         self.openURL = openURL
         signIn = .checking
+        toggledOn = toggles.driveIDs
     }
 
     /// A model for an app whose Client couldn't be made. It offers nothing but Quit.
     public init(unavailable error: any Error) {
         client = nil
+        toggles = nil
+        format = .current
         openURL = { _ in }
         signIn = .unavailable(Self.detail(of: error))
+        toggledOn = []
     }
 
-    /// Reads whether this Mac is signed in.
+    /// Starts hearing how the mounts go, reads whether this Mac is signed in and, if it
+    /// is, lists the Drives and mounts the ones toggled on.
     public func start() async {
         guard let client, signIn == .checking else { return }
+        watchMounts(client)
         let attempt = nextAttempt()
         do {
             let account = try await client.account()
@@ -43,6 +73,9 @@ public final class MenuModel {
             guard attempt == attempts else { return }
             signIn = .signedOut
             problem = .keychainUnreadable(Self.detail(of: error))
+        }
+        if case .signedIn = signIn {
+            await listDrives()
         }
     }
 
@@ -72,6 +105,7 @@ public final class MenuModel {
             let account = try await client.finishSignIn()
             guard attempt == attempts else { return }
             signIn = .signedIn(account)
+            await listDrives()
         } catch {
             guard attempt == attempts else { return }
             signIn = .signedOut
@@ -88,23 +122,32 @@ public final class MenuModel {
         problem = nil
     }
 
-    /// Signs this Mac out. The Master Key stays in the Keychain.
+    /// Signs this Mac out, once every Drive is unmounted and has uploaded what it had
+    /// left. The Master Key stays in the Keychain, and the toggles stay for the next
+    /// sign-in.
     public func signOut() async {
-        guard let client, case .signedIn = signIn else { return }
+        guard let client, case .signedIn = signIn, !isQuitting else { return }
         let attempt = nextAttempt()
         problem = nil
+        isUnmountingAll = true
+        await client.unmountAll()
         do {
             try await client.signOut()
+            isUnmountingAll = false
             guard attempt == attempts else { return }
             signIn = .signedOut
+            drives = .notListed
         } catch {
+            isUnmountingAll = false
             guard attempt == attempts else { return }
             problem = .signOutFailed(Self.detail(of: error))
+            // Still signed in, so the Drives toggled on mount again.
+            await listDrives()
         }
     }
 
     @discardableResult
-    private func nextAttempt() -> Int {
+    func nextAttempt() -> Int {
         attempts += 1
         return attempts
     }
@@ -119,7 +162,7 @@ public final class MenuModel {
         }
     }
 
-    private static func detail(of error: any Error) -> String {
+    static func detail(of error: any Error) -> String {
         if case .Failed(let detail) = error as? ClientError {
             return detail
         }
@@ -136,7 +179,13 @@ extension MenuModel {
 
     /// The menu's items above Quit, in order.
     public var menu: [MenuEntry] {
-        problemEntries + signInEntries
+        switch signIn {
+        case .signedIn:
+            problemEntries + uploadEntries + [.divider] + driveEntries + [.divider]
+                + signInEntries
+        default:
+            problemEntries + signInEntries
+        }
     }
 
     private var signInEntries: [MenuEntry] {
@@ -178,10 +227,14 @@ extension MenuModel {
             [.label(String(localized: "Sign-out didn't complete")), .label(Self.cut(detail))]
         case .keychainUnreadable(let detail):
             [.label(String(localized: "slashfs couldn't read the Keychain")), .label(Self.cut(detail))]
+        case .unmountFailed(let drive, let detail):
+            [.label(String(localized: "Couldn't unmount \(drive)")), .label(Self.cut(detail))]
+        case .mountsUnwatched(let detail):
+            [.label(String(localized: "slashfs can't show upload status")), .label(Self.cut(detail))]
         }
     }
 
-    private static func cut(_ detail: String) -> String {
+    static func cut(_ detail: String) -> String {
         guard detail.count > detailLength else { return detail }
         return String(detail.prefix(detailLength - 1)) + "…"
     }

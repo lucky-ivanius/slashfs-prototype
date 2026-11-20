@@ -8,7 +8,7 @@ struct MenuModelSignInTests {
     let opened = OpenedPages()
 
     func model(client: FakeClient? = nil) -> MenuModel {
-        MenuModel(client: client ?? self.client, openURL: opened.open)
+        MenuModel(client: client ?? self.client, toggles: MemoryToggles(), openURL: opened.open)
     }
 
     @Test func aMacNobodyIsSignedInToOffersSignIn() async {
@@ -25,7 +25,11 @@ struct MenuModelSignInTests {
 
         await model.start()
 
-        #expect(model.menu == [.label("Ada Lovelace"), .button("Sign Out", .signOut)])
+        #expect(
+            model.menu == [
+                .label("All changes uploaded"), .divider, .label("No Drives yet"), .divider,
+                .label("Ada Lovelace"), .button("Sign Out", .signOut),
+            ])
     }
 
     @Test func anAccountWithNoNameShowsThatThisMacIsSignedIn() async {
@@ -33,7 +37,7 @@ struct MenuModelSignInTests {
 
         await model.start()
 
-        #expect(model.menu == [.label("Signed in"), .button("Sign Out", .signOut)])
+        #expect(model.menu.suffix(2) == [.label("Signed in"), .button("Sign Out", .signOut)])
     }
 }
 
@@ -71,7 +75,7 @@ extension MenuModelSignInTests {
         await signingIn.value
 
         #expect(model.signIn == .signedIn(Account(name: "Ada Lovelace")))
-        #expect(model.menu == [.label("Ada Lovelace"), .button("Sign Out", .signOut)])
+        #expect(model.menu.suffix(2) == [.label("Ada Lovelace"), .button("Sign Out", .signOut)])
     }
 
     @Test func cancelStopsTheClientsSignInAndOffersSignInAgain() async throws {

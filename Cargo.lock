@@ -2100,6 +2100,7 @@ dependencies = [
  "anyhow",
  "security-framework",
  "slashfs-client",
+ "slashfs-core",
  "thiserror",
  "tokio",
  "uniffi",

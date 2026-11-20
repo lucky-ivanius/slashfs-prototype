@@ -24,6 +24,8 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 anyhow = "1"
 slashfs-client.workspace = true
+# The 0G storage the mounts share.
+slashfs-core.workspace = true
 thiserror = "2"
 # The async calls wait on a thread that runs the blocking sign-in, with no runtime of their
 # own: Swift drives the futures.

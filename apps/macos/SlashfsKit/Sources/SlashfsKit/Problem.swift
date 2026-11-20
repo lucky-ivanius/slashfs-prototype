@@ -12,4 +12,10 @@ public enum Problem: Equatable, Sendable {
     case signOutFailed(String)
     /// The Keychain couldn't be read. It holds the Client's detail.
     case keychainUnreadable(String)
+    /// The Drive named `drive` didn't unmount, as when files are open on it. It holds the
+    /// Client's detail.
+    case unmountFailed(drive: String, String)
+    /// The Client can't tell the app how its mounts are going. It holds the Client's
+    /// detail.
+    case mountsUnwatched(String)
 }

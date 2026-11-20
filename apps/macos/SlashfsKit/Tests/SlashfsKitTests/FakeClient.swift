@@ -20,6 +20,17 @@ final class FakeClient: SlashfsClient, Sendable {
         var isListening = false
         var cancels = 0
         var signOuts = 0
+        var drives: Result<DriveList, ClientError> = .success(DriveList(drives: [], unopened: 0))
+        var mountFailures: [String: ClientError] = [:]
+        var unmountFailures: [String: ClientError] = [:]
+        var mounts: [String] = []
+        var unmounts: [String] = []
+        var unmountAlls = 0
+        var listener: (any MountListener)?
+        /// Every mount the Client keeps, as the listener last heard.
+        var reports: [String: MountReport] = [:]
+        /// The order of the calls that matter to Sign Out and Quit.
+        var calls: [String] = []
     }
 
     static let signInPage = "https://clerk.slashfs.invalid/oauth/authorize?state=1"
@@ -67,6 +78,37 @@ final class FakeClient: SlashfsClient, Sendable {
         waiting?.resume(with: outcome.mapError { $0 })
     }
 
+    func have(_ drives: [DriveInfo], unopened: UInt32 = 0) {
+        state.withLock { $0.drives = .success(DriveList(drives: drives, unopened: unopened)) }
+    }
+
+    func failListingDrives(with error: ClientError) {
+        state.withLock { $0.drives = .failure(error) }
+    }
+
+    func failMounting(_ id: String, with error: ClientError) {
+        state.withLock { $0.mountFailures[id] = error }
+    }
+
+    func failUnmounting(_ id: String, with error: ClientError) {
+        state.withLock { $0.unmountFailures[id] = error }
+    }
+
+    /// The Client's mount of Drive `id` is now as `report` says, and the listener hears it.
+    func report(
+        _ id: String, _ mountState: MountState, pendingBytes: UInt64 = 0, pending: Bool = false,
+        lastCommitAt: Date? = nil
+    ) {
+        let report = MountReport(
+            driveId: id, mountpoint: "/Users/ada/slashfs/\(id)", state: mountState,
+            pendingBytes: pendingBytes, pending: pending, lastCommitAt: lastCommitAt)
+        let (listener, reports) = state.withLock { state in
+            state.reports[id] = report
+            return (state.listener, state.reports.values.sorted { $0.driveId < $1.driveId })
+        }
+        listener?.mountsChanged(mounts: reports)
+    }
+
     // MARK: What the test reads
 
     var isWaitingForBrowser: Bool { state.withLock { $0.waiting != nil } }
@@ -74,6 +116,11 @@ final class FakeClient: SlashfsClient, Sendable {
     var isListening: Bool { state.withLock { $0.isListening } }
     var cancels: Int { state.withLock { $0.cancels } }
     var signOuts: Int { state.withLock { $0.signOuts } }
+    var mounts: [String] { state.withLock { $0.mounts } }
+    var unmounts: [String] { state.withLock { $0.unmounts } }
+    var unmountAlls: Int { state.withLock { $0.unmountAlls } }
+    var isWatched: Bool { state.withLock { $0.listener != nil } }
+    var calls: [String] { state.withLock { $0.calls } }
 
     // MARK: SlashfsClient
 
@@ -111,9 +158,61 @@ final class FakeClient: SlashfsClient, Sendable {
     func signOut() async throws {
         try state.withLock { state in
             state.signOuts += 1
+            state.calls.append("signOut")
             return state.signOut
         }.get()
         state.withLock { $0.account = .success(nil) }
+    }
+
+    func drives() async throws -> DriveList {
+        try state.withLock { $0.drives }.get()
+    }
+
+    func mount(driveId: String) async throws {
+        let failure = state.withLock { state in
+            state.mounts.append(driveId)
+            return state.mountFailures[driveId]
+        }
+        if let failure { throw failure }
+        report(driveId, .mounting)
+    }
+
+    func unmount(driveId: String) async throws {
+        let failure = state.withLock { state in
+            state.unmounts.append(driveId)
+            return state.unmountFailures[driveId]
+        }
+        if let failure { throw failure }
+        report(driveId, .unmounted)
+    }
+
+    func unmountAll() async {
+        let running = state.withLock { state in
+            state.unmountAlls += 1
+            state.calls.append("unmountAll")
+            return state.reports.values.filter { $0.state != .unmounted }.map(\.driveId)
+        }
+        for id in running.sorted() {
+            report(id, .unmounted)
+        }
+    }
+
+    func watchMounts(listener: any MountListener) throws {
+        let reports = state.withLock { state in
+            state.listener = listener
+            return state.reports.values.sorted { $0.driveId < $1.driveId }
+        }
+        listener.mountsChanged(mounts: reports)
+    }
+}
+
+/// Toggles kept in memory, as they would be in the user defaults between launches.
+@MainActor
+final class MemoryToggles: MountToggles {
+    var driveIDs: Set<String>
+
+    init(_ driveIDs: Set<String> = []) {
+        self.driveIDs = driveIDs
     }
 }
 

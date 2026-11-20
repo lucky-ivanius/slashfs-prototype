@@ -8,8 +8,9 @@ extension MenuModel {
     static func forThisBuild() -> MenuModel {
         do {
             let client = try Client(config: ThisBuild.clientConfig())
-            return MenuModel(client: client) { url in
-                // A Mac with no browser to open it shows its own alert.
+            return MenuModel(client: client, toggles: DefaultsMountToggles()) { url in
+                // A web page opens in the default browser and a mounted Drive in Finder. A
+                // Mac with no browser shows its own alert.
                 _ = NSWorkspace.shared.open(url)
             }
         } catch {
