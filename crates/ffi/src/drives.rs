@@ -343,7 +343,8 @@ fn parse_drive_id(hex: &str) -> Result<[u8; 32], ClientError> {
         return Err(invalid());
     }
     let mut id = [0u8; 32];
-    for (byte, pair) in id.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (byte, pair) in id.iter_mut().zip(pairs) {
         let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
         *byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
     }
