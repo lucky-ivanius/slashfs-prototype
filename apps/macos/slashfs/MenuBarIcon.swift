@@ -4,15 +4,20 @@ import SwiftUI
 
 /// The menu bar item's icon, the /fs mark, with a badge while anything is not yet
 /// uploaded. It is drawn at launch, so it also has the model read whether this Mac is
-/// signed in.
+/// signed in, and opens the setup window whenever the model asks for it.
 struct MenuBarIcon: View {
     let model: MenuModel
+
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(nsImage: model.showsBadge ? Self.badged : Self.plain)
             .accessibilityLabel(Text(verbatim: model.iconDescription))
             .task {
                 await model.start()
+            }
+            .onChange(of: model.onboardingWindowRequests) {
+                openWindow.inFront(id: OnboardingView.windowID)
             }
     }
 

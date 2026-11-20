@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use slashfs_client::SecretStore;
+use slashfs_client::drives::{DriveError, NameProblem};
 use slashfs_client::network::Services;
 use slashfs_client::sign_in::{self, CancelSignIn, ClerkApp, SignIn, SignInError};
 
@@ -28,7 +29,9 @@ mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
 
-pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, ReadOnlyReason};
+pub use drives::{
+    CreatedDrive, DriveInfo, DriveList, MountListener, MountReport, MountState, ReadOnlyReason,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -95,6 +98,33 @@ pub enum ClientError {
         /// Clerk's description of the error.
         reason: String,
     },
+    /// The name can't be a Drive's name.
+    #[error("that can't be a Drive name: {problem:?}")]
+    DriveNameInvalid {
+        /// What is wrong with it.
+        problem: DriveNameProblem,
+    },
+    /// The user already has a Drive with this name.
+    #[error("there is already a Drive with that name")]
+    DriveNameTaken,
+    /// The account has Drives this Mac can't open yet: the user must enter their Recovery
+    /// Phrase before making one.
+    #[error("the account has Drives this Mac can't open without the Recovery Phrase")]
+    NeedsRecoveryPhrase,
+    /// The account has no Drives, so a Recovery Phrase has nothing to open.
+    #[error("the account has no Drives to recover")]
+    NothingToRecover,
+    /// The text is not a Recovery Phrase: the wrong number of words, a word that isn't one,
+    /// or words that don't fit together. Nothing was saved.
+    #[error("that is not a valid Recovery Phrase: {detail}")]
+    RecoveryPhraseInvalid {
+        /// What is wrong, in English, such as which word.
+        detail: String,
+    },
+    /// The Recovery Phrase is valid but opens none of the account's Drives. Nothing was
+    /// saved.
+    #[error("the Recovery Phrase opens none of the account's Drives")]
+    RecoveryPhraseOpensNoDrives,
     /// Anything else, such as the network or the Keychain failing.
     #[error("{detail}")]
     Failed {
@@ -103,8 +133,56 @@ pub enum ClientError {
     },
 }
 
+/// What is wrong with a Drive name, for the app to word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DriveNameProblem {
+    /// It has no characters.
+    Empty,
+    /// It is longer than 64 characters.
+    TooLong,
+    /// It has a `/`.
+    Slash,
+    /// It starts with `.`.
+    LeadingDot,
+    /// It starts or ends with a space.
+    EdgeSpace,
+    /// It has a control character, such as a tab.
+    ControlCharacter,
+}
+
+impl From<NameProblem> for DriveNameProblem {
+    fn from(problem: NameProblem) -> Self {
+        match problem {
+            NameProblem::Empty => Self::Empty,
+            NameProblem::TooLong => Self::TooLong,
+            NameProblem::Slash => Self::Slash,
+            NameProblem::LeadingDot => Self::LeadingDot,
+            NameProblem::EdgeSpace => Self::EdgeSpace,
+            NameProblem::ControlCharacter => Self::ControlCharacter,
+        }
+    }
+}
+
 impl From<anyhow::Error> for ClientError {
     fn from(error: anyhow::Error) -> Self {
+        if let Some(drive) = error.downcast_ref::<DriveError>() {
+            return match drive {
+                DriveError::InvalidName { problem, .. } => Self::DriveNameInvalid {
+                    problem: (*problem).into(),
+                },
+                DriveError::NameTaken(_) => Self::DriveNameTaken,
+                DriveError::NeedsRecoveryPhrase { .. } => Self::NeedsRecoveryPhrase,
+                DriveError::NothingToRecover => Self::NothingToRecover,
+                DriveError::PhraseOpensNoDrives => Self::RecoveryPhraseOpensNoDrives,
+            };
+        }
+        if let Some(slashfs_core::Error::RecoveryPhrase(detail)) =
+            error.downcast_ref::<slashfs_core::Error>()
+        {
+            return Self::RecoveryPhraseInvalid {
+                detail: detail.clone(),
+            };
+        }
         Self::Failed {
             detail: format!("{error:#}"),
         }

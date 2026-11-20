@@ -20,9 +20,26 @@ public final class MenuModel {
     public internal(set) var isQuitting = false
     /// The Drives toggled on, by Drive ID. They mount at every launch.
     public internal(set) var toggledOn: Set<String>
+    /// The step of setting slashfs up the setup window shows, or `nil` once this Mac is set
+    /// up.
+    public internal(set) var onboarding: OnboardingStep?
+    /// Why the last step of setting up didn't go on, if it didn't.
+    public internal(set) var onboardingProblem: SetupProblem?
+    /// Whether a step of setting up is waiting for the Client.
+    public internal(set) var onboardingIsBusy = false
+    /// The Drives picked to mount at the end of setting up on another Mac, by Drive ID.
+    public internal(set) var pickedDrives: Set<String> = []
+    /// Goes up each time the app should show the setup window: at a launch or sign-in that
+    /// needs setting up, and from "Continue Setup…".
+    public internal(set) var onboardingWindowRequests = 0
+    /// Why the last "New Drive…" failed, if it did.
+    public internal(set) var newDriveProblem: SetupProblem?
+    /// Whether "New Drive…" is making a Drive.
+    public internal(set) var isCreatingDrive = false
 
     @ObservationIgnored let client: (any SlashfsClient)?
     @ObservationIgnored let toggles: (any MountToggles)?
+    @ObservationIgnored let keptProgress: (any OnboardingProgressStore)?
     @ObservationIgnored let format: MenuFormat
     @ObservationIgnored let openURL: @MainActor (URL) -> Void
     /// Counts reads and sign-ins, so a call that a newer one replaced, such as a cancelled
@@ -33,16 +50,22 @@ public final class MenuModel {
     var isUnmountingAll = false
     /// Hears the Client's mount reports, in order, for as long as the app runs.
     @ObservationIgnored var updates: Task<Void, Never>?
+    /// The Recovery Phrase's words, only while setup shows them or asks for some of them.
+    @ObservationIgnored var phraseWords: [String] = []
+    /// The Drives to open in Finder once they are mounted, by Drive ID.
+    @ObservationIgnored var opensWhenMounted: Set<String> = []
 
-    /// A model over `client`, which keeps the Drives' toggles in `toggles` and words times
-    /// and sizes with `format`. `openURL` shows a web page in the default browser, or a
-    /// folder in Finder.
+    /// A model over `client`, which keeps the Drives' toggles in `toggles`, how far setting
+    /// up went in `progress`, and words times and sizes with `format`. `openURL` shows a web
+    /// page in the default browser, or a folder in Finder.
     public init(
-        client: any SlashfsClient, toggles: any MountToggles, format: MenuFormat = .current,
+        client: any SlashfsClient, toggles: any MountToggles,
+        progress: any OnboardingProgressStore, format: MenuFormat = .current,
         openURL: @escaping @MainActor (URL) -> Void
     ) {
         self.client = client
         self.toggles = toggles
+        keptProgress = progress
         self.format = format
         self.openURL = openURL
         signIn = .checking
@@ -53,6 +76,7 @@ public final class MenuModel {
     public init(unavailable error: any Error) {
         client = nil
         toggles = nil
+        keptProgress = nil
         format = .current
         openURL = { _ in }
         signIn = .unavailable(Self.detail(of: error))
@@ -60,7 +84,8 @@ public final class MenuModel {
     }
 
     /// Starts hearing how the mounts go, reads whether this Mac is signed in and, if it
-    /// is, lists the Drives and mounts the ones toggled on.
+    /// is, lists the Drives and mounts the ones toggled on. Then it resumes setting up where
+    /// the last launch left it, and asks for the setup window if this Mac isn't set up.
     public func start() async {
         guard let client, signIn == .checking else { return }
         watchMounts(client)
@@ -76,6 +101,10 @@ public final class MenuModel {
         }
         if case .signedIn = signIn {
             await listDrives()
+        }
+        await resumeOnboarding()
+        if onboarding != nil {
+            showOnboarding()
         }
     }
 
@@ -106,6 +135,11 @@ public final class MenuModel {
             guard attempt == attempts else { return }
             signIn = .signedIn(account)
             await listDrives()
+            await resumeOnboarding()
+            if onboarding != nil {
+                // The browser has the focus; the setup window takes it back.
+                showOnboarding()
+            }
         } catch {
             guard attempt == attempts else { return }
             signIn = .signedOut
@@ -137,6 +171,8 @@ public final class MenuModel {
             guard attempt == attempts else { return }
             signIn = .signedOut
             drives = .notListed
+            phraseWords = []
+            await resumeOnboarding()
         } catch {
             isUnmountingAll = false
             guard attempt == attempts else { return }
@@ -158,7 +194,9 @@ public final class MenuModel {
         case .SignInTimedOut: .signInTimedOut
         case .SignInDeclined: .signInDeclined
         case .Failed(let detail): .signInFailed(detail)
-        case nil: .signInFailed(String(describing: error))
+        case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryPhrase, .NothingToRecover,
+            .RecoveryPhraseInvalid, .RecoveryPhraseOpensNoDrives, nil:
+            .signInFailed(String(describing: error))
         }
     }
 
@@ -181,8 +219,8 @@ extension MenuModel {
     public var menu: [MenuEntry] {
         switch signIn {
         case .signedIn:
-            problemEntries + uploadEntries + [.divider] + driveEntries + [.divider]
-                + signInEntries
+            problemEntries + uploadEntries + [.divider] + setupEntries + driveEntries
+                + newDriveEntries + [.divider] + signInEntries
         default:
             problemEntries + signInEntries
         }
@@ -207,6 +245,24 @@ extension MenuModel {
                 .label(account.name ?? String(localized: "Signed in")),
                 .button(String(localized: "Sign Out"), .signOut),
             ]
+        }
+    }
+
+    /// "Continue Setup…", while this Mac isn't set up.
+    private var setupEntries: [MenuEntry] {
+        onboarding == nil ? [] : [.button(String(localized: "Continue Setup…"), .showOnboarding)]
+    }
+
+    /// "New Drive…", once this Mac is set up and the Drives are listed.
+    private var newDriveEntries: [MenuEntry] {
+        guard onboarding == nil, case .listed = drives else { return [] }
+        return [.button(String(localized: "New Drive…"), .newDrive)]
+    }
+
+    /// The problem the menu shows, line by line, for the setup window's sign-in step.
+    public var problemLines: [String] {
+        problemEntries.compactMap {
+            if case .label(let text) = $0 { text } else { nil }
         }
     }
 

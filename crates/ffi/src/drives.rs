@@ -6,6 +6,11 @@
 //! every mount whenever one changes, and [`Client::unmount_all`] unmounts them all and
 //! waits until what they had Pending is Committed, as Quit does.
 //!
+//! Setting up: [`Client::create_drive`] makes a Drive, and the first time also the Master
+//! Key, whose Recovery Phrase it returns; [`Client::recover`] puts the Master Key on this Mac
+//! from the Recovery Phrase; and [`Client::recovery_phrase`] reads the phrase back, for the
+//! app to show until the user has written it down.
+//!
 //! The Relayer and 0G are connected at the first call that needs them, once the user is
 //! signed in, and kept until Sign Out.
 
@@ -61,6 +66,44 @@ pub struct DriveList {
     /// How many of the account's Drives it does not open. A Mac with no Master Key opens
     /// none, and needs the Recovery Phrase.
     pub unopened: u32,
+}
+
+/// A Drive [`Client::create_drive`] made. Its `Debug` output leaves the Recovery Phrase
+/// out.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CreatedDrive {
+    /// The new Drive.
+    pub drive: DriveInfo,
+    /// The Recovery Phrase to show the user, when this made the account's first Drive and
+    /// with it the Master Key. Later Drives share that key and return none.
+    pub recovery_phrase: Option<String>,
+}
+
+impl std::fmt::Debug for CreatedDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedDrive")
+            .field("drive", &self.drive)
+            .field("shows_recovery_phrase", &self.recovery_phrase.is_some())
+            .finish()
+    }
+}
+
+impl From<drives::DriveList> for DriveList {
+    fn from(list: drives::DriveList) -> Self {
+        Self {
+            drives: list.drives.iter().map(DriveInfo::from).collect(),
+            unopened: u32::try_from(list.unopened).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl From<&drives::NamedDrive> for DriveInfo {
+    fn from(drive: &drives::NamedDrive) -> Self {
+        Self {
+            id: hex(&drive.drive.id),
+            name: drive.name.clone(),
+        }
+    }
 }
 
 /// Why a mounted Drive takes no changes (SPEC §5.6).
@@ -207,21 +250,35 @@ impl DriveState {
         Ok(slot.insert(connection))
     }
 
-    fn list(&self) -> anyhow::Result<DriveList> {
+    /// Runs `work` with the Relayer and the Master Keys, connecting first if need be.
+    fn with_connection<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut slot = lock(&self.connection);
-        let connection = self.connected(&mut slot)?;
-        let listed = drives::list(connection.directory.as_ref(), &connection.keys)?;
-        Ok(DriveList {
-            drives: listed
-                .drives
-                .into_iter()
-                .map(|d| DriveInfo {
-                    id: hex(&d.drive.id),
-                    name: d.name,
-                })
-                .collect(),
-            unopened: u32::try_from(listed.unopened).unwrap_or(u32::MAX),
+        work(self.connected(&mut slot)?)
+    }
+
+    fn list(&self) -> anyhow::Result<DriveList> {
+        self.with_connection(|c| Ok(drives::list(c.directory.as_ref(), &c.keys)?.into()))
+    }
+
+    fn create(&self, name: &str) -> anyhow::Result<CreatedDrive> {
+        self.with_connection(|c| {
+            let made = drives::init(c.directory.as_ref(), &c.keys, name)?;
+            Ok(CreatedDrive {
+                drive: DriveInfo::from(&made.drive),
+                recovery_phrase: made.recovery_phrase,
+            })
         })
+    }
+
+    fn recover(&self, phrase: &str) -> anyhow::Result<DriveList> {
+        self.with_connection(|c| Ok(drives::recover(c.directory.as_ref(), &c.keys, phrase)?.into()))
+    }
+
+    fn recovery_phrase(&self) -> anyhow::Result<Option<String>> {
+        self.with_connection(|c| drives::recovery_phrase(c.directory.as_ref(), &c.keys))
     }
 
     fn mount(&self, drive_id: &[u8; 32]) -> anyhow::Result<()> {
@@ -261,6 +318,49 @@ impl Client {
     pub async fn drives(&self) -> Result<DriveList, ClientError> {
         let state = Arc::clone(&self.drives);
         Ok(on_thread(move || state.list()).await??)
+    }
+
+    /// Makes a Drive called `name`, setting slashfs up on this Mac first if need be. The
+    /// account's first Drive also makes the Master Key, and returns its Recovery Phrase for
+    /// the app to show once. It is not mounted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::DriveNameInvalid`] or [`ClientError::DriveNameTaken`] for a
+    /// name it can't have, [`ClientError::NeedsRecoveryPhrase`] if the account has Drives
+    /// this Mac can't open yet, and [`ClientError::Failed`] if nobody is signed in or the
+    /// Relayer or the Keychain fails.
+    pub async fn create_drive(&self, name: String) -> Result<CreatedDrive, ClientError> {
+        let state = Arc::clone(&self.drives);
+        Ok(on_thread(move || state.create(&name)).await??)
+    }
+
+    /// Keeps the Master Key `phrase` spells on this Mac, once it opens at least one of the
+    /// account's Drives, and returns the Drives as this Mac now sees them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::RecoveryPhraseInvalid`] if `phrase` is not a Recovery Phrase,
+    /// [`ClientError::NothingToRecover`] if the account has no Drives, and
+    /// [`ClientError::RecoveryPhraseOpensNoDrives`] if it opens none of them; nothing is kept
+    /// then. Returns [`ClientError::Failed`] if nobody is signed in or the Relayer or the
+    /// Keychain fails.
+    pub async fn recover(&self, phrase: String) -> Result<DriveList, ClientError> {
+        let state = Arc::clone(&self.drives);
+        Ok(on_thread(move || state.recover(&phrase)).await??)
+    }
+
+    /// The Recovery Phrase of the Master Key this Mac keeps for the signed-in account, if it
+    /// keeps one. The app shows it only while setting up, until the user has retyped some
+    /// of its words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Relayer or the
+    /// Keychain fails.
+    pub async fn recovery_phrase(&self) -> Result<Option<String>, ClientError> {
+        let state = Arc::clone(&self.drives);
+        Ok(on_thread(move || state.recovery_phrase()).await??)
     }
 
     /// Starts mounting Drive `drive_id` at `~/slashfs/<name>`. It returns once the mount

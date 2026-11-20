@@ -285,8 +285,12 @@ fn show_recovery_phrase(phrase: &str) {
 fn cmd_recover(network: Network) -> anyhow::Result<()> {
     let (directory, keys) = drives::signed_in(network)?;
     let phrase = read_recovery_phrase()?;
-    let names = drives::recover(&directory, &keys, &phrase)?;
-    let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+    let recovered = drives::recover(&directory, &keys, &phrase)?;
+    let names: Vec<String> = recovered
+        .drives
+        .iter()
+        .map(|d| format!("{:?}", d.name))
+        .collect();
     eprintln!(
         "slashfs: your Master Key is on this Mac now. It opens {}.",
         names.join(", ")

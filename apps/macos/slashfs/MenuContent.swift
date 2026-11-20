@@ -7,6 +7,8 @@ import SwiftUI
 struct MenuContent: View {
     let model: MenuModel
 
+    @Environment(\.openWindow) private var openWindow
+
     var body: some View {
         MenuEntries(entries: model.menu, perform: perform)
         Divider()
@@ -33,6 +35,10 @@ struct MenuContent: View {
             model.openInFinder(id)
         case .setMounted(let id, let on):
             Task { await model.setMounted(id, on) }
+        case .newDrive:
+            openWindow.inFront(id: NewDriveView.windowID)
+        case .showOnboarding:
+            model.showOnboarding()
         }
     }
 }
