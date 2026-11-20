@@ -36,6 +36,13 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Unmounts Drive `driveId`, which then uploads what is left. Throws if files are open
     /// on it.
     func unmount(driveId: String) async throws
+    /// Makes Drive `driveId`, mounted read-only, writable here: once the other Mac has
+    /// uploaded what it had left and let go, the Drive mounts again, writable. It returns
+    /// once that has started; the listener hears the mount as `.takingOver` meanwhile.
+    func takeOver(driveId: String) async throws
+    /// Stops making Drive `driveId` writable while it still waits for the other Mac. The
+    /// Drive stays read-only.
+    func cancelTakeOver(driveId: String) throws
     /// Unmounts every Drive, and returns once each has uploaded what it had left.
     func unmountAll() async
     /// Tells `listener` about every mount now, then whenever one changes.

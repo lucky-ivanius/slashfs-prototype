@@ -25,6 +25,9 @@ final class FakeClient: SlashfsClient, Sendable {
         var unmountFailures: [String: ClientError] = [:]
         var mounts: [String] = []
         var unmounts: [String] = []
+        var takeOverFailures: [String: ClientError] = [:]
+        var takeOvers: [String] = []
+        var takeOverCancels: [String] = []
         var unmountAlls = 0
         var listener: (any MountListener)?
         /// Every mount the Client keeps, as the listener last heard.
@@ -134,6 +137,10 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.unmountFailures[id] = error }
     }
 
+    func failTakingOver(_ id: String, with error: ClientError) {
+        state.withLock { $0.takeOverFailures[id] = error }
+    }
+
     /// Makes `unmountAll()` wait until `letUnmountingAllFinish()`, as it does while Drives
     /// upload what they have left.
     func holdUnmountingAll() {
@@ -151,11 +158,12 @@ final class FakeClient: SlashfsClient, Sendable {
     /// The Client's mount of Drive `id` is now as `report` says, and the listener hears it.
     func report(
         _ id: String, _ mountState: MountState, pendingBytes: UInt64 = 0, pending: Bool = false,
-        lastCommitAt: Date? = nil
+        lastCommitAt: Date? = nil, headAsOf: Date? = nil, takeOverFailure: String? = nil
     ) {
         let report = MountReport(
             driveId: id, mountpoint: "/Users/ada/slashfs/\(id)", state: mountState,
-            pendingBytes: pendingBytes, pending: pending, lastCommitAt: lastCommitAt)
+            pendingBytes: pendingBytes, pending: pending, lastCommitAt: lastCommitAt,
+            headAsOf: headAsOf, takeOverFailure: takeOverFailure)
         let (listener, reports) = state.withLock { state in
             state.reports[id] = report
             return (state.listener, state.reports.values.sorted { $0.driveId < $1.driveId })
@@ -172,6 +180,8 @@ final class FakeClient: SlashfsClient, Sendable {
     var signOuts: Int { state.withLock { $0.signOuts } }
     var mounts: [String] { state.withLock { $0.mounts } }
     var unmounts: [String] { state.withLock { $0.unmounts } }
+    var takeOvers: [String] { state.withLock { $0.takeOvers } }
+    var takeOverCancels: [String] { state.withLock { $0.takeOverCancels } }
     var unmountAlls: Int { state.withLock { $0.unmountAlls } }
     var isWatched: Bool { state.withLock { $0.listener != nil } }
     var calls: [String] { state.withLock { $0.calls } }
@@ -292,6 +302,25 @@ final class FakeClient: SlashfsClient, Sendable {
         }
         if let failure { throw failure }
         report(driveId, .unmounted)
+    }
+
+    func takeOver(driveId: String) async throws {
+        let (failure, report) = state.withLock { state in
+            state.takeOvers.append(driveId)
+            return (state.takeOverFailures[driveId], state.reports[driveId])
+        }
+        if let failure { throw failure }
+        // The read-only mount keeps serving, and keeps its Head's time, while it waits.
+        self.report(driveId, .takingOver, headAsOf: report?.headAsOf)
+    }
+
+    func cancelTakeOver(driveId: String) throws {
+        let report = state.withLock { state in
+            state.takeOverCancels.append(driveId)
+            return state.reports[driveId]
+        }
+        guard report?.state == .takingOver else { return }
+        self.report(driveId, .readOnly(reason: .heldElsewhere), headAsOf: report?.headAsOf)
     }
 
     func unmountAll() async {

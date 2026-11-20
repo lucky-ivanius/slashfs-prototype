@@ -298,7 +298,9 @@ files only.
   renewal, switches to read-only, Commits what is Pending, and only then lets the lease go
   to the new holder, which starts from the Head that Commit made. If the old holder has
   stopped, the new one gets the lease when it expires. The new holder asks every 2 s, and
-  its request lapses 10 s after it last asked.
+  its request lapses 10 s after it last asked. In the app, the read-only mount keeps serving
+  while the take-over waits, and Cancel leaves it as it is. Once the lease is handed over,
+  the app unmounts it and mounts the Drive again, writable.
 - A holder that finds another device holds the lease (its own expired while it was offline)
   switches to read-only. What it has Pending can't be Committed.
 - `slashfs seed` holds and renews the lease while it runs, and refuses a Drive mounted for

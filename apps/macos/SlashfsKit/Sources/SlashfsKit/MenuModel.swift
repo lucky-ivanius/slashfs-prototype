@@ -16,6 +16,9 @@ public final class MenuModel {
     public internal(set) var mounts: [String: MountReport] = [:]
     /// Why the Client refused to mount a Drive, by Drive ID, until it is mounted again.
     public internal(set) var mountFailures: [String: String] = [:]
+    /// Why the Client refused to make a Drive writable, by Drive ID, until it is asked
+    /// again.
+    public internal(set) var takeOverFailures: [String: String] = [:]
     /// Whether the app is unmounting every Drive to quit.
     public internal(set) var isQuitting = false
     /// The Drives toggled on, by Drive ID. They mount at every launch.
