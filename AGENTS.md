@@ -17,6 +17,12 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 - `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `client`, `cli`, `zg`). It uses `cargo`, not `vp`.
   - `crates/client` (`slashfs-client`) is what every Client does beyond the engine, shared by the CLI and the macOS app (ADR-0013): sign-in, Drives, the network services, and mounting, with take-over, waiting for Pending, the kept lease holder and the lost-Pending record. Its API carries no `clap`, no terminal output, no wording for a UI and no macOS types; it reports mounts as structured status and events. Platform pieces sit behind traits: `SecretStore`, which the CLI implements with the legacy Keychain, `RecordStore`, `MountAdapter`, `MemoryPressureSignal` and `LoginItem`. Its `macos` module has the macOS adapter (loopback NFS) and memory-pressure signal, and `testing` has fakes of the Relayer, the stores, the mount adapter and memory pressure. The app implements `LoginItem` itself, with `SMAppService`. Front-end code goes in the front end, and anything both front ends need goes here.
   - `crates/zg` (`slashfs-zg`) is the client's own minimal 0G client (ADR-0007). It knows only 0G concepts, and must not depend on the 0G SDK, `ethers` or another EVM library.
+  - `crates/ffi` (`slashfs-ffi`) exposes `slashfs-client` to Swift through UniFFI, as a static library the app links. Its API has async calls and a `ClientError` whose cases a UI can tell apart, and no macOS types or English for the menu. It also holds the app's `SecretStore`, the data protection keychain. It has no tests of its own. The `uniffi-bindgen` binary needs `--features bindgen`.
+- `apps/macos/` is the macOS menu bar app (ADR-0013), outside the Cargo workspace. See `apps/macos/README.md`.
+  - `SlashfsKit/` is a local Swift package: `SlashfsFFI` (the generated bindings and the XCFramework, not committed) and `SlashfsKit` (the `SlashfsClient` protocol the generated `Client` conforms to, and `MenuModel`, which turns state into the menu's words). Logic goes here, tested with Swift Testing against `FakeClient`.
+  - `slashfs/` is the app target: SwiftUI views and the AppKit and Security calls only.
+  - `project.yml` is the XcodeGen spec. Never commit `slashfs.xcodeproj`.
+  - Menu wording says "uploaded" and "another Mac", never "saved", "Commit" or "Pending".
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
 - `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session.
 - `relayer/` is the Relayer, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `relayer/`. The repo root has no `package.json`.
@@ -31,6 +37,18 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+## macOS app checks
+
+Run from `apps/macos/` before you hand off a change to the app or to `slashfs-ffi`:
+
+```sh
+scripts/build-rust.sh
+xcodegen generate
+xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64' -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
+```
+
+`scripts/build-rust.sh` rebuilds the XCFramework and the Swift bindings; run it after every Rust change. To run the app and sign in, sign it with your team (see `Config/Local.xcconfig.example`): the data protection keychain refuses an unsigned build.
 
 ## Relayer conventions
 

@@ -1,0 +1,4 @@
+// Copy to Local.xcconfig (ignored by git) and set your Apple Developer team ID, as shown
+// at developer.apple.com/account under Membership details. Xcode then makes the
+// development provisioning profile the keychain access group needs.
+DEVELOPMENT_TEAM = ABCDE12345

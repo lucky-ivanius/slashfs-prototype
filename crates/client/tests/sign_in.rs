@@ -3,14 +3,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mockito::Matcher;
 use sha2::{Digest, Sha256};
-use slashfs_client::sign_in::{self, ClerkApp, Session};
+use slashfs_client::SecretStore;
+use slashfs_client::keys::MasterKeys;
+use slashfs_client::sign_in::{self, Account, ClerkApp, Session, SignIn, SignInError};
 use slashfs_client::testing::MemorySecrets;
+use slashfs_core::crypto::MasterKey;
 
 fn app(clerk: &mockito::Server) -> ClerkApp {
     ClerkApp {
@@ -157,6 +160,7 @@ fn a_fresh_access_token_is_used_as_is() {
         access_token: "at-fresh".into(),
         refresh_token: Some("rt".into()),
         expires_at: now() + 3600,
+        account: None,
     };
     secrets.sign_in(&app, &session);
 
@@ -182,6 +186,7 @@ fn an_expiring_access_token_is_refreshed_and_the_new_session_stored() {
         access_token: "at-old".into(),
         refresh_token: Some("rt-old".into()),
         expires_at: now() + 30,
+        account: None,
     };
     secrets.sign_in(&app, &expiring);
 
@@ -207,6 +212,7 @@ fn a_revoked_refresh_token_tells_the_user_to_log_in_again() {
         access_token: "at-old".into(),
         refresh_token: Some("rt-old".into()),
         expires_at: now() - 10,
+        account: None,
     };
     secrets.sign_in(&app, &expired);
 
@@ -228,10 +234,223 @@ fn a_session_is_kept_apart_for_each_clerk_app() {
         access_token: "at-galileo".into(),
         refresh_token: None,
         expires_at: now() + 3600,
+        account: None,
     };
     secrets.sign_in(&galileo, &session);
 
     let err = sign_in::access_token(&other, &secrets).unwrap_err();
 
     assert!(err.to_string().contains("slashfs login"), "{err}");
+}
+
+#[test]
+fn signing_out_deletes_the_session_and_keeps_the_master_key() {
+    let clerk = mockito::Server::new();
+    let app = app(&clerk);
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.sign_in(
+        &app,
+        &Session {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: now() + 3600,
+            account: None,
+        },
+    );
+    let keys = MasterKeys::for_app(&app, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+    let key = MasterKey::generate();
+    keys.save("user_1", &key).unwrap();
+
+    sign_in::sign_out(&app, secrets.as_ref()).unwrap();
+
+    assert_eq!(secrets.session(&app), None);
+    let kept = keys.load("user_1").unwrap().expect("the Master Key stays");
+    assert_eq!(kept.to_bytes(), key.to_bytes());
+}
+
+#[test]
+fn signing_out_when_signed_out_does_nothing() {
+    let clerk = mockito::Server::new();
+
+    sign_in::sign_out(&app(&clerk), &MemorySecrets::default()).unwrap();
+}
+
+/// The `redirect_uri` a sign-in URL sends the browser back to.
+fn redirect_uri(sign_in_url: &str) -> url::Url {
+    let url = url::Url::parse(sign_in_url).unwrap();
+    url::Url::parse(&query_param(&url, "redirect_uri")).unwrap()
+}
+
+/// Whether anything still listens where `redirect` points.
+fn is_listening(redirect: &url::Url) -> bool {
+    let addr = (redirect.host_str().unwrap(), redirect.port().unwrap());
+    std::net::TcpStream::connect(addr).is_ok()
+}
+
+/// Comes back from the sign-in page at `sign_in_url` with `query`, as a browser would
+/// once the user finishes there.
+fn come_back(sign_in_url: &str, query: &str) {
+    let url = url::Url::parse(sign_in_url).unwrap();
+    let target = format!(
+        "{}?{}",
+        query_param(&url, "redirect_uri"),
+        query.replace("{state}", &query_param(&url, "state"))
+    );
+    std::thread::spawn(move || reqwest::blocking::get(target).unwrap().text().unwrap());
+}
+
+fn token_endpoint(clerk: &mut mockito::Server) -> mockito::Mock {
+    clerk
+        .mock("POST", "/oauth/token")
+        .with_body(r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":86400}"#)
+        .create()
+}
+
+#[test]
+fn a_sign_in_keeps_the_session_and_names_the_account() {
+    let mut clerk = mockito::Server::new();
+    token_endpoint(&mut clerk);
+    let userinfo = clerk
+        .mock("GET", "/oauth/userinfo")
+        .match_header("authorization", "Bearer at-1")
+        .with_body(r#"{"sub":"user_1","name":"Ada Lovelace","given_name":"Ada","family_name":"Lovelace","picture":"https://img.invalid/a.png"}"#)
+        .create();
+    let app = app(&clerk);
+    let secrets = MemorySecrets::default();
+
+    let sign_in = SignIn::start(&app).unwrap();
+    // The profile is what names the account.
+    let scopes = query_param(&url::Url::parse(sign_in.url()).unwrap(), "scope");
+    assert!(scopes.split(' ').any(|s| s == "profile"), "{scopes}");
+    come_back(sign_in.url(), "code=the-code&state={state}");
+    let account = sign_in.finish(&secrets).unwrap();
+
+    userinfo.assert();
+    assert_eq!(account.name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(secrets.session(&app).unwrap().access_token, "at-1");
+    assert_eq!(sign_in::account(&app, &secrets).unwrap(), Some(account));
+}
+
+#[test]
+fn an_account_whose_profile_cannot_be_read_is_still_signed_in() {
+    let mut clerk = mockito::Server::new();
+    token_endpoint(&mut clerk);
+    clerk
+        .mock("GET", "/oauth/userinfo")
+        .with_status(503)
+        .create();
+    let app = app(&clerk);
+    let secrets = MemorySecrets::default();
+
+    let sign_in = SignIn::start(&app).unwrap();
+    come_back(sign_in.url(), "code=the-code&state={state}");
+    let account = sign_in.finish(&secrets).unwrap();
+
+    assert_eq!(account, Account::default());
+    assert_eq!(sign_in::account(&app, &secrets).unwrap(), Some(account));
+}
+
+#[test]
+fn with_no_session_there_is_no_account() {
+    let clerk = mockito::Server::new();
+
+    assert_eq!(
+        sign_in::account(&app(&clerk), &MemorySecrets::default()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn cancelling_a_sign_in_stops_listening_and_keeps_nothing() {
+    let mut clerk = mockito::Server::new();
+    let token = clerk.mock("POST", "/oauth/token").expect(0).create();
+    let app = app(&clerk);
+    let secrets = Arc::new(MemorySecrets::default());
+
+    let sign_in = SignIn::start(&app).unwrap();
+    let redirect = redirect_uri(sign_in.url());
+    let cancel = sign_in.canceller();
+    let waiting = {
+        let secrets = Arc::clone(&secrets);
+        std::thread::spawn(move || sign_in.finish(secrets.as_ref()))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(is_listening(&redirect));
+    cancel.cancel();
+    let err = waiting.join().unwrap().unwrap_err();
+
+    assert!(matches!(err, SignInError::Cancelled), "{err:?}");
+    assert!(!is_listening(&redirect));
+    assert_eq!(secrets.session(&app), None);
+    token.assert();
+}
+
+#[test]
+fn a_sign_in_cancelled_before_it_waits_ends_at_once() {
+    let clerk = mockito::Server::new();
+    let sign_in = SignIn::start(&app(&clerk)).unwrap();
+    sign_in.canceller().cancel();
+
+    let err = sign_in.finish(&MemorySecrets::default()).unwrap_err();
+
+    assert!(matches!(err, SignInError::Cancelled), "{err:?}");
+}
+
+#[test]
+fn a_sign_in_nobody_finishes_times_out_and_stops_listening() {
+    let clerk = mockito::Server::new();
+    let app = app(&clerk);
+    let secrets = MemorySecrets::default();
+
+    let sign_in = SignIn::start(&app)
+        .unwrap()
+        .with_timeout(Duration::from_millis(200));
+    let redirect = redirect_uri(sign_in.url());
+    let err = sign_in.finish(&secrets).unwrap_err();
+
+    assert!(matches!(err, SignInError::TimedOut), "{err:?}");
+    assert!(!is_listening(&redirect));
+    assert_eq!(secrets.session(&app), None);
+}
+
+#[test]
+fn a_sign_in_declined_in_the_browser_says_why() {
+    let clerk = mockito::Server::new();
+    let sign_in = SignIn::start(&app(&clerk)).unwrap();
+    come_back(
+        sign_in.url(),
+        "error=access_denied&error_description=The+user+denied+access&state={state}",
+    );
+
+    let err = sign_in.finish(&MemorySecrets::default()).unwrap_err();
+
+    assert!(
+        matches!(&err, SignInError::Declined(reason) if reason == "The user denied access"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn refreshing_the_access_token_keeps_who_signed_in() {
+    let mut clerk = mockito::Server::new();
+    token_endpoint(&mut clerk);
+    let app = app(&clerk);
+    let secrets = MemorySecrets::default();
+    let ada = Account {
+        name: Some("Ada Lovelace".into()),
+    };
+    secrets.sign_in(
+        &app,
+        &Session {
+            access_token: "at-old".into(),
+            refresh_token: Some("rt-old".into()),
+            expires_at: now() + 30,
+            account: Some(ada.clone()),
+        },
+    );
+
+    sign_in::access_token(&app, &secrets).unwrap();
+
+    assert_eq!(secrets.session(&app).unwrap().access_token, "at-1");
+    assert_eq!(sign_in::account(&app, &secrets).unwrap(), Some(ada));
 }

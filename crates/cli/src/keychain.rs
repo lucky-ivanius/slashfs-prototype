@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use security_framework::passwords::{get_generic_password, set_generic_password};
+use security_framework::passwords::{
+    delete_generic_password, get_generic_password, set_generic_password,
+};
 use slashfs_client::{SecretKind, SecretStore};
 
 /// `errSecItemNotFound`.
@@ -61,5 +63,15 @@ impl SecretStore for Keychain {
     fn save(&self, kind: SecretKind, account: &str, secret: &[u8]) -> Result<()> {
         set_generic_password(Self::service(kind), account, secret)
             .map_err(|e| anyhow!("saving {} to the Keychain: {e}", Self::description(kind)))
+    }
+
+    fn delete(&self, kind: SecretKind, account: &str) -> Result<()> {
+        match delete_generic_password(Self::service(kind), account) {
+            Err(e) if e.code() != ERR_SEC_ITEM_NOT_FOUND => Err(anyhow!(
+                "deleting {} from the Keychain: {e}",
+                Self::description(kind)
+            )),
+            _ => Ok(()),
+        }
     }
 }

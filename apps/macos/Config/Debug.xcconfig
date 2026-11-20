@@ -1,0 +1,2 @@
+// The Debug build's settings beyond project.yml: the developer's own signing team.
+#include? "Local.xcconfig"
