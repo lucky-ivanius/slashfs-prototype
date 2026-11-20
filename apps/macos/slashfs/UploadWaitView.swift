@@ -106,13 +106,3 @@ private struct UploadWaitRowView: View {
         .accessibilityElement(children: .combine)
     }
 }
-
-/// A 1pt line between rows, at the hairline's 8% of the ink.
-struct Hairline: View {
-    var body: some View {
-        Rectangle()
-            .fill(Brand.hairline)
-            .frame(height: 1)
-            .accessibilityHidden(true)
-    }
-}

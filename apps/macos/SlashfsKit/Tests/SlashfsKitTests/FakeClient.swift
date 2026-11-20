@@ -33,6 +33,9 @@ final class FakeClient: SlashfsClient, Sendable {
         var discards = 0
         /// Whether `discardPending()` gave up on what the Drives being unmounted had left.
         var discarded = false
+        /// Whether `unmountAll()` keeps waiting after `discardPending()`, as when letting go
+        /// of the Writer Leases waits for a Relayer that can't be reached.
+        var holdsAfterDiscarding = false
         var listener: (any MountListener)?
         /// Every mount the Client keeps, as the listener last heard.
         var reports: [String: MountReport] = [:]
@@ -153,6 +156,12 @@ final class FakeClient: SlashfsClient, Sendable {
     /// upload what they have left.
     func holdUnmountingAll() {
         state.withLock { $0.holdsUnmountingAll = true }
+    }
+
+    /// Makes `unmountAll()` keep waiting after `discardPending()`, until
+    /// `letUnmountingAllFinish()`.
+    func holdUnmountingAllAfterDiscarding() {
+        state.withLock { $0.holdsAfterDiscarding = true }
     }
 
     func letUnmountingAllFinish() {
@@ -365,10 +374,11 @@ final class FakeClient: SlashfsClient, Sendable {
     }
 
     func discardPending() {
-        let waiting = state.withLock { state in
+        let waiting: CheckedContinuation<Void, Never>? = state.withLock { state in
             state.discards += 1
             state.calls.append("discardPending")
             state.discarded = true
+            guard !state.holdsAfterDiscarding else { return nil }
             defer { state.unmountingAll = nil }
             return state.unmountingAll
         }

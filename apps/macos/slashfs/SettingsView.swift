@@ -16,8 +16,8 @@ struct SettingsView: View {
                     .buttonStyle(.outline)
                     .disabled(!model.canRemoveThisMac)
             }
-            if case .removeFailed = model.problem, let title = model.problemLines.first {
-                ProblemText(title: title, detail: model.problemLines.dropFirst().first)
+            if let title = model.removeThisMacProblemLines.first {
+                ProblemText(title: title, detail: model.removeThisMacProblemLines.dropFirst().first)
                     .padding(.bottom, 16)
             }
             SettingsRow(title: "slashfs", detail: Self.version) {
@@ -54,9 +54,9 @@ struct SettingsView: View {
     /// This build's version, such as "Version 0.1.0 (1)".
     private static var version: String {
         let info = Bundle.main.infoDictionary ?? [:]
-        let version = info["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info["CFBundleVersion"] as? String ?? "?"
-        return String(localized: "Version \(version) (\(build))")
+        return MenuModel.version(
+            info["CFBundleShortVersionString"] as? String ?? "?",
+            build: info["CFBundleVersion"] as? String ?? "?")
     }
 }
 

@@ -3,8 +3,11 @@ import Foundation
 /// Why the app unmounts every Drive and waits until each has uploaded what it had left
 /// (SPEC §5.8). The wait window words itself after it.
 public enum LeaveReason: Equatable, Sendable {
+    /// The app quits.
     case quit
+    /// This Mac signs out, keeping the Master Key.
     case signOut
+    /// This Mac signs out and deletes the Master Key ("Remove This Mac…").
     case removeThisMac
 }
 
@@ -18,10 +21,13 @@ public struct UploadWait: Equatable, Sendable {
     public let driveIDs: [String]
     /// Whether the user chose to go on anyway, giving up on what is left.
     public internal(set) var isDiscarding = false
+    /// Whether the wait window was asked for, so it is asked for once by itself.
+    var hasShownWindow = false
 }
 
 /// One Drive in the wait window, and what it has left.
 public struct UploadWaitRow: Equatable, Sendable, Identifiable {
+    /// Where the Drive's upload stands, for the row's icon.
     public enum State: Equatable, Sendable {
         /// It still uploads, or unmounts.
         case uploading
@@ -33,11 +39,14 @@ public struct UploadWaitRow: Equatable, Sendable, Identifiable {
 
     /// The Drive's ID.
     public let id: String
+    /// The Drive's name.
     public let name: String
     /// What it has left, in a few words.
     public let detail: String
+    /// Where its upload stands.
     public let state: State
 
+    /// A row for Drive `id`, called `name`.
     public init(id: String, name: String, detail: String, state: State) {
         self.id = id
         self.name = name
@@ -46,25 +55,14 @@ public struct UploadWaitRow: Equatable, Sendable, Identifiable {
     }
 }
 
-/// A warning before something that can't be undone: its title, what it costs, and the
-/// buttons that go on and that don't.
-public struct Warning: Equatable, Sendable {
-    public let title: String
-    public let message: String
-    public let confirm: String
-    public let cancel: String
-
-    public init(title: String, message: String, confirm: String, cancel: String) {
-        self.title = title
-        self.message = message
-        self.confirm = confirm
-        self.cancel = cancel
-    }
-}
-
 // MARK: - Waiting for uploads
 
 extension MenuModel {
+    /// How long "… Anyway" lets the Client let go of the Writer Leases before the wait ends
+    /// without it. Offline, letting go waits for a Relayer it can't reach; the leases then
+    /// expire by themselves.
+    public static let discardGrace = Duration.seconds(2)
+
     /// Unmounts every Drive and waits until each has uploaded what it had left, or until
     /// ``leaveAnyway()`` gives up on it. The wait window shows meanwhile if anything is
     /// left to upload. Quit, Sign Out and Remove This Mac all wait here. No Drive can mount
@@ -73,19 +71,39 @@ extension MenuModel {
         guard let client else { return }
         isUnmountingAll = true
         let ids = mounts.values.filter { !$0.isOver }.map(\.driveId)
+        unmountedHere.formUnion(ids)
         uploadWait = UploadWait(reason: reason, driveIDs: ids.sorted(by: byName))
-        if showsBadge {
-            showUploadWait()
+        showUploadWaitOnceUploading()
+        waits += 1
+        await withCheckedContinuation { continuation in
+            endWait = continuation
+            Task {
+                await client.unmountAll()
+                self.endTheWait()
+            }
         }
-        await client.unmountAll()
         uploadWait = nil
     }
 
-    /// Asks the app to show the wait window, as when the wait begins with something left to
-    /// upload.
+    /// Lets the running wait for uploads return, once.
+    private func endTheWait() {
+        endWait?.resume()
+        endWait = nil
+    }
+
+    /// Asks the app to show the wait window, as the menu does while the app waits.
     public func showUploadWait() {
         guard uploadWait != nil else { return }
+        uploadWait?.hasShownWindow = true
         uploadWaitWindowRequests += 1
+    }
+
+    /// Asks for the wait window once something is left to upload: when the wait begins, or
+    /// when an unmount hands a Drive writes the Mac still held. A wait with nothing to
+    /// upload ends without a window.
+    func showUploadWaitOnceUploading() {
+        guard let wait = uploadWait, !wait.hasShownWindow, showsBadge else { return }
+        showUploadWait()
     }
 
     /// Gives up on what the Drives have left to upload, once the user has confirmed
@@ -95,6 +113,11 @@ extension MenuModel {
         wait.isDiscarding = true
         uploadWait = wait
         client.discardPending()
+        let discarded = waits
+        Task {
+            try? await Task.sleep(for: Self.discardGrace)
+            if waits == discarded { endTheWait() }
+        }
     }
 
     /// Whether Drive `a` sorts before Drive `b`, by name as Finder sorts them.
@@ -191,6 +214,7 @@ extension MenuModel {
         return [.button(text, .showUploadWait)]
     }
 
+    /// What a Drive's row says, and its icon, from its mount's last report.
     private func waitStatus(of report: MountReport?) -> (String, UploadWaitRow.State) {
         guard let report else {
             return (String(localized: "Nothing left to upload"), .uploaded)

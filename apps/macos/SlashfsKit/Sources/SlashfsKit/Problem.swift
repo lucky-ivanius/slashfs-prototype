@@ -12,7 +12,7 @@ public enum Problem: Equatable, Sendable {
     case signOutFailed(String)
     /// Removing this Mac failed, so it is still signed in if it was, and keeps its Master
     /// Key. It holds the Client's detail.
-    case removeFailed(String)
+    case removeThisMacFailed(String)
     /// The Keychain couldn't be read. It holds the Client's detail.
     case keychainUnreadable(String)
     /// The Drive named `drive` didn't unmount, as when files are open on it. It holds the

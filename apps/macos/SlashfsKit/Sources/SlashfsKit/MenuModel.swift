@@ -58,6 +58,14 @@ public final class MenuModel {
     /// is not the user unmounting them, and no Drive may mount meanwhile.
     var isUnmountingAll = false
     /// Signing out or removing this Mac, from its wait until it is done. Quit waits for it.
+    /// The Drives the app unmounted to quit, sign out or remove this Mac, by Drive ID, until
+    /// their reports say so. Their mounts ending is not the user ejecting them, even when
+    /// the report comes after the wait.
+    @ObservationIgnored var unmountedHere: Set<String> = []
+    /// Ends the running wait for uploads, from the Client or after "… Anyway".
+    @ObservationIgnored var endWait: CheckedContinuation<Void, Never>?
+    /// Counts waits, so a late "… Anyway" timer leaves a newer wait alone.
+    @ObservationIgnored var waits = 0
     var leaving: Task<Void, Never>?
     /// Hears the Client's mount reports, in order, for as long as the app runs.
     @ObservationIgnored var updates: Task<Void, Never>?
@@ -173,22 +181,8 @@ public final class MenuModel {
     /// for the next sign-in.
     public func signOut() async {
         guard let client, case .signedIn = signIn, !isQuitting, leaving == nil else { return }
-        await leave {
-            let attempt = self.nextAttempt()
-            self.problem = nil
-            await self.waitForUploads(.signOut)
-            do {
-                try await client.signOut()
-                self.isUnmountingAll = false
-                guard attempt == self.attempts else { return }
-                await self.signedOut()
-            } catch {
-                self.isUnmountingAll = false
-                guard attempt == self.attempts else { return }
-                self.problem = .signOutFailed(Self.detail(of: error))
-                // Still signed in, so the Drives toggled on mount again.
-                await self.listDrives()
-            }
+        await leave(.signOut, failing: Problem.signOutFailed) {
+            try await client.signOut()
         }
     }
 
@@ -208,6 +202,11 @@ public final class MenuModel {
         return account.name.map { String(localized: "Signed in as \($0)") } ?? String(localized: "Signed in")
     }
 
+    /// This build's version as About shows it, such as "Version 0.1.0 (1)".
+    public static func version(_ short: String, build: String) -> String {
+        String(localized: "Version \(short) (\(build))")
+    }
+
     /// The warning before "Remove This Mac…": coming back needs the Recovery Phrase.
     public var removeThisMacWarning: Warning {
         Warning(
@@ -225,28 +224,19 @@ public final class MenuModel {
     /// too. It works signed out as well, since signing out keeps the Master Key.
     public func removeThisMac() async {
         guard let client, canRemoveThisMac else { return }
-        await leave {
-            let attempt = self.nextAttempt()
-            self.problem = nil
-            await self.waitForUploads(.removeThisMac)
-            do {
-                try await client.removeDevice()
-                self.isUnmountingAll = false
-                self.toggledOn = []
-                self.toggles?.driveIDs = []
-                self.keptProgress?.progress = nil
-                self.opensWhenMounted = []
-                guard attempt == self.attempts else { return }
-                await self.signedOut()
-            } catch {
-                self.isUnmountingAll = false
-                guard attempt == self.attempts else { return }
-                self.problem = .removeFailed(Self.detail(of: error))
-                if case .signedIn = self.signIn {
-                    await self.listDrives()
-                }
-            }
+        await leave(.removeThisMac, failing: Problem.removeThisMacFailed) {
+            try await client.removeDevice()
+            self.toggledOn = []
+            self.toggles?.driveIDs = []
+            self.keptProgress?.progress = nil
+            self.opensWhenMounted = []
         }
+    }
+
+    /// The lines Settings shows when "Remove This Mac…" failed, or none.
+    public var removeThisMacProblemLines: [String] {
+        guard case .removeThisMacFailed = problem else { return [] }
+        return problemLines
     }
 
     /// Quits once every Drive is unmounted and has uploaded what it had left, or the user
@@ -263,10 +253,32 @@ public final class MenuModel {
         }
     }
 
-    /// Runs `work`, signing out or removing this Mac, as the one thing leaving. Quit waits
-    /// for it.
-    private func leave(_ work: @escaping @MainActor () async -> Void) async {
-        let task = Task { await work() }
+    /// Signs out or removes this Mac, as the one thing leaving, which Quit waits for: waits
+    /// for the uploads, then runs `finish`. If `finish` fails, the problem says why and a
+    /// Mac still signed in mounts its Drives again, unless the app quits meanwhile.
+    private func leave(
+        _ reason: LeaveReason, failing problem: @escaping (String) -> Problem,
+        finish: @escaping @MainActor () async throws -> Void
+    ) async {
+        let task = Task {
+            let attempt = self.nextAttempt()
+            self.problem = nil
+            await self.waitForUploads(reason)
+            do {
+                try await finish()
+                // A Quit asked for meanwhile keeps every Drive unmounted.
+                self.isUnmountingAll = self.isQuitting
+                guard attempt == self.attempts else { return }
+                await self.signedOut()
+            } catch {
+                self.isUnmountingAll = self.isQuitting
+                guard attempt == self.attempts else { return }
+                self.problem = problem(Self.detail(of: error))
+                if case .signedIn = self.signIn, !self.isQuitting {
+                    await self.listDrives()
+                }
+            }
+        }
         leaving = task
         await task.value
         leaving = nil
@@ -379,7 +391,7 @@ extension MenuModel {
             [.label(String(localized: "Sign-in didn't complete")), .label(Self.cut(detail))]
         case .signOutFailed(let detail):
             [.label(String(localized: "Sign-out didn't complete")), .label(Self.cut(detail))]
-        case .removeFailed(let detail):
+        case .removeThisMacFailed(let detail):
             [.label(String(localized: "Couldn't remove this Mac")), .label(Self.cut(detail))]
         case .keychainUnreadable(let detail):
             [.label(String(localized: "slashfs couldn't read the Keychain")), .label(Self.cut(detail))]

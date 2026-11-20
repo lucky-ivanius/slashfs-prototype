@@ -51,6 +51,7 @@ struct Net {
 }
 
 impl Net {
+    /// Cuts 0G off: every Commit fails from now on, so what is Pending stays Pending.
     fn go_down(&self) {
         self.down.store(true, Ordering::SeqCst);
     }

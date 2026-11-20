@@ -95,6 +95,24 @@ struct MenuModelUploadWaitTests {
         await quitting.value
     }
 
+    @Test func theWaitWindowOpensOnceAnUploadBeginsDuringTheWait() async throws {
+        let model = try await uploading()
+        client.report("work", .writable)
+        try await waitUntil { !model.showsBadge }
+        let quitting = try await waiting { await model.quit() }
+        #expect(model.uploadWaitWindowRequests == 0)
+
+        // Unmounting hands the Drive the writes the Mac still held, and it uploads them.
+        client.report("work", .unmounting, pendingBytes: 5, pending: true)
+        try await waitUntil { model.uploadWaitWindowRequests == 1 }
+        client.report("work", .unmounting, pendingBytes: 3, pending: true)
+        try await waitUntil { model.uploadWaitRows.last?.detail == "3 bytes left to upload" }
+
+        #expect(model.uploadWaitWindowRequests == 1)
+        client.letUnmountingAllFinish()
+        await quitting.value
+    }
+
     @Test func theMenuSaysItQuitsOnceEverythingIsUploadedAndReopensTheWindow() async throws {
         let model = try await uploading()
         let quitting = try await waiting { await model.quit() }
@@ -126,6 +144,20 @@ struct MenuModelUploadWaitTests {
         #expect(client.calls == ["unmountAll", "discardPending"])
         #expect(model.uploadWait == nil)
         #expect(model.isQuitting)
+    }
+
+    @Test func quitAnywayQuitsWithinMomentsEvenWhileTheClientStillLetsGo() async throws {
+        let model = try await uploading()
+        client.holdUnmountingAllAfterDiscarding()
+        let quitting = try await waiting { await model.quit() }
+        let start = ContinuousClock.now
+
+        model.leaveAnyway()
+        await quitting.value
+
+        #expect(ContinuousClock.now - start < MenuModel.discardGrace + .seconds(1))
+        #expect(model.uploadWait == nil)
+        client.letUnmountingAllFinish()
     }
 
     @Test func theWarningNamesEveryDriveWithChangesLeft() async throws {
@@ -192,6 +224,22 @@ struct MenuModelUploadWaitTests {
         await quitting.value
         #expect(client.calls == ["unmountAll", "signOut"])
         await signingOut.value
+    }
+
+    @Test func quittingWhileASignOutFailsMountsNothingAgain() async throws {
+        client.failSigningOut(with: .Failed(detail: "deleting the sign-in session from the Keychain"))
+        let model = try await uploading()
+        let signingOut = try await waiting { await model.signOut() }
+        let quitting = Task { await model.quit() }
+        try await waitUntil { model.uploadWait?.reason == .quit }
+        let mountsBefore = client.mounts
+
+        client.letUnmountingAllFinish()
+        await quitting.value
+        await signingOut.value
+
+        #expect(client.mounts == mountsBefore)
+        #expect(model.isQuitting)
     }
 
     // MARK: Sign Out
@@ -278,7 +326,10 @@ struct MenuModelUploadWaitTests {
 
         await model.removeThisMac()
 
-        #expect(model.problem == .removeFailed("deleting the Master Key from the Keychain"))
+        #expect(model.problem == .removeThisMacFailed("deleting the Master Key from the Keychain"))
+        #expect(model.removeThisMacProblemLines == [
+            "Couldn't remove this Mac", "deleting the Master Key from the Keychain",
+        ])
         #expect(model.menu.prefix(2) == [
             .label("Couldn't remove this Mac"), .label("deleting the Master Key from the Keychain"),
         ])
@@ -294,6 +345,10 @@ struct MenuModelUploadWaitTests {
         await model.removeThisMac()
 
         #expect(model.thisMacLine == "Not signed in")
+    }
+
+    @Test func aboutShowsTheVersionAndBuild() {
+        #expect(MenuModel.version("0.1.0", build: "7") == "Version 0.1.0 (7)")
     }
 
     @Test func nothingIsRemovedWhileQuitting() async throws {

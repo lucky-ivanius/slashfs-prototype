@@ -266,6 +266,12 @@ fn signed_in_with_a_master_key_and_holders(app: &ClerkApp) -> (Arc<MemorySecrets
     (secrets, key)
 }
 
+/// The holder ID `secrets` keeps for Drive `drive_id`, read without making one.
+fn kept_holder_id(secrets: &MemorySecrets, drive_id: &[u8; 32]) -> Option<Vec<u8>> {
+    let account: String = drive_id.iter().map(|b| format!("{b:02x}")).collect();
+    secrets.load(SecretKind::LeaseHolder, &account).unwrap()
+}
+
 #[test]
 fn signing_out_deletes_the_session_and_the_holder_ids_and_keeps_the_master_key() {
     let clerk = mockito::Server::new();
@@ -277,11 +283,7 @@ fn signing_out_deletes_the_session_and_the_holder_ids_and_keeps_the_master_key()
 
     assert_eq!(secrets.session(&app), None);
     for drive_id in [[1u8; 32], [2u8; 32]] {
-        let account: String = drive_id.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            secrets.load(SecretKind::LeaseHolder, &account).unwrap(),
-            None
-        );
+        assert_eq!(kept_holder_id(&secrets, &drive_id), None);
     }
     assert_ne!(kept_holder(secrets.as_ref(), &[1u8; 32]).unwrap(), holder);
     let keys = MasterKeys::for_app(&app, Arc::clone(&secrets) as Arc<dyn SecretStore>);
@@ -310,12 +312,7 @@ fn removing_this_device_signs_out_and_deletes_the_master_key_too() {
         keys.load("user_1").unwrap().is_none(),
         "the Master Key is gone"
     );
-    assert_eq!(
-        secrets
-            .load(SecretKind::LeaseHolder, &"01".repeat(32))
-            .unwrap(),
-        None
-    );
+    assert_eq!(kept_holder_id(&secrets, &[1u8; 32]), None);
 }
 
 #[test]

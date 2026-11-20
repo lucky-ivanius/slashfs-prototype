@@ -89,7 +89,8 @@ wait until each has uploaded what it had left. If anything is left, a window lis
 with what it has left to upload and closes by itself once nothing is; meanwhile the menu says
 "Quitting once everything is uploaded…" (or signing out, or removing this Mac) and reopens
 the window. "Quit Anyway…" ("Sign Out Anyway…", "Remove Anyway…") warns what is lost, then
-gives up on it. Sign Out then deletes the session and the Writer Lease holder IDs and keeps
+gives up on it, and goes on within 2 seconds even if the Writer Leases can't be let go of,
+as offline, since they expire by themselves. Sign Out then deletes the session and the Writer Lease holder IDs and keeps
 the Master Key, so signing back in on this Mac needs no Recovery Phrase. "Remove This Mac…"
 first warns that the Recovery Phrase is needed to come back, then deletes the Master Key too,
 and forgets the toggles and any setup progress. Quitting while Sign Out waits quits once

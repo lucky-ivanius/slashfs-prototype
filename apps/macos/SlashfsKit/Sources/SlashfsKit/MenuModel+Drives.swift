@@ -184,8 +184,11 @@ extension MenuModel {
     func apply(_ reports: [MountReport]) {
         let earlier = mounts
         mounts = Dictionary(reports.map { ($0.driveId, $0) }, uniquingKeysWith: { _, last in last })
+        showUploadWaitOnceUploading()
+        let endedHere = unmountedHere.filter { mounts[$0]?.isOver ?? true }
+        unmountedHere.subtract(endedHere)
         guard case .signedIn = signIn, !isUnmountingAll else { return }
-        for report in reports where report.state == .unmounted {
+        for report in reports where report.state == .unmounted && !endedHere.contains(report.driveId) {
             // The app didn't unmount it, so the user did, as with Eject in Finder.
             if let before = earlier[report.driveId], !before.isOver, toggledOn.contains(report.driveId) {
                 remember(report.driveId, on: false)
