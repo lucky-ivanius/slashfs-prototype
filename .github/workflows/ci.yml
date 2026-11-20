@@ -45,6 +45,27 @@ jobs:
       - run: cargo test --locked -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
         timeout-minutes: 5
 
+  # The macOS app (ADR-0013): builds slashfs-ffi as an XCFramework with fresh Swift
+  # bindings, generates the Xcode project, builds the app unsigned, and runs the Swift tests.
+  # A broken binding fails to compile or link here.
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/macos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - run: xcodebuild -version
+      - run: scripts/build-rust.sh
+      - run: xcodegen generate
+      - run: >-
+          xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64'
+          -derivedDataPath build CODE_SIGNING_ALLOWED=NO build test
+
   relayer:
     runs-on: ubuntu-latest
     timeout-minutes: 15

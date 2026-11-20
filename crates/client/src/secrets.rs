@@ -39,4 +39,12 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Returns an error if the store can't be written.
     fn save(&self, kind: SecretKind, account: &str, secret: &[u8]) -> Result<()>;
+
+    /// Deletes the secret of `kind` kept under `account`. Deleting one that isn't there
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store can't be written.
+    fn delete(&self, kind: SecretKind, account: &str) -> Result<()>;
 }

@@ -108,9 +108,9 @@ One Cargo workspace:
   Relayer and the keys from the Keychain.
 
 Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
-(the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsCore` that
-wraps the generated bindings and the XCFramework, and a script that builds the Rust side for
-`aarch64-apple-darwin` and regenerates the bindings. Later platforms get their own
+(the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsKit` that
+wraps the generated bindings and the XCFramework and holds the menu model, and a script that
+builds the Rust side for `aarch64-apple-darwin` and regenerates the bindings. Later platforms get their own
 `apps/<platform>/` over the same `slashfs-ffi`.
 
 The 0G storage adapter reads and commits only through `crates/zg`, which replaced the official

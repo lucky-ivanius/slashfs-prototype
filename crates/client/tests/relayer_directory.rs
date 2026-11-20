@@ -35,6 +35,7 @@ fn signed_in(app: &ClerkApp, access_token: &str, expires_in: u64) -> Arc<MemoryS
         access_token: access_token.to_string(),
         refresh_token: Some("rt-old".to_string()),
         expires_at: now() + expires_in,
+        account: None,
     };
     secrets.sign_in(app, &session);
     secrets

@@ -1,17 +1,21 @@
 //! Signing in with Clerk (SPEC §4.2), and the access token every Relayer call carries.
 //!
-//! [`login`] runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's OAuth
-//! application, a public client. It opens the system browser at Clerk's sign-in page and
-//! waits for the redirect on a one-shot listener at `http://127.0.0.1:<random port>/callback`,
-//! then exchanges the code for an access token and a refresh token.
+//! A [`SignIn`] runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
+//! OAuth application, a public client. It listens for the redirect on a one-shot listener at
+//! `http://127.0.0.1:<random port>/callback`, and gives the front end Clerk's sign-in page to
+//! show in the system browser. Once the browser comes back, it exchanges the code for an
+//! access token and a refresh token, and reads the account's profile to name it. A front end
+//! can cancel it while it waits, and it gives up after five minutes; either way nothing is
+//! left listening. [`login`] does all of that in one call, for a terminal.
 //!
-//! The session (the tokens and when the access token expires) is kept in a
-//! [`SecretStore`], one per Clerk app. No Drive data is involved. When the access token is
-//! about to expire, [`access_token`] refreshes it.
+//! The session (the tokens, when the access token expires, and the [`Account`]) is kept in
+//! a [`SecretStore`], one per Clerk app. No Drive data is involved. When the access token is
+//! about to expire, [`access_token`] refreshes it. [`sign_out`] deletes the session.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,15 +27,20 @@ use sha2::{Digest, Sha256};
 
 use crate::secrets::{SecretKind, SecretStore};
 
-/// How long `slashfs login` waits for the browser to come back.
+/// How long a sign-in waits for the browser to come back.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How often a waiting sign-in looks for the browser, and for a cancel.
+const CALLBACK_POLL: Duration = Duration::from_millis(50);
 
 /// Refresh an access token this long before it expires, so a call never carries one that
 /// lapses on the way.
 const REFRESH_MARGIN_SECS: u64 = 120;
 
-/// `offline_access` is what makes Clerk issue a refresh token.
-const SCOPES: &str = "offline_access";
+/// `offline_access` is what makes Clerk issue a refresh token, and `profile` what lets the
+/// sign-in read the account's name. They are the scopes the slashfs OAuth application
+/// allows.
+const SCOPES: &str = "offline_access profile";
 
 /// A Clerk instance's OAuth application, which `slashfs` signs in through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +73,41 @@ pub struct Session {
     pub refresh_token: Option<String>,
     /// When the access token expires, in seconds since the Unix epoch.
     pub expires_at: u64,
+    /// Who signed in. Sessions kept before accounts were recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
+}
+
+/// Who is signed in, as their Clerk profile names them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// The account's name. `None` if the profile has none, or the sign-in couldn't read
+    /// it.
+    pub name: Option<String>,
+}
+
+/// Why a [`SignIn`] ended without signing in. The messages are for a terminal; a UI
+/// words the cases itself.
+#[derive(Debug, thiserror::Error)]
+pub enum SignInError {
+    /// The front end cancelled it.
+    #[error("sign-in was cancelled")]
+    Cancelled,
+    /// The browser didn't come back in time. Clerk turns an account that isn't invited
+    /// away on its own sign-in page and never redirects back, so that ends here too.
+    #[error(
+        "sign-in timed out: nobody finished signing in in the browser. If your account \
+         isn't on the invite list, the sign-in page won't let you finish"
+    )]
+    TimedOut,
+    /// The browser came back with an error, such as the user declining access. It holds
+    /// Clerk's description.
+    #[error("sign-in did not complete: {0}")]
+    Declined(String),
+    /// Anything else: a redirect that doesn't match, Clerk refusing the code or being
+    /// unreachable, or the store failing.
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
 }
 
 impl std::fmt::Debug for Session {
@@ -94,6 +138,171 @@ pub(crate) fn save_session(
     secrets.save(SecretKind::Session, &app.account(), &bytes)
 }
 
+/// A sign-in in progress: a listener waiting for the browser to come back from Clerk's
+/// sign-in page. Dropping it stops listening.
+pub struct SignIn {
+    app: ClerkApp,
+    listener: TcpListener,
+    url: String,
+    redirect_uri: String,
+    verifier: String,
+    state: String,
+    timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIn")
+            .field("redirect_uri", &self.redirect_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignIn {
+    /// Starts signing in to `app`: listens for the browser's redirect, and makes the
+    /// sign-in page's URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it can't listen on the loopback interface, or the issuer is not
+    /// a URL.
+    pub fn start(app: &ClerkApp) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").context("listening for the sign-in")?;
+        let redirect_uri = format!(
+            "http://127.0.0.1:{}/callback",
+            listener.local_addr()?.port()
+        );
+        let verifier = random_token(32);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = random_token(16);
+
+        let mut url = url::Url::parse(&app.endpoint("/oauth/authorize"))
+            .with_context(|| format!("the Clerk issuer {} is not a URL", app.issuer))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &app.client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", SCOPES)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state);
+        Ok(Self {
+            app: app.clone(),
+            listener,
+            url: url.into(),
+            redirect_uri,
+            verifier,
+            state,
+            timeout: CALLBACK_TIMEOUT,
+            cancelled: Arc::default(),
+        })
+    }
+
+    /// Clerk's sign-in page, for the front end to show in the system browser.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Waits `timeout` for the browser instead of five minutes.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// A handle that cancels this sign-in from another thread.
+    #[must_use]
+    pub fn canceller(&self) -> CancelSignIn {
+        CancelSignIn(Arc::clone(&self.cancelled))
+    }
+
+    /// Waits for the browser to come back, then exchanges the code for a session, keeps
+    /// it in `secrets`, and returns who signed in. The listener has stopped by the time it
+    /// returns, whatever the outcome.
+    ///
+    /// An account whose profile can't be read still signs in, with no name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignInError::Cancelled`] once [`CancelSignIn::cancel`] is called,
+    /// [`SignInError::TimedOut`] if the browser does not come back in time,
+    /// [`SignInError::Declined`] if it comes back with an error, and
+    /// [`SignInError::Failed`] if the redirect does not match this sign-in, Clerk refuses
+    /// the code, or the session cannot be kept.
+    pub fn finish(self, secrets: &dyn SecretStore) -> Result<Account, SignInError> {
+        let Self {
+            app,
+            listener,
+            redirect_uri,
+            verifier,
+            state,
+            timeout,
+            cancelled,
+            ..
+        } = self;
+        let (stream, params) = wait_for_callback(&listener, timeout, &cancelled)?;
+        drop(listener);
+
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let outcome = (|| {
+            if let Some(error) = param("error") {
+                let detail = param("error_description").unwrap_or(error);
+                return Err(SignInError::Declined(detail.to_string()));
+            }
+            if param("state") != Some(state.as_str()) {
+                return Err(anyhow!(
+                    "the sign-in redirect does not belong to this sign-in; sign in again"
+                )
+                .into());
+            }
+            let code = param("code").context("the sign-in redirect carried no code")?;
+            let tokens = token_request(
+                &app,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("redirect_uri", &redirect_uri),
+                    ("client_id", &app.client_id),
+                    ("code_verifier", &verifier),
+                ],
+            )?;
+            Ok(tokens)
+        })();
+        answer_browser(stream, outcome.is_ok());
+
+        let mut session = outcome?.into_session(None, now());
+        let account = read_account(&app, &session.access_token).unwrap_or_else(|error| {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not read the account's profile"
+            );
+            Account::default()
+        });
+        session.account = Some(account.clone());
+        save_session(&app, secrets, &session)?;
+        Ok(account)
+    }
+}
+
+/// Cancels the [`SignIn`] it came from.
+#[derive(Clone, Debug)]
+pub struct CancelSignIn(Arc<AtomicBool>);
+
+impl CancelSignIn {
+    /// Makes the sign-in stop waiting and return [`SignInError::Cancelled`] within a moment.
+    /// Once it has kept a session, cancelling does nothing.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Signs in through the browser and keeps the session in `secrets`.
 ///
 /// `open` is handed the sign-in URL; it should show it to the user in the system browser.
@@ -108,57 +317,29 @@ pub fn login(
     secrets: &dyn SecretStore,
     open: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("listening for the sign-in")?;
-    let redirect_uri = format!(
-        "http://127.0.0.1:{}/callback",
-        listener.local_addr()?.port()
-    );
-    let verifier = random_token(32);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random_token(16);
+    let sign_in = SignIn::start(app)?;
+    open(sign_in.url())?;
+    sign_in.finish(secrets)?;
+    Ok(())
+}
 
-    let mut url = url::Url::parse(&app.endpoint("/oauth/authorize"))
-        .with_context(|| format!("the Clerk issuer {} is not a URL", app.issuer))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &app.client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", SCOPES)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", &state);
-    open(url.as_str())?;
+/// Who is signed in to `app`, if anyone. It reads only `secrets`.
+///
+/// # Errors
+///
+/// Returns an error if the store fails or the session it keeps is unreadable.
+pub fn account(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Account>> {
+    Ok(load_session(app, secrets)?.map(|session| session.account.unwrap_or_default()))
+}
 
-    let (stream, params) = wait_for_callback(&listener, CALLBACK_TIMEOUT)?;
-    let outcome = (|| {
-        let param = |name: &str| {
-            params
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str())
-        };
-        if let Some(error) = param("error") {
-            let detail = param("error_description").unwrap_or(error);
-            bail!("sign-in did not complete: {detail}");
-        }
-        if param("state") != Some(state.as_str()) {
-            bail!("the sign-in redirect does not belong to this login; run `slashfs login` again");
-        }
-        let code = param("code").context("the sign-in redirect carried no code")?;
-        token_request(
-            app,
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", &redirect_uri),
-                ("client_id", &app.client_id),
-                ("code_verifier", &verifier),
-            ],
-        )
-    })();
-    answer_browser(stream, outcome.is_ok());
-    let tokens = outcome?;
-    save_session(app, secrets, &tokens.into_session(None, now()))
+/// Signs out of `app`: deletes its session from `secrets`. The account's Master Key stays,
+/// so signing back in needs no Recovery Phrase.
+///
+/// # Errors
+///
+/// Returns an error if the store can't be written.
+pub fn sign_out(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
+    secrets.delete(SecretKind::Session, &app.account())
 }
 
 /// The access token for `app`, refreshed first if it is about to expire.
@@ -189,7 +370,10 @@ pub fn access_token(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<String>
         Some(_) => anyhow!("your sign-in has expired or was revoked; run `slashfs login`"),
         None => e,
     })?;
-    let session = tokens.into_session(Some(refresh_token), now);
+    let session = Session {
+        account: session.account,
+        ..tokens.into_session(Some(refresh_token), now)
+    };
     save_session(app, secrets, &session)?;
     Ok(session.access_token)
 }
@@ -238,6 +422,7 @@ impl TokenResponse {
             refresh_token: self.refresh_token.or(previous_refresh),
             // Clerk's OAuth access tokens last a day; assume an hour if it doesn't say.
             expires_at: now + self.expires_in.unwrap_or(3600),
+            account: None,
         }
     }
 }
@@ -275,22 +460,53 @@ fn token_request(app: &ClerkApp, form: &[(&str, &str)]) -> Result<TokenResponse>
     bail!("Clerk could not complete the sign-in ({status}): {reason}")
 }
 
+/// The parts of Clerk's userinfo answer that name the account.
+#[derive(Deserialize)]
+struct UserInfo {
+    name: Option<String>,
+    preferred_username: Option<String>,
+}
+
+/// The signed-in account, from Clerk's userinfo endpoint.
+fn read_account(app: &ClerkApp, access_token: &str) -> Result<Account> {
+    let url = app.endpoint("/oauth/userinfo");
+    let info: UserInfo = reqwest::blocking::Client::new()
+        .get(&url)
+        .bearer_auth(access_token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .with_context(|| format!("asking Clerk at {url} who signed in"))?
+        .json()
+        .context("Clerk's userinfo answer is unreadable")?;
+    let non_empty = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(Account {
+        name: non_empty(info.name).or_else(|| non_empty(info.preferred_username)),
+    })
+}
+
 /// Waits for the browser's redirect to `/callback` and returns its connection and query.
 fn wait_for_callback(
     listener: &TcpListener,
     timeout: Duration,
-) -> Result<(TcpStream, Vec<(String, String)>)> {
-    listener.set_nonblocking(true)?;
+    cancelled: &AtomicBool,
+) -> Result<(TcpStream, Vec<(String, String)>), SignInError> {
+    listener
+        .set_nonblocking(true)
+        .context("waiting for the sign-in")?;
     let deadline = Instant::now() + timeout;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(SignInError::Cancelled);
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
                 let Some(target) = request_target(&stream) else {
                     continue;
                 };
-                let url = url::Url::parse(&format!("http://127.0.0.1{target}"))?;
+                let Ok(url) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                    continue;
+                };
                 if url.path() != "/callback" {
                     // Browsers also ask for /favicon.ico and the like.
                     let _ = stream.write_all(
@@ -303,17 +519,21 @@ fn wait_for_callback(
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
-                    bail!("sign-in timed out: the browser did not come back within {timeout:?}");
+                    return Err(SignInError::TimedOut);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(CALLBACK_POLL);
             }
-            Err(e) => return Err(e).context("waiting for the sign-in"),
+            Err(e) => return Err(anyhow!(e).context("waiting for the sign-in").into()),
         }
     }
 }
 
 /// The target of an HTTP request (`/callback?code=...`), with its headers read off.
 fn request_target(stream: &TcpStream) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -329,14 +549,14 @@ fn request_target(stream: &TcpStream) -> Option<String> {
 
 fn answer_browser(mut stream: TcpStream, signed_in: bool) {
     let message = if signed_in {
-        "Signed in to slashfs. You can close this tab and go back to the terminal."
+        "Signed in to slashfs. You can close this tab."
     } else {
-        "Sign-in to slashfs did not complete. The terminal says why."
+        "Sign-in to slashfs did not complete. Go back to slashfs to see why."
     };
     let body = format!(
         "<!doctype html><meta charset=utf-8><title>slashfs</title><p style=\"font: 16px system-ui; margin: 3em\">{message}</p>"
     );
-    // The terminal reports the outcome either way, so a closed tab is not an error.
+    // The front end reports the outcome either way, so a closed tab is not an error.
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
