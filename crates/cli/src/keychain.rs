@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use security_framework::item::{ItemClass, ItemSearchOptions};
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
@@ -18,6 +19,10 @@ use slashfs_client::{SecretKind, SecretStore};
 
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+/// How many deletions [`SecretStore::delete_all`] makes at most. Each deletes at least one
+/// item, and the Keychain keeps one holder ID per Drive, at most 100 (SPEC §4.2).
+const DELETE_ALL_TRIES: usize = 1000;
 
 /// The macOS legacy Keychain.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,5 +78,31 @@ impl SecretStore for Keychain {
             )),
             _ => Ok(()),
         }
+    }
+
+    fn delete_all(&self, kind: SecretKind) -> Result<()> {
+        let mut query = ItemSearchOptions::new();
+        query
+            .class(ItemClass::generic_password())
+            .service(Self::service(kind));
+        // The legacy Keychain may delete one matching item per call, so this deletes until
+        // none is left. The bound only stops a Keychain that reports deletions it didn't
+        // make.
+        for _ in 0..DELETE_ALL_TRIES {
+            match query.delete() {
+                Ok(()) => {}
+                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(()),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "deleting {} from the Keychain: {e}",
+                        Self::description(kind)
+                    ));
+                }
+            }
+        }
+        Err(anyhow!(
+            "deleting {} from the Keychain: some are still there",
+            Self::description(kind)
+        ))
     }
 }

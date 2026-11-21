@@ -85,6 +85,11 @@ impl SecretStore for MemorySecrets {
         lock(&self.0).remove(&(kind, account.to_string()));
         Ok(())
     }
+
+    fn delete_all(&self, kind: SecretKind) -> Result<()> {
+        lock(&self.0).retain(|(kept, _), _| *kept != kind);
+        Ok(())
+    }
 }
 
 /// A Drive's Writer Lease, as the Relayer keeps it.

@@ -31,4 +31,6 @@ public enum MenuAction: Equatable, Sendable {
     case newDrive
     /// Shows the setup window.
     case showOnboarding
+    /// Shows the window that waits for every Drive to upload what it had left.
+    case showUploadWait
 }

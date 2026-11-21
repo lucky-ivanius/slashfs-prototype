@@ -4,7 +4,8 @@
 //! [`Client::unmount`] mount a Drive at `~/slashfs/<name>` and unmount it, by Drive ID, which
 //! is how the app remembers them. [`Client::watch_mounts`] tells a [`MountListener`] about
 //! every mount whenever one changes, and [`Client::unmount_all`] unmounts them all and
-//! waits until what they had Pending is Committed, as Quit does.
+//! waits until what they had Pending is Committed, as Quit does, or until
+//! [`Client::discard_pending`] gives up on it ("Quit Anyway").
 //!
 //! [`Client::take_over`] makes a Drive mounted read-only writable here, once the device
 //! writing to it has Committed what it had Pending ("Make writable here", SPEC §5.6), and
@@ -478,11 +479,20 @@ impl Client {
     }
 
     /// Unmounts every Drive, forcibly if files are open on it, and waits until each has
-    /// Committed what it had Pending, however long that takes.
+    /// Committed what it had Pending, however long that takes, or until
+    /// [`Client::discard_pending`] gives up on it.
     pub async fn unmount_all(&self) {
         let mounts = Arc::clone(&self.drives.mounts);
         // Only fails if its thread can't start, and then nothing is left to wait for.
         let _ = on_thread(move || mounts.unmount_all(true)).await;
+    }
+
+    /// Gives up on what every Drive being unmounted still has Pending ("Quit Anyway"), so
+    /// a waiting [`Client::unmount_all`] returns within moments. What was given up on is
+    /// lost. Call it only while unmounting every Drive: a Drive still mounted would also
+    /// give up on its Pending when unmounted.
+    pub fn discard_pending(&self) {
+        self.drives.mounts.discard_all();
     }
 
     /// Tells `listener` about every mount now, then whenever one changes, until another

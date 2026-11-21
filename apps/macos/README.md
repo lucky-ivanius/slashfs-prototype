@@ -63,13 +63,13 @@ name or a word of the phrase, so a relaunch resumes there; the phrase itself is 
 from the Keychain only while setup shows it. While it shows the phrase, the window is left
 out of screenshots and screen sharing. Until setup is over, the menu has "Continue Setup…".
 
-The setup window and the "New Drive…" window take slashfs.com's look (DESIGN.md in the
+The setup, "New Drive…", wait and Settings windows take slashfs.com's look (DESIGN.md in the
 slashfs-website repo): a dark ground, hairlines, and one lime button per screen. The menu
 stays a native menu.
 
 The menu shows "Sign In…". It opens Clerk's sign-in page in your default browser and shows
 "Finish signing in in your browser…" with Cancel until you finish, then your account's name
-with Sign Out. Sign Out deletes the session from the Keychain.
+with Sign Out.
 
 Clerk keeps an account that isn't on the invite list on its own sign-in page and never sends
 the browser back, so for the app that sign-in ends after 5 minutes, or at Cancel. The menu
@@ -82,6 +82,18 @@ Under it is every Drive on the account, with its state, and a submenu with "Open
 and the "Mounted" toggle. Drives mount at `~/slashfs/<Drive name>`. The app keeps the IDs of
 the Drives toggled on in its user defaults, never their names, and mounts them at every
 launch. Ejecting a Drive in Finder toggles it off. "New Drive…", under the Drives, asks
-for a name and makes a Drive that starts toggled on and opens in Finder once it is mounted. Quit and Sign Out unmount every Drive and
-wait until each has uploaded what it had left; until a window shows that wait, the menu
-says "Quitting once everything is uploaded…".
+for a name and makes a Drive that starts toggled on and opens in Finder once it is mounted.
+
+Quit, Sign Out and Settings' "Remove This Mac…" share one wait: they unmount every Drive and
+wait until each has uploaded what it had left. If anything is left, a window lists each Drive
+with what it has left to upload and closes by itself once nothing is; meanwhile the menu says
+"Quitting once everything is uploaded…" (or signing out, or removing this Mac) and reopens
+the window. "Quit Anyway…" ("Sign Out Anyway…", "Remove Anyway…") warns what is lost, then
+gives up on it, and goes on within 2 seconds even if the Writer Leases can't be let go of,
+as offline, since they expire by themselves. Sign Out then deletes the session and the Writer Lease holder IDs and keeps
+the Master Key, so signing back in on this Mac needs no Recovery Phrase. "Remove This Mac…"
+first warns that the Recovery Phrase is needed to come back, then deletes the Master Key too,
+and forgets the toggles and any setup progress. Quitting while Sign Out waits quits once
+signed out.
+
+Settings has "Remove This Mac…" and About, with the version, each a hairline row.

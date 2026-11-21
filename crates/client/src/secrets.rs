@@ -47,4 +47,12 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Returns an error if the store can't be written.
     fn delete(&self, kind: SecretKind, account: &str) -> Result<()>;
+
+    /// Deletes every secret of `kind`, under any account, as signing out does with the
+    /// Writer Lease holder IDs. Deleting none succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store can't be written.
+    fn delete_all(&self, kind: SecretKind) -> Result<()>;
 }
