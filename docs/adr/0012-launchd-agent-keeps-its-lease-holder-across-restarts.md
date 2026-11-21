@@ -1,5 +1,7 @@
 # The launchd agent keeps its Writer Lease holder ID across restarts
 
+Superseded by [ADR-0014](0014-several-writers-replace-the-writer-lease.md).
+
 > Amended by [ADR-0013](0013-macos-app-runs-the-client-in-process.md): the launchd job now runs the macOS app, which keeps the holder ID in its own Keychain group, and `slashfs agent` leaves the CLI. The reasoning below still holds.
 
 `slashfs agent install <drive>` installs a launchd agent that mounts a Drive at every login and starts the client again if it is killed (issue #13). Under ADR-0011 each mount makes a random holder ID, so a restarted client finds its own lease held by the killed run and mounts read-only until that lease expires. A read-only mount stays read-only until it is mounted again, so one crash would leave the Drive read-only for the rest of the session.

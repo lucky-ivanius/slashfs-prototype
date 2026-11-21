@@ -1,32 +1,46 @@
 # Technical Specification: slashfs MVP
 
-> Status: v3 (MVP). Supersedes v2. Decisions are recorded in [`docs/adr/`](docs/adr/) and
+> Status: v4 (alpha). Supersedes v3. Decisions are recorded in [`docs/adr/`](docs/adr/) and
 > terms are defined in [`GLOSSARY.md`](GLOSSARY.md); this document uses the glossary's terms.
+>
+> v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
+> from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
+> Until #75 lands, the code still has the Writer Lease (ADR-0011) and calls the Coordinator
+> the Relayer (`relayer/`).
 
 ---
 
 ## 1. Product and MVP scope
 
-slashfs is a zero-disk virtual drive. A Drive mounts on the user's Mac like a normal disk, while
-its encrypted content lives on 0G Storage and is only ever held locally in RAM.
+slashfs is a zero-disk virtual drive for people and the AI agents they run. A Drive mounts on a
+Mac, or in an Agent's Linux sandbox, like a normal disk, while its encrypted content lives on 0G
+Storage and is only ever held locally in RAM. Every Drive belongs to a Workspace, and everyone in
+it works in the same Drives at the same time.
 
-The MVP proves these promises on macOS:
+The alpha proves these promises:
 
 - **Zero bytes on disk.** Drive content and metadata are never written to local disk by slashfs.
 - **Open without downloading first.** Reads fetch only the Chunks that cover the requested range.
-- **Private by default.** Everything leaving the Mac is encrypted with keys only the user holds.
-- **Persistent across machines.** Files saved on one Mac are there when the Drive is mounted on
-  another Mac.
+- **Private by default.** Everything leaving a device is encrypted with keys only the Workspace's
+  Members and Agents hold. Neither slashfs nor 0G can read it.
+- **Verifiable.** Every Pack's Merkle root is recorded on chain by 0G's Flow contract, and storage
+  nodes must prove what they serve against it.
+- **Shared and live.** Everyone with write access can write at once. Changes to different files
+  merge, and every mount sees each new Commit within seconds (Live Sync).
 
-**Audience:** a closed alpha of about 5–20 invited users. Sign-in is invite-only, there is no
-billing, and every user has a 100 GiB quota.
+**Audience:** small software teams who run several coding agents, on their laptops and in cloud
+sandboxes, against the same files. The alpha is a closed group of about 5–20 invited users, with
+personal Workspaces and Agents only: Clerk's Organization creation is off, so shared Workspaces
+are built but not yet open. Sign-in is invite-only, and there is no billing and no quota.
 
-**How users get it:** the macOS app, a menu bar app that runs the Client (§5.8). slashfs
-ships to users only as an app per platform. The `slashfs` CLI is an internal development tool
-and is not published ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
+**How users get it:** people use the macOS app, a menu bar app that runs the Client (§5.8).
+Agents use the `slashfs` CLI on Linux, which mounts a Drive with FUSE and signs in with an Agent
+token (§4.1). The CLI on macOS is an internal development tool and is not published
+([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
 
-**Out of scope for the MVP:** live sync between Macs that are mounted at the same time, a
-version browser, Drive fork, garbage collection, storage renewal, Linux, Windows.
+**Out of scope for the alpha:** 0G Storage V2, a version browser beyond "Restore mine", Drive
+fork, garbage collection, storage renewal, folder or file sharing, read-only Members, people on
+Linux, Windows, MCP, billing and quota.
 
 ## 2. Decisions
 
@@ -40,10 +54,15 @@ version browser, Drive fork, garbage collection, storage renewal, Linux, Windows
 | Manifest references | References into the same Commit count Packs back from the referring node | [ADR-0006](docs/adr/0006-pack-relative-manifest-references.md) |
 | 0G client | Own minimal client in `crates/zg`, no SDK or `ethers` | [ADR-0007](docs/adr/0007-own-minimal-0g-client.md) |
 | Drive names | Sealed with the wrapped Drive Key; ownership in the Drive's Durable Object | [ADR-0009](docs/adr/0009-drive-names-sealed-with-the-wrapped-drive-key.md) |
-| Gas | The Relayer pays for every 0G transaction from one sponsor wallet | §4.2 |
-| Identity | Clerk, invite-only | §4.2 |
-| Concurrency | One Writer Lease per Drive, held per mount and checked on every Head move; other Macs mount read-only | [ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md) |
-| Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; the CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
+| Gas | The Coordinator pays for every 0G transaction from one sponsor wallet | §4.2 |
+| Identity | Clerk, invite-only; Workspaces are Clerk Organizations | §4.2, [ADR-0016](docs/adr/0016-workspaces-are-clerk-organizations-with-keys-in-the-coordinator.md) |
+| Service name | The Relayer is renamed the Coordinator and keeps all its jobs | [ADR-0015](docs/adr/0015-relayer-renamed-coordinator.md) |
+| Concurrency | Every Member and read-write Agent Commits at once; per-path merge, last Commit wins on a path both changed | [ADR-0014](docs/adr/0014-several-writers-replace-the-writer-lease.md) |
+| Sharing keys | Workspace Key sealed to each Member with HPKE; Drive Keys wrapped under it | [ADR-0016](docs/adr/0016-workspaces-are-clerk-organizations-with-keys-in-the-coordinator.md) |
+| Removal | A new Drive Key Generation, no re-encryption | [ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md) |
+| Agents | A token holding a Clerk API key and the Agent's private key | [ADR-0018](docs/adr/0018-agent-tokens-carry-a-clerk-api-key-and-the-agent-private-key.md) |
+| Master Key | Synced by iCloud Keychain; shown as a Recovery Key in Settings | [ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md) |
+| Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; a Linux CLI for Agents; the macOS CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
 | Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
 ## 3. Architecture
@@ -62,14 +81,18 @@ version browser, Drive fork, garbage collection, storage renewal, Linux, Windows
 +-----------------------------------------------------|---------------------|-------------------+
                        Pack segments up / down      |                     | HTTPS (Clerk JWT)
                        (storage node RPC)           v                     v
-+------------------- 0G Storage ----------------------+   +------- Cloudflare: Relayer -------------+
++------------------- 0G Storage ----------------------+   +----- Cloudflare: Coordinator -----------+
 |  storage nodes: Packs (ciphertext) in 256 KiB        |   |  Worker (TypeScript, Vite+)             |
 |  segments; indexer: node discovery                   |   |  Durable Object per Drive: Head,        |
-|  Flow contract: one submission per Commit  <---------+---|    Writer Lease, wrapped Drive Key      |
+|  Flow contract: one submission per Commit  <---------+---|    wrapped keys, Live Sync pushes       |
 +------------------------------------------------------+   |  Durable Object: sponsor wallet nonces |
-                                                           |  quota per user                        |
+                                                           |  bytes counted per account             |
                                                            +----------------------------------------+
 ```
+
+A Linux sandbox runs the same Client in the `slashfs` CLI, with a FUSE mount in place of NFS
+and the Agent token, held in RAM, in place of the Keychain. Clerk holds accounts and Workspace
+membership, and the Coordinator asks it (§4.2).
 
 ## 4. Components
 
@@ -78,34 +101,38 @@ version browser, Drive fork, garbage collection, storage renewal, Linux, Windows
 One Cargo workspace:
 
 - `crates/core`: Chunking, encryption, Packs, the Manifest tree, the read cache, the Pending
-  buffer, the Commit pipeline, the 0G storage adapter and the Relayer client. It has no
-  knowledge of NFS.
+  buffer, the Commit pipeline and its merge after a lost compare-and-swap, the 0G storage
+  adapter and the Coordinator client. It has no knowledge of NFS or FUSE.
 - `crates/zg` (package `slashfs-zg`, arrives after #7): the 0G client. It computes the 0G
   Merkle tree (Pack root, submission `nodes`, segment proofs) and the shard config, and talks
   async JSON-RPC to storage nodes and the indexer. It knows only 0G concepts, nothing about
-  Packs, Drives or the Relayer.
+  Packs, Drives or the Coordinator.
 - `crates/nfs`: the loopback NFS server for macOS, built on `nfsserve`. `slashfs-client`'s
   macOS `MountAdapter` serves and mounts Drives through it.
 - `crates/client` (package `slashfs-client`): everything a Client does beyond the engine.
-  That is sign-in, the secret store, creating, listing and recovering Drives, mount and
-  unmount, take-over, waiting for Pending on unmount, status, the lease holder ID kept across
-  restarts, and the lost-Pending record. Every platform-specific piece sits behind a trait:
-  secret storage, the mount adapter, mounting at login, and memory-pressure signals. A secret
-  store only keeps bytes under a kind (session, Master Key, lease holder ID) and an account name;
-  `slashfs-client` names the accounts and encodes the secrets, so every platform keeps them
-  the same way. Mounts report a structured status per Drive (writable, read-only because
-  another holder has the lease, read-only after losing it, or not mounted; bytes not yet
-  uploaded; the last Commit; the Head time a read-only mount shows; the take-over phase) and
-  events, with no wording for a UI. The crate has no terminal output and no `clap`, and
-  `slashfs_client::testing` has in-memory fakes of the Relayer, the secret and record
-  stores, the mount adapter and memory pressure for front ends' tests.
+  That is sign-in (Clerk for people, an Agent token for Agents), the secret store, onboarding
+  and the Recovery Key, Workspaces and their Drives, Agents, making a new Drive Key Generation
+  when the Coordinator asks, mount and unmount, the Live Sync connection, waiting for Pending
+  on unmount, status and its notices, and the lost-Pending record. Every platform-specific
+  piece sits behind a trait: secret storage, the mount adapter, mounting at login, and
+  memory-pressure signals. The macOS adapter is loopback NFS and the Linux adapter is FUSE. A
+  secret store only keeps bytes under a kind (session, Master Key, device ID) and an account
+  name; `slashfs-client` names the accounts and encodes the secrets, so every platform keeps
+  them the same way. On Linux the Agent token comes from `SLASHFS_AGENT_TOKEN` and stays in RAM.
+  Mounts report a structured status per Drive (writable, read-only because the Agent is
+  read-only, removed from the Workspace, or not mounted; bytes not yet uploaded; the last
+  Commit; replaced-change notices) and events, with no wording for a UI. The crate has no
+  terminal output and no `clap`, and `slashfs_client::testing` has in-memory fakes of the
+  Coordinator, the secret and record stores, the mount adapter and memory pressure for front
+  ends' tests.
 - `crates/ffi` (package `slashfs-ffi`): `slashfs-client` exposed to Swift through UniFFI,
   built as an Apple Silicon XCFramework. Its API has async calls, status callbacks and errors
   a UI can show, and no macOS types.
-- `crates/cli`: the internal `slashfs` binary (`login`, `init`, `recover`, `mount`,
-  `unmount`, `status`, and the development commands `seed` and `cat`), a thin front end over
-  `slashfs-client`. It is not published. Commands name a Drive; the Head comes from the
-  Relayer and the keys from the Keychain.
+- `crates/cli`: the `slashfs` binary, a thin front end over `slashfs-client`. On Linux it is
+  published for Agents (x86_64 and arm64), signs in only with `SLASHFS_AGENT_TOKEN`, and offers
+  `mount`, `status` and `unmount`. On macOS it is internal (`login`, `init`, `recover`, `mount`,
+  `unmount`, `status`, and the development commands `seed` and `cat`) and not published.
+  Commands name a Drive; the Head and the wrapped keys come from the Coordinator.
 
 Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
 (the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsKit` that
@@ -118,75 +145,99 @@ Rust SDK and `ethers` ([ADR-0007](docs/adr/0007-own-minimal-0g-client.md)). The 
 nothing, holds no wallet or private key, and needs no EVM RPC endpoint. The SDK is still used
 outside the workspace, by `tools/zg-golden`, to write `crates/zg`'s golden-vector fixtures.
 
-### 4.2 Relayer (TypeScript on Cloudflare)
+### 4.2 Coordinator (TypeScript on Cloudflare)
 
-A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `relayer/`. It never
+A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `coordinator/`
+(`relayer/` until #75 renames it), deployed as `slashfs-coordinator-dev` and
+`slashfs-coordinator` ([ADR-0015](docs/adr/0015-relayer-renamed-coordinator.md)). It never
 sees plaintext or unwrapped keys. It provides:
 
 - **Sign-in check:** verifies the Clerk access token on every call; only invited accounts
   pass. The Client signs in through Clerk's OAuth (authorization code with PKCE, the system
-  browser and a loopback redirect) and keeps the session in the macOS Keychain. The Relayer verifies the
+  browser and a loopback redirect) and keeps the session in the macOS Keychain. The Coordinator verifies the
   access token with Clerk's SDK (`@clerk/hono`): its signature against the instance's keys,
   its type and its expiry. It then checks the token was issued to the slashfs OAuth
   application, because every OAuth application on the instance gets tokens signed with the
   same keys. Clerk's restricted sign-up mode keeps the invite list: only invited people can
-  create an account, so every valid token belongs to one.
-- **Quota:** counts uploaded Pack bytes per user and rejects submissions over 100 GiB. It
-  counts the sectors in each Pack's `nodes`, which is what the Flow contract charges for, and
-  never trusts the `length` the client sends.
+  create an account, so every valid token belongs to one. An Agent presents the Clerk API key
+  from its token instead, and the Coordinator accepts only API keys carrying its Agent claim,
+  because users can make their own API keys through Clerk's Frontend API (ADR-0018).
+- **Membership:** a personal Workspace is a Clerk personal account and a shared Workspace a
+  Clerk Organization, whose `org:admin` members are its Admins (ADR-0016). The Coordinator
+  checks membership on every request from its own cache. On a miss it asks Clerk's Backend API
+  and keeps the answer for 5 minutes, and Clerk's `organizationMembership.deleted` webhook
+  drops an entry at once. It never takes membership from a sign-in token: OAuth access tokens
+  last a day and name at most one Organization.
+- **Usage:** counts uploaded Pack bytes per account, by the sectors in each Pack's `nodes`,
+  which is what the Flow contract charges for, and never trusts the `length` the client sends.
+  It refuses nothing for size. The check is one function that allows every Commit, so a quota
+  can be added there later.
 - **Pack submission:** one call per Commit.
   - *Request:* the Drive ID, plus a list of Packs, each with its `length` and `nodes` (the
     subtree roots and heights of the 0G Merkle tree). The client computes `nodes`, because the
-    Relayer never sees Pack bytes, and a root and size alone can't be submitted.
-  - *Relayer's job:* check sign-in and quota, then build each Flow `Submission`. It sets `tags`
-    to the Drive ID and `submitter` to the sponsor wallet, so the client sets neither. It sends
-    all of the Commit's Packs in one `batchSubmit` from the sponsor wallet. A single Durable
-    Object assigns wallet nonces one at a time, because concurrent transactions from one
-    wallet otherwise collide.
+    Coordinator never sees Pack bytes, and a root and size alone can't be submitted.
+  - *Coordinator's job:* check sign-in and that the caller may write to the Drive, then build
+    each Flow `Submission`. It sets `tags` to the Drive ID and `submitter` to the sponsor
+    wallet, so the client sets neither. It sends all of the Commit's Packs in one `batchSubmit`
+    from the sponsor wallet. A single Durable Object assigns wallet nonces one at a time,
+    because concurrent transactions from one wallet otherwise collide.
   - *Response:* the transaction hash, plus each Pack's sequence number, read from the
     transaction's `Submit` events.
-  - *Quota:* charged before the transaction is sent, and refunded if the node refuses it or
-    it reverts. If the send's reply is lost, the charge stays and the Relayer waits for the
-    receipt, because the transaction may land. A refusal sends nothing.
-  - *Ownership:* the Relayer refuses a Commit to a Drive the caller does not own, before it
-    charges or sends anything, so only the owner's Packs carry a Drive's tag.
-- **Drive state** (one Durable Object per Drive): the account that owns it, the Head, the
-  Writer Lease, and the Drive Key wrapped under the Master Key. It acts only for the owner; a
-  Drive another account owns answers like one that doesn't exist. A per-user Durable Object
-  lists the user's Drive IDs, at most 100 (ADR-0009).
-  - `POST /v1/drives` creates a Drive from its ID and wrapped key, with no Head. A retry with
-    the same body changes nothing; an ID in use is refused.
-  - `GET /v1/drives` lists the caller's Drives, each with its wrapped key and Head.
-    `GET /v1/drives/:driveId` reads one.
-  - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the
-    Writer Lease holder, the Head the Commit started from (`null` before the first Commit)
-    and the new Head. If the holder does not hold the lease, the Relayer refuses with
-    `not_lease_holder`. If the Head has moved on, it refuses with `head_moved` and the
-    current Head. Either way it changes nothing.
-  - `PUT /v1/drives/:driveId/lease` claims or renews the Writer Lease for the holder in the
-    body, or with `takeOver` asks the device holding it to hand it over (§5.6). It answers
-    `held` (with `handOver` when another device is waiting), `elsewhere` or `waiting`, with
-    the time left on the holder's lease and the current Head.
-  - `DELETE /v1/drives/:driveId/lease/:holder` lets the lease go. A device waiting to take
-    it over gets it at once.
+  - *Who may write:* a Member of the Drive's Workspace, or a read-write Agent of the Drive. The
+    Coordinator refuses anyone else before it sends anything, so only they spend the sponsor
+    wallet and carry a Drive's tag.
+- **Workspace state** (one Durable Object per Workspace): its Drives, the current Drive Key
+  Generation and whether it needs a new one, and the Workspace Key wrapped under the owner's
+  Master Key (personal) or sealed to each Member's public key (shared).
+- **Account keys:** each account's X25519 public key, and the random device IDs of the Macs
+  that have opened its Drives.
+- **Drive state** (one Durable Object per Drive): the Head, each Drive Key Generation wrapped
+  under the Workspace Key, each Agent's sealed Drive Key and access, and the Live Sync
+  WebSocket. A Drive the caller can't reach answers like one that doesn't exist. A Workspace
+  holds at most 100 Drives (ADR-0009).
+  - `POST /v1/drives` creates a Drive in a Workspace from its ID and wrapped key, with no Head.
+    A retry with the same body changes nothing; an ID in use is refused.
+  - `GET /v1/drives` lists the Drives the caller can reach, each with its wrapped keys and
+    Head. `GET /v1/drives/:driveId` reads one.
+  - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the Head
+    the Commit started from (`null` before the first Commit), the new Head and the Drive Key
+    Generation it was sealed with. If the Head has moved on, it refuses with `head_moved` and
+    the current Head. If the generation is older than the Drive's, it refuses with
+    `old_generation`. Either way it changes nothing. Each move is pushed to every mount
+    connected to the Drive's Live Sync WebSocket.
+  - Routes for Workspaces, Members' sealed keys, Agents and new generations, and the Clerk
+    webhook, are added by #75's tickets.
 
 ## 5. Data model and flows
 
 ### 5.1 Keys
 
-- The **Master Key** is 256 random bits created on the first Mac. It is shown once as a 24-word
-  BIP39 **Recovery Phrase** and stored in the macOS Keychain.
-- Each **Drive Key** is 256 random bits, wrapped (encrypted) under the Master Key with
-  XChaCha20-Poly1305 and stored in the Drive's Durable Object. The wrapping key is derived
-  from the Master Key with HKDF. The wrapped key also seals the Drive's name, and is bound to
-  the Drive ID, so it only unwraps for its own Drive (ADR-0009).
-- **First setup:** onboarding (§5.8) creates the Master Key, keeps it in the Keychain, makes
-  the first Drive, and shows the Recovery Phrase. Entering the Recovery Phrase on another Mac
-  puts the Master Key back, once it is shown to open one of the account's Drives. The dev CLI
-  does the same with `slashfs init` and `slashfs recover`.
-- Keys for Chunk encryption, Chunk IDs and Manifest encryption are derived from the Drive Key
-  with HKDF, one key per purpose.
-- No key rotation in the MVP.
+- The **Master Key** is 256 random bits created at a person's first sign-in. It is stored in
+  the Keychain as a synchronizable item, so iCloud Keychain carries it to every Mac on the
+  same Apple Account. Debug builds signed ad hoc keep it in the login keychain, which doesn't
+  sync ([ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md)).
+- Each account has an **X25519 key pair**, derived from the Master Key with HKDF. Its public
+  half goes to the Coordinator at first sign-in.
+- Each Workspace has a **Workspace Key**, 256 random bits. A personal Workspace's is wrapped
+  under the Master Key with XChaCha20-Poly1305. A shared Workspace's is sealed to each
+  Member's public key with HPKE (RFC 9180: DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305), with
+  the Workspace ID and Drive Key Generation in the HPKE `info`
+  ([ADR-0016](docs/adr/0016-workspaces-are-clerk-organizations-with-keys-in-the-coordinator.md)).
+- Each **Drive Key** is 256 random bits, wrapped under its Workspace Key with
+  XChaCha20-Poly1305 and stored in the Drive's Durable Object. The wrapped key also seals the
+  Drive's name, and is bound to the Drive ID, so it only unwraps for its own Drive (ADR-0009).
+  It is also sealed with HPKE to each Agent that uses the Drive (ADR-0018).
+- **Drive Key Generations.** Removing a Member or an Agent starts a new generation. Each new
+  Drive Key holds the previous one, encrypted under it, so the newest opens all older ones
+  ([ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md)).
+- Keys for Chunk encryption and Manifest encryption are derived from the Drive Key Generation
+  that sealed them, with HKDF, one key per purpose. The Chunk ID key is derived from the
+  Drive's first generation and never changes, so deduplication works across generations.
+- Unwrapped keys exist only in the RAM of a device using the Drive. The Keychain holds the
+  session, the Master Key and the device ID, never a Workspace Key or Drive Key.
+- **The Recovery Key** is the Master Key written out, as 24 BIP39 words and as a code with a
+  checksum. Both stand for the same 256 bits (§5.8).
+- **The CLI on macOS** (`slashfs init` and `slashfs recover`) does the same as onboarding.
 
 ### 5.2 Chunks and Packs
 
@@ -198,7 +249,8 @@ sees plaintext or unwrapped keys. It provides:
   sized to a 0G padding boundary (power of two, or a multiple of nextPow2/16) and capped at
   64 MiB by default. A Commit that needs more than one Pack submits them in one `batchSubmit`.
 - Every Pack upload carries a 0G tag containing the random Drive ID, so the Head can be rebuilt
-  from the chain later.
+  from the chain later. A rebuild accepts only a Manifest sealed with the Drive's newest Drive
+  Key Generation, so a removed Member can't plant one sealed with an old key (ADR-0017).
 
 ### 5.3 Manifest tree
 
@@ -216,8 +268,9 @@ sees plaintext or unwrapped keys. It provides:
 
 ### 5.4 Read
 
-1. On mount, the client fetches the Head from the Relayer, then the Manifest nodes it needs,
-   lazily, by folder. Listing a folder never fetches file content.
+1. On mount, the client fetches the Head from the Coordinator, then the Manifest nodes it needs,
+   lazily, by folder. Listing a folder never fetches file content. It then follows the Head
+   through Live Sync (§5.6).
 2. A `read(offset, len)` maps to the Chunks that cover the range.
 3. If a Chunk is in the read cache, it is served from RAM.
 4. On a cache miss, the client asks the 0G indexer which storage nodes hold each 256 KiB
@@ -253,7 +306,7 @@ files only.
    safe; freeing bytes Pack by Pack would shorten that and is not built yet. The count is of
    Pending bytes, not of RAM: if a file is overwritten, cut or deleted while its Commit is in
    flight, the Commit still holds its copy of those bytes until it lands, so RAM can briefly
-   pass the cap by that much. If another device has moved the Head, or the mount is quitting,
+   pass the cap by that much. If the mount is quitting, or its Agent is read-only or removed,
    no Commit can make room, and the waiting write fails with `EIO` instead of hanging. On memory-pressure WARN the cap and the read cache halve; on
    CRITICAL they drop to their floors (256 MiB each). Bytes already Pending stay when the cap
    drops. Only later writes wait, until Commits bring the buffer under the new cap. The mount
@@ -264,12 +317,13 @@ files only.
    1. Build the Pack: new Chunks plus the rewritten Manifest nodes.
    2. Compute its 0G Merkle tree locally: the root, the submission `nodes`, and the segment
       proofs.
-   3. Send each Pack's `length` and `nodes` to the Relayer, which submits the Commit and
+   3. Send each Pack's `length` and `nodes` to the Coordinator, which submits the Commit and
       returns each Pack's sequence number (§4.2).
    4. Upload the segments with their proofs to storage nodes once they have the transaction.
       This is unsigned storage-node RPC and needs no wallet.
    5. Wait until the Pack is finalized.
-   6. Move the Head with compare-and-swap against the Head the Commit started from.
+   6. Move the Head with compare-and-swap against the Head the Commit started from. If another
+      Commit moved it first, merge and Commit again (§5.6).
 5. Rename, delete, truncate and mkdir change only Manifest nodes, and are Committed the same way.
 6. macOS metadata files (`._*` AppleDouble files and `.DS_Store`) are stored like any other file,
    so Finder tags and other extended attributes survive a remount. A folder listing leaves out
@@ -282,32 +336,55 @@ files only.
 8. **While offline,** writes stay Pending up to the cap; then writes wait. Failed Commits retry
    with a growing delay (5 s up to 60 s), and the waiting writes go through once one lands.
 
-### 5.6 More than one Mac
+### 5.6 Writing together
 
-- The **Writer Lease** for a Drive lives in its Durable Object. Each mount claims it with a
-  random holder ID of its own, and the Relayer moves the Head only for the holder
-  ([ADR-0011](docs/adr/0011-writer-lease-held-per-mount-and-checked-on-head-moves.md)).
-- The Mac holding it mounts read-write and renews it every 30 s. If renewals stop for 2 minutes,
-  the lease expires, so a crashed Mac doesn't lock the Drive forever. An expired lease stays
-  its holder's until another device claims it. Unmounting lets the lease go once what is
-  Pending is Committed, or the user has given up on it.
-- Any other Mac mounts read-only (`rdonly`) and sees the Drive as of the Head it read at mount.
-  Writes on it fail with `EROFS`. It stays read-only until it is mounted again.
-- "Make writable here" in the app's menu (`slashfs mount --take-over` in the dev CLI) moves
-  the lease. The old holder sees the request at its next
-  renewal, switches to read-only, Commits what is Pending, and only then lets the lease go
-  to the new holder, which starts from the Head that Commit made. If the old holder has
-  stopped, the new one gets the lease when it expires. The new holder asks every 2 s, and
-  its request lapses 10 s after it last asked. In the app, the read-only mount keeps serving
-  while the take-over waits, and Cancel leaves it as it is. Once the lease is handed over,
-  the app unmounts it and mounts the Drive again, writable.
-- A holder that finds another device holds the lease (its own expired while it was offline)
-  switches to read-only. What it has Pending can't be Committed.
-- `slashfs seed` holds and renews the lease while it runs, and refuses a Drive mounted for
-  writing elsewhere.
-- **New Mac setup:** sign in with Clerk, then enter the Recovery Phrase in onboarding (§5.8).
-  The Master Key is stored in that Mac's Keychain, and the wrapped Drive Key comes from the
-  Durable Object. A wrong phrase opens none of the account's Drives, so nothing is stored.
+- **Several writers.** Every Member of a Drive's Workspace, and every read-write Agent of the
+  Drive, can Commit at any time. There is no Writer Lease
+  ([ADR-0014](docs/adr/0014-several-writers-replace-the-writer-lease.md)).
+- **Merging.** A Commit names the Head it started from. When another Commit moved the Head
+  first, the Coordinator answers `head_moved` with the current Head. The client fetches the
+  Manifest nodes that changed and merges path by path against the Head both Commits started
+  from:
+  - a path only one side changed takes that side's version, so changes to different files
+    always merge;
+  - a path both sides changed takes the version of the Commit that lands last, whether it is
+    an edit, a delete or a rename.
+
+  It then Commits again on top of the new Head. Every retry is one more 0G transaction.
+- **Live Sync.** Every mount keeps a WebSocket to its Drive's Durable Object, which pushes each
+  Head move. The mount switches to the new Head for every path it has nothing Pending for,
+  within seconds and with no remount. A mount that loses the connection reconnects and reads
+  the Head again.
+- **Replaced changes.** The writer whose version of a path was replaced gets a notice ("Bob
+  replaced your changes to notes.md") with **Restore mine**, which Commits that version again.
+  It works because every past Head stays a complete version (§5.3). `slashfs status` lists the
+  same notices for Agents.
+- **Removal** ([ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md)):
+  1. An Admin removes a Member, in the app or in Clerk's dashboard, or removes an Agent. The
+     Coordinator refuses them at once and pushes "removed" to their mounts. Those unmount, say
+     why, and forget the keys.
+  2. The Coordinator marks the Workspace as needing a new Drive Key Generation and pushes that
+     to the remaining mounts. The first remaining Member's app to see it makes the new
+     generation and stores it, only if the Workspace is still at the old one; the others
+     fetch it. For a removed Member that is a new Workspace Key and a new Drive Key for every
+     Drive. For a removed Agent it is a new Drive Key for each of its Drives.
+  3. The Coordinator refuses Head moves sealed with an older generation (`old_generation`).
+     The writer seals its Pending data again under the new one and Commits again, so nothing
+     is lost.
+
+  Nothing is encrypted again. A removed Member who deliberately kept a key can still read what
+  was Committed before the removal, and a new Member can read the whole history.
+- **Agents** ([ADR-0018](docs/adr/0018-agent-tokens-carry-a-clerk-api-key-and-the-agent-private-key.md)):
+  an Admin creates an Agent in the app for chosen Drives of the Workspace, each read-only or
+  read-write. The Admin's Mac makes the Agent's key pair and seals each chosen Drive Key to it.
+  The Coordinator creates a Clerk API key for it. The app shows the Agent token once, and the
+  sandbox gives it to the Linux CLI as `SLASHFS_AGENT_TOKEN`. A read-only Agent's mount is
+  read-only, and its Head moves are refused. Tokens don't expire. Removing the Agent revokes
+  its API key at once.
+- **Another Mac.** A Mac on the same Apple Account gets the Master Key through iCloud Keychain,
+  so signing in is enough. A Mac without it asks for the Recovery Key, as the 24 words or the
+  code, and checks it by opening the personal Workspace Key before storing anything. A wrong
+  key stores nothing.
 
 ### 5.7 Mounting at login
 
@@ -320,13 +397,11 @@ files only.
 - launchd starts the app again if it crashes or exits with a non-zero status, but not after
   it exits 0. It restarts at once if the app ran at least 10 s, and otherwise 10 s after it
   started. So Quit, Sign Out and every other deliberate stop exit 0. A killed app leaves a
-  `hard` mount on a dead server; the restart force-unmounts it first. The app keeps its Writer
-  Lease holder ID in its Keychain group, so a restart gets back the lease it held and mounts
-  read-write
-  ([ADR-0012](docs/adr/0012-launchd-agent-keeps-its-lease-holder-across-restarts.md)).
+  `hard` mount on a dead server; the restart force-unmounts it first, then mounts the Drives
+  again, writable.
 - Only one copy runs. While the job runs, opening the app from Finder reaches the running
   copy. While it doesn't, the copy Finder starts runs `launchctl kickstart` on the job and
-  exits 0, before it touches the Keychain, a mount or a lease.
+  exits 0, before it touches the Keychain or a mount.
 - At logout and shutdown, loginwindow sends the Quit Apple Event with a logout, restart or
   shutdown reason, and launchd sends SIGTERM about 2–3 s later. The app starts on the Apple
   Event: it replies `terminateLater` and treats the SIGTERM as the same request. It unmounts
@@ -353,38 +428,49 @@ process, through `slashfs-ffi` (§4.1).
 - **Builds and networks.** The network is fixed per build: Debug talks to Galileo as
   `com.slashfs.app.dev`, Release to mainnet as `com.slashfs.app`. The UI has no network
   setting. The two builds install side by side and share no Keychain items or login items.
-- **Secrets.** The session, the Master Key and the holder IDs live in the data protection
-  keychain under the app's own access group, which needs a Developer ID provisioning profile.
-  The dev CLI keeps its own sign-in in the legacy keychain.
-- **Onboarding** at first launch:
+- **Secrets.** The session, the Master Key and the device ID live in the data protection
+  keychain under the app's own access group, which needs a provisioning profile. The Master
+  Key is a synchronizable item, so iCloud Keychain carries it to the user's other Macs; the
+  session and the device ID stay on this Mac. Debug builds signed ad hoc use the login
+  keychain, which doesn't sync. The dev CLI keeps its own sign-in in the legacy keychain.
+- **Onboarding** at first launch
+  ([ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md)):
   1. Sign in with Clerk in the system browser.
-  2. Choose "Create a Drive" (first Mac) or "Enter Recovery Phrase" (another Mac).
-  3. On first setup, show the 24-word Recovery Phrase once, then ask for 3 of its words,
-     picked at random, before going on.
-  4. Explain the network-volume prompt (§8).
-  5. Mount the Drive and open it in Finder.
+  2. On a person's first sign-in, name the first Drive. The app creates the Master Key, the
+     account key pair and the personal Workspace. On a Mac whose Keychain already has the
+     Master Key, through iCloud Keychain, this step is skipped. On a Mac without it, for an
+     account that already exists, the app asks for the Recovery Key (§5.6).
+  3. Explain the network-volume prompt (§8).
+  4. Mount the Drive and open it in Finder.
 - **Menu.** A top line says "Uploading 12.4 MB…" while anything is Pending and "All changes
   uploaded · 10:41" otherwise. The menu bar icon carries a badge while anything is Pending.
-  Under it is each Drive on the account, with:
-  - its state: writable, read-only because another Mac is writing, or not mounted;
+  Under it is each Drive the account can reach, grouped by Workspace when the account belongs
+  to a shared one, with:
+  - its state: mounted or not mounted;
   - what is not yet uploaded, and when it last uploaded;
-  - a submenu with "Open in Finder", the "Mounted" toggle and, on a read-only Drive, "Make
-    writable here". The latter runs the take-over (§5.6) and shows "Waiting for the other Mac
-    to upload…" with Cancel while it runs.
+  - a submenu with "Open in Finder" and the "Mounted" toggle.
 
-  Then "New Drive…" (a new Drive starts toggled on), quota use, the account with Sign Out,
-  Settings and Quit. The app remembers each Drive's toggle and mounts the toggled ones at
-  launch.
+  Then "New Drive…" (a new Drive starts toggled on), "Agents…" for Admins, the account with
+  Sign Out, Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
+  ones at launch.
+- **Notices.** When another writer's Commit replaced this account's version of a file, a
+  notification says "Bob replaced your changes to notes.md" with **Restore mine** (§5.6). When
+  the account is removed from a Workspace, a notification says its Drives were unmounted.
+- **Agents window** (Admins only): lists each Agent with its Drives, their access and when it
+  last connected. "New Agent…" picks Drives and access, then shows the Agent token once with
+  Copy. "Remove" removes the Agent.
 - **Wording.** The UI says "uploaded", never "saved", "Commit" or "Pending", since a file is
-  already saved once it is encrypted in RAM (ADR-0005). It says "another Mac", because the
-  Writer Lease names a random holder ID, not a device.
+  already saved once it is encrypted in RAM (ADR-0005). It names Members by their account name.
 - **Quit, Sign Out and updates** unmount every Drive and wait until nothing is Pending. A
   window shows what each Drive has left to upload. "Quit Anyway" discards it after a
-  warning. Sign Out then deletes the session and the holder IDs but keeps the Master Key, so
-  signing back in on this Mac needs no Recovery Phrase.
-- **Settings:** Launch at login, check for updates automatically, "Remove This Mac…" (which
-  also deletes the Master Key, after warning that the Recovery Phrase is needed to come
-  back), and About. The mount location is not configurable.
+  warning. Sign Out then deletes the session but keeps the Master Key, so signing back in on
+  this Mac needs no Recovery Key.
+- **Settings:** Launch at login, check for updates automatically, "Show Recovery Key", and
+  About. "Show Recovery Key" shows the 24 words and the code on one screen, each with Copy.
+  The app reminds the user to copy it while their account has opened Drives on only one Mac
+  and they haven't copied it. There is no "Remove This Mac…": deleting the synced Master Key
+  would delete it on every Mac, so giving a Mac away means erasing it. The mount location is
+  not configurable.
 - **Distribution.** A notarized DMG. The app updates itself with Sparkle 2 from a signed
   appcast. Releases are built, signed and notarized by `apps/macos/scripts/release.sh` on a
   developer's Mac; CI builds the app unsigned and runs its tests on every PR.
@@ -401,9 +487,10 @@ process, through `slashfs-ffi` (§4.1).
 | Read cache | RAM/8, clamped to 256 MiB–2 GiB |
 | Read-ahead | 4 Chunks when reads are sequential |
 | Chunk fetch timeout | 4 s, then `EIO` |
-| Writer Lease | renewed every 30 s, expires after 2 min |
 | Quitting at logout or shutdown | 45 s to Commit, from the Quit Apple Event; launchd `ExitTimeOut` 50 s |
-| Quota | 100 GiB uploaded per user |
+| Quota | none; uploaded bytes counted per account |
+| Membership cache | 5 minutes, dropped at once by Clerk's removal webhook |
+| Agent API key cache | 5 minutes, dropped at once when the Agent is removed |
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
 
@@ -420,7 +507,7 @@ Checked against 0G source and mainnet in November 2026:
   accept a segment only if its proof matches the root the Flow contract recorded, so our tree
   must match 0G's exactly (checked by golden vectors, ADR-0007).
 - **Segment upload:** `zgs_uploadSegments` is plain, unsigned JSON-RPC. Only the Flow
-  transaction needs a key, and the Relayer sends it.
+  transaction needs a key, and the Coordinator sends it.
 - **Storage fee:** about 0.129 0G per GiB.
 - **Gas:** about 0.002 0G per submission, at ~4 gwei.
 - **Block time:** about 0.84 s.
@@ -449,7 +536,15 @@ Checked against 0G source and mainnet in November 2026:
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
-  that uploads share a Drive ID tag. All Packs come from one sponsor wallet.
+  that uploads share a Drive ID tag. All Packs come from one sponsor wallet. Every Member and
+  every Agent of a Drive can read all of it, including its past versions. Removal stops a
+  Member or Agent reading anything Committed afterwards. It can't take back what they could
+  read before: a removed Member who kept a key can still read the Packs Committed before the
+  removal, and V1 can't delete them. Agents usually send what they read to their model
+  provider, which end-to-end encryption doesn't cover. Files such as `.env` are uploaded like
+  any other file.
+- **"Verifiable"** covers Packs: their Merkle roots are on chain, and storage nodes must prove
+  what they serve against them. The Head lives in the Coordinator, not on chain.
 - **"Works with the apps you already use"** comes with one macOS prompt per app. macOS treats
   the Drive as a network volume, so the first time an app other than Finder touches it, macOS
   asks whether that app may access files on a network volume, and the app's file calls wait for
@@ -478,15 +573,22 @@ These were not decided explicitly; change them here if they are wrong.
 
 - Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
 - The alpha ships as a notarized DMG of the macOS app, signed with an Apple Developer ID and
-  updated through Sparkle. The CLI is not distributed.
-- The app supports Apple Silicon only, like the rest of the Client (§3).
+  updated through Sparkle. The Linux CLI ships as binaries on GitHub Releases and needs FUSE 3.
+  The macOS CLI is not distributed.
+- FUSE works in E2B, Daytona, Vercel Sandbox, Cloudflare Sandbox, Fly Machines and full GitHub
+  Actions runners. Plain Docker needs `--device /dev/fuse --cap-add SYS_ADMIN`, and Modal needs
+  its VM runtime.
+- "Show Recovery Key" asks for the Mac's login password or Touch ID first.
+- The macOS app supports Apple Silicon only (§3).
 - Drive names are only stored sealed with the wrapped Drive Key, and file names only inside
   encrypted Manifest nodes.
 - Logs never contain file names or content.
 
-## 11. After the MVP
+## 11. After the alpha
 
-Live sync across mounted Macs through the Durable Object, a version browser, Drive fork, garbage
-collection with Pack compaction, storage renewal, a durable-save mode (UNSTABLE writes plus
-COMMIT), an FSKit mount (an extension of the macOS app), Linux and Windows apps over
-`slashfs-ffi` (libfuse; WinFSP or ProjectedFS), billing, team Drives.
+0G Storage V2 (once it is on mainnet, and if it keeps a record on chain), approving a new device
+from one that has the key, passkeys, a version browser, Drive fork, garbage collection with Pack
+compaction, storage renewal, a durable-save mode (UNSTABLE writes plus COMMIT), an FSKit mount
+(an extension of the macOS app), MCP and `pull`/`push` for sandboxes without FUSE, people on
+Linux and Windows (libfuse; WinFSP or ProjectedFS), folder sharing and read-only Members,
+checking public keys between people, billing and a quota.

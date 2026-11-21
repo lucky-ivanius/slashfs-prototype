@@ -7,16 +7,16 @@
   </p>
 </div>
 
-**slashfs (/fs)** is a zero-disk virtual drive. Terabytes of files appear as a normal drive on your machine, stream on demand over the network, and use zero local disk — backed by [0G Storage](https://0g.ai) with client-side end-to-end encryption and on-chain integrity proofs.
+**slashfs (/fs)** is a zero-disk shared drive for you, your team and your AI agents. Terabytes of files appear as a normal drive on your Mac or in an agent's Linux sandbox, stream on demand over the network, and use zero local disk. Everyone works in the same files at once. It is backed by [0G Storage](https://0g.ai), with client-side end-to-end encryption and on-chain integrity proofs.
 
 ## Why slashfs
 
 - **Terabytes of files, zero bytes on disk.** Nothing is persisted locally; data is streamed from 0G and cached only in RAM.
 - **Open without downloading first.** Files stream the needed byte ranges on demand instead of pulling the whole file, so large files start opening quickly — bounded by your connection.
 - **Verifiable by design.** Every chunk is addressed by its Merkle root and committed on-chain via 0G, so data integrity is backed by cryptographic proofs rather than trust in a provider.
-- **Works with the apps you already use.** Finder, Excel, Blender, Premiere, editors, and AI agents see it as a normal drive. No plugins.
-- **Private by default.** Client-side E2E encryption; storage nodes only ever see ciphertext.
-- **Persistent, synced, versioned.** Save on one machine, see it on another in seconds. Every change is a new version.
+- **Works with the tools you already use.** Finder, editors, git, and coding agents such as Claude Code and Codex see it as a normal drive. No plugins.
+- **Private by default.** Client-side E2E encryption; storage nodes and slashfs only ever see ciphertext. Remove someone from a Workspace and they can't read anything written after.
+- **Shared and live.** Everyone in a Workspace, and the agents you give access, can write at once. Changes to different files merge, every mount sees new changes within seconds, and every change is a new version.
 
 ## How it works
 
@@ -25,7 +25,7 @@ slashfs mounts a userspace file server that the OS talks to like any local drive
 - **Content** is cut into content-defined chunks, encrypted on your machine, and uploaded to 0G in packs, one transaction per commit.
 - **The filesystem tree** (folders, file metadata, chunk lists) is stored as encrypted manifests on 0G too. A small pointer to the latest manifest is the only mutable state.
 - **Reads** fetch just the chunks that cover the requested range straight from 0G storage nodes, decrypt them in RAM, and serve them, without touching disk.
-- **Writes** land encrypted in an in-RAM buffer and are committed to 0G a few seconds later. Mount the drive on another machine and it's there.
+- **Writes** land encrypted in an in-RAM buffer and are committed to 0G a few seconds later. Every other mount of the Drive picks up the change within seconds. When two writers change the same file, the last commit wins and the other writer can restore theirs.
 
 Because old manifests are never changed, every commit is a complete version of the drive.
 
@@ -34,7 +34,7 @@ Because old manifests are never changed, every commit is a complete version of t
 | Platform | Mount backend | Status |
 | :-- | :-- | :-- |
 | macOS | Loopback NFS server in userspace (no kext, no reboot) | In progress |
-| Linux | libfuse | Planned |
+| Linux | FUSE, in the `slashfs` CLI for agents | Planned (#75) |
 | Windows | WinFSP / ProjectedFS | Later |
 
 ## Development

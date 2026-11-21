@@ -2,23 +2,39 @@
 
 slashfs (/fs) is a zero-disk virtual drive: files appear as a normal drive on the user's machine, while their encrypted contents live on 0G Storage and are only ever held locally in RAM.
 
-## Drives and keys
+## Workspaces, Drives and keys
+
+**Workspace**:
+A group of accounts that share Drives. Every account has a personal Workspace of its own, and can belong to shared Workspaces, where every Member can read and write every Drive.
+_Avoid_: Team, organization (Clerk's name for a shared Workspace), account
+
+**Member**:
+An account that belongs to a Workspace.
+_Avoid_: Collaborator, user, guest
 
 **Drive**:
-One mountable namespace of folders and files, with its own Drive Key and its own history. An account can own several Drives.
+One mountable namespace of folders and files, with its own Drive Key and its own history. Each Drive belongs to one Workspace, which can hold several Drives.
 _Avoid_: Volume, workspace, bucket
 
 **Master Key**:
-The user's secret that unlocks all of their Drive Keys. It never leaves the user's devices.
+The user's secret from which their account's key pair comes, and that opens their personal Workspace. It never leaves the user's devices.
 _Avoid_: Account key, password
 
+**Workspace Key**:
+The secret that opens the Drive Keys of one Workspace's Drives, sealed to each Member's public key.
+_Avoid_: Team key, group key
+
 **Drive Key**:
-The secret that encrypts one Drive's content and metadata, kept wrapped under the Master Key.
+The secret that encrypts one Drive's content and metadata, kept wrapped under its Workspace Key, and sealed directly to each Agent that uses the Drive.
 _Avoid_: File key, data key
 
-**Recovery Phrase**:
-The Master Key written as 24 words, shown to the user once. It is the only way to get the Master Key onto a new device.
-_Avoid_: Seed phrase, mnemonic, backup code
+**Drive Key Generation**:
+One Drive Key in the sequence a Drive goes through. A new generation starts each time a Member or an Agent loses access to the Drive, and each generation can open the ones before it but not the ones after.
+_Avoid_: Key version, epoch, rotation
+
+**Recovery Key**:
+The Master Key written out for the user to keep, shown in the app as 24 words and as a code that both stand for the same key. Together with the user's sign-in, it brings their Drives back on a Mac that doesn't have the Master Key.
+_Avoid_: Recovery Phrase, Recovery Kit, seed phrase, mnemonic, private key, backup code
 
 ## Content
 
@@ -52,9 +68,23 @@ _Avoid_: Root, tip, latest
 The right to Commit to a Drive, held by one device at a time. Other devices can mount the Drive, but only read it.
 _Avoid_: Lock, writer token
 
+**Live Sync**:
+Every mount of a Drive picking up each new Head within seconds, with no remount.
+_Avoid_: Sync (on its own), refresh, push
+
 **Pending**:
 Data an app has saved that is not yet part of a Commit. It lives only in RAM and is lost if the client stops before committing it.
 _Avoid_: Dirty, unsynced, cached
+
+## Access
+
+**Admin**:
+A Member who can add and remove a Workspace's Members and Agents. An account is the Admin of its own personal Workspace.
+_Avoid_: Owner, manager
+
+**Agent**:
+A program rather than a person, such as an AI agent in a cloud sandbox, that an Admin sets up to use some of a Workspace's Drives, each read-only or read-write, with credentials of its own.
+_Avoid_: Bot, service account, machine user
 
 ## Infrastructure
 
@@ -62,6 +92,6 @@ _Avoid_: Dirty, unsynced, cached
 The slashfs program on a user's device that signs in, holds the Master Key, and mounts Drives. Each platform has its own Client.
 _Avoid_: App (an app is any program that uses a Drive), front end, daemon
 
-**Relayer**:
-The slashfs service that checks a user's sign-in and quota and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
-_Avoid_: Backend, proxy, gas station
+**Coordinator**:
+The slashfs service that checks a user's sign-in, keeps each Drive's Head and wrapped keys, and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
+_Avoid_: Relayer, backend, proxy, gas station

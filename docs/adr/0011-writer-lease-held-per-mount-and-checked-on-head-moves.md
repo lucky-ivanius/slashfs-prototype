@@ -1,5 +1,7 @@
 # The Writer Lease is held per mount and checked on every Head move
 
+Superseded by [ADR-0014](0014-several-writers-replace-the-writer-lease.md).
+
 One device at a time may Commit to a Drive (SPEC §5.6). The Writer Lease lives in the Drive's Durable Object, next to the Head. Each mount names itself with a random 32-byte holder ID that it makes when it starts, and claims the lease with it. The holder renews it every 30 s, and a lease not renewed for 2 minutes has expired: the next device to claim it gets it. Until another device claims it, an expired lease stays its holder's, so a Mac that was offline for a while can still Commit when nobody took the Drive in the meantime. The Relayer moves a Head only for the holder (`not_lease_holder` otherwise), so the lease does not depend on every client behaving.
 
 A take-over is a hand-over, not a seizure. `slashfs mount --take-over` records a request on the lease and asks again every 2 s. The holder sees the request when it next renews. It turns its mount read-only, Commits what is Pending, then releases the lease, which goes straight to the device that asked. If the holder has crashed it never answers, its lease expires, and the waiting device gets it then. A request lapses 10 s after the waiting device last asked, and a lease handed to a device that stopped asking lapses with it, so a take-over abandoned with Ctrl-C blocks the Drive for seconds, not minutes.
