@@ -1,9 +1,9 @@
 import SlashfsKit
 import SwiftUI
 
-/// The Settings window: this Mac, with "Remove This Mac…", and About (SPEC §5.8). Each
-/// setting is a hairline row, so "Launch at login" and the update setting join as rows of
-/// their own.
+/// The Settings window: this Mac, with "Remove This Mac…", Launch at login, and About
+/// (SPEC §5.7, §5.8). Each setting is a hairline row, so the update setting joins as a row
+/// of its own.
 struct SettingsView: View {
     let model: MenuModel
 
@@ -18,6 +18,25 @@ struct SettingsView: View {
             }
             if let title = model.removeThisMacProblemLines.first {
                 ProblemText(title: title, detail: model.removeThisMacProblemLines.dropFirst().first)
+                    .padding(.bottom, 16)
+            }
+            SettingsRow(title: String(localized: "Launch at login"), detail: model.launchAtLoginDetail) {
+                Toggle(
+                    String(localized: "Launch at login"),
+                    isOn: Binding(
+                        get: { model.launchAtLogin != .off },
+                        set: { model.setLaunchAtLogin($0) })
+                )
+                .toggleStyle(.switch)
+                .labelsHidden()
+            }
+            if model.launchAtLogin == .needsApproval {
+                Button(String(localized: "Open Login Items…")) { model.openLoginItems() }
+                    .buttonStyle(.outline)
+                    .padding(.bottom, 16)
+            }
+            if let title = model.launchAtLoginProblemLines.first {
+                ProblemText(title: title, detail: model.launchAtLoginProblemLines.dropFirst().first)
                     .padding(.bottom, 16)
             }
             SettingsRow(title: "slashfs", detail: Self.version) {
@@ -38,6 +57,8 @@ struct SettingsView: View {
         .foregroundStyle(Brand.ink)
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
+        // The user may have changed it in System Settings meanwhile.
+        .onAppear { model.refreshLaunchAtLogin() }
         .alert(
             Text(model.removeThisMacWarning.title), isPresented: $isWarning,
             presenting: model.removeThisMacWarning

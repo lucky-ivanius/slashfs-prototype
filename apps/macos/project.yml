@@ -27,6 +27,22 @@ targets:
       - path: slashfs
     dependencies:
       - package: SlashfsKit
+    postCompileScripts:
+      # The login job's plist (SPEC §5.7), named and labelled after this configuration's
+      # bundle ID, before the bundle is signed.
+      - name: Write the login job plist
+        script: |
+          set -eu
+          dir="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Library/LaunchAgents"
+          mkdir -p "$dir"
+          sed -e "s/__BUNDLE_ID__/${PRODUCT_BUNDLE_IDENTIFIER}/g" \
+            -e "s/__EXECUTABLE__/${EXECUTABLE_NAME}/g" \
+            "${SRCROOT}/Config/LaunchAgent.plist" > "$dir/${PRODUCT_BUNDLE_IDENTIFIER}.agent.plist"
+          plutil -lint -s "$dir/${PRODUCT_BUNDLE_IDENTIFIER}.agent.plist"
+        inputFiles:
+          - $(SRCROOT)/Config/LaunchAgent.plist
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(PRODUCT_BUNDLE_IDENTIFIER).agent.plist
     configFiles:
       # How each configuration is signed; Config/Local.xcconfig, if it exists, adds a team.
       Debug: Config/Debug.xcconfig

@@ -13,7 +13,10 @@ use slashfs_client::mount::{
     AlreadyMounted, MountEnv, MountOptions, MountPhase, MountReport, MountState, Mounts,
     NotReadOnly, ReadOnlyReason, TakeOverState, Timings,
 };
-use slashfs_client::testing::{FakeDirectory, FakeMemoryPressure, FakeMounts, MemorySecrets};
+use slashfs_client::records::{RecordStore, take_lost_pending};
+use slashfs_client::testing::{
+    FakeDirectory, FakeMemoryPressure, FakeMounts, MemoryRecords, MemorySecrets,
+};
 use slashfs_core::CommitConfig;
 use slashfs_core::lease::LeaseConfig;
 use slashfs_core::storage::fake::FakeStorage;
@@ -135,11 +138,15 @@ impl Mac {
     }
 
     fn mount(&self, drive: &NamedDrive) -> anyhow::Result<()> {
+        self.mount_with(drive, MountOptions::new(self.mountpoint(drive)))
+    }
+
+    fn mount_with(&self, drive: &NamedDrive, options: MountOptions) -> anyhow::Result<()> {
         self.mounts.mount(
             Arc::clone(&self.net),
             Arc::clone(&self.directory) as Arc<dyn DriveDirectory>,
             drive.clone(),
-            MountOptions::new(self.mountpoint(drive)),
+            options,
         )
     }
 
@@ -357,6 +364,55 @@ fn discarding_ends_unmounting_every_drive_without_uploading_what_was_left() {
     );
     assert_eq!(mac.head(&work), None, "nothing was uploaded");
     assert_eq!(mac.directory.lease_holder(&work.drive.id), None);
+}
+
+#[test]
+fn a_deadline_ends_unmounting_every_drive_and_keeps_the_lost_pending_record() {
+    let mac = Mac::new();
+    let work = mac.make("Work");
+    let records = Arc::new(MemoryRecords::default());
+    mac.mount_with(
+        &work,
+        MountOptions {
+            records: Some(Arc::clone(&records) as Arc<dyn RecordStore>),
+            ..MountOptions::new(mac.mountpoint(&work))
+        },
+    )
+    .unwrap();
+    eventually("the Drive is mounted", || {
+        mac.phase(&work) == Some(MountPhase::Serving)
+    });
+    mac.net.go_down();
+    mac.table
+        .save(&mac.mountpoint(&work), "a.txt", b"hello")
+        .unwrap();
+
+    std::thread::scope(|s| {
+        let unmounting = s.spawn(|| mac.mounts.unmount_all(true));
+        eventually("the Drive waits to upload what was saved", || {
+            mac.report(&work)
+                .is_some_and(|r| r.phase == MountPhase::Quitting && r.status.pending_bytes == 5)
+        });
+
+        mac.mounts.quit_all_by(Instant::now());
+
+        unmounting.join().unwrap();
+    });
+    let report = mac.report(&work).unwrap();
+    assert!(
+        report
+            .failure
+            .as_deref()
+            .is_some_and(|f| f.contains("no time left")),
+        "{:?}",
+        report.failure
+    );
+    assert_eq!(mac.head(&work), None, "nothing was uploaded");
+    assert_eq!(
+        take_lost_pending(records.as_ref(), &work.drive.id).unwrap(),
+        Some(5),
+        "the next start can tell what was lost"
+    );
 }
 
 #[test]

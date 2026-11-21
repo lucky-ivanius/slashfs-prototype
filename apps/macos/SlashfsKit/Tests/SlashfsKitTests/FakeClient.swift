@@ -54,6 +54,13 @@ final class FakeClient: SlashfsClient, Sendable {
         var created: [String] = []
         var phraseReads = 0
         var recoveries = 0
+        /// What each Drive's last run quit without uploading, by Drive ID, until taken.
+        var lostPending: [String: UInt64] = [:]
+        /// The calls a start makes, in order: clearing dead mounts, reading the account,
+        /// taking what was lost and mounting.
+        var startCalls: [String] = []
+        /// Each deadline `giveUpPendingAfter(within:)` set, in seconds.
+        var deadlines: [TimeInterval] = []
     }
 
     /// The phrase the fake gives the account's Master Key when it makes one.
@@ -132,6 +139,11 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
+    /// Drive `id`'s last run quit with `bytes` it never uploaded, and kept the record.
+    func lostOnLastRun(_ id: String, bytes: UInt64) {
+        state.withLock { $0.lostPending[id] = bytes }
+    }
+
     func failCreatingDrives(with error: ClientError) {
         state.withLock { $0.createFailure = error }
     }
@@ -208,11 +220,16 @@ final class FakeClient: SlashfsClient, Sendable {
     var created: [String] { state.withLock { $0.created } }
     var phraseReads: Int { state.withLock { $0.phraseReads } }
     var recoveries: Int { state.withLock { $0.recoveries } }
+    var startCalls: [String] { state.withLock { $0.startCalls } }
+    var deadlines: [TimeInterval] { state.withLock { $0.deadlines } }
 
     // MARK: SlashfsClient
 
     func account() async throws -> Account? {
-        try state.withLock { $0.account }.get()
+        try state.withLock { state in
+            state.startCalls.append("account")
+            return state.account
+        }.get()
     }
 
     func beginSignIn() async throws -> String {
@@ -319,6 +336,7 @@ final class FakeClient: SlashfsClient, Sendable {
     func mount(driveId: String) async throws {
         let failure = state.withLock { state in
             state.mounts.append(driveId)
+            state.startCalls.append("mount:\(driveId)")
             return state.mountFailures[driveId]
         }
         if let failure { throw failure }
@@ -384,6 +402,25 @@ final class FakeClient: SlashfsClient, Sendable {
         }
         // Giving up on what is left ends the wait, as it does in the Client.
         waiting?.resume()
+    }
+
+    func clearDeadMounts() async throws -> UInt32 {
+        state.withLock { $0.startCalls.append("clearDeadMounts") }
+        return 0
+    }
+
+    func takeLostPending(driveId: String) async throws -> UInt64? {
+        state.withLock { state in
+            state.startCalls.append("takeLostPending:\(driveId)")
+            return state.lostPending.removeValue(forKey: driveId)
+        }
+    }
+
+    func giveUpPendingAfter(within: TimeInterval) {
+        state.withLock { state in
+            state.deadlines.append(within)
+            state.calls.append("giveUpPendingAfter")
+        }
     }
 
     func watchMounts(listener: any MountListener) throws {

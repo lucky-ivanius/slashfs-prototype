@@ -45,12 +45,24 @@ public final class MenuModel {
     public internal(set) var newDriveProblem: SetupProblem?
     /// Whether "New Drive…" is making a Drive.
     public internal(set) var isCreatingDrive = false
+    /// Whether the app opens at login, as Settings shows it.
+    public internal(set) var launchAtLogin: LaunchAtLoginState = .off
+    /// Why the last change to Launch at login failed, if it did. It holds the detail.
+    public internal(set) var launchAtLoginProblem: String?
 
     @ObservationIgnored let client: (any SlashfsClient)?
     @ObservationIgnored let toggles: (any MountToggles)?
     @ObservationIgnored let keptProgress: (any OnboardingProgressStore)?
     @ObservationIgnored let format: MenuFormat
     @ObservationIgnored let openURL: @MainActor (URL) -> Void
+    /// Posts a notification.
+    @ObservationIgnored let notify: @MainActor (Notice) -> Void
+    /// The login job and the user's setting for it, if the app has one.
+    @ObservationIgnored let launch: LaunchAtLoginSetup?
+    /// The Quit that is running, which logout and a second Quit wait for too.
+    @ObservationIgnored var quitTask: Task<Void, Never>?
+    /// The Drives whose lost changes this run has asked the Client about, by Drive ID.
+    @ObservationIgnored var toldLostChanges: Set<String> = []
     /// Counts reads and sign-ins, so a call that a newer one replaced, such as a cancelled
     /// sign-in still unwinding, leaves the state alone.
     @ObservationIgnored private var attempts = 0
@@ -75,17 +87,22 @@ public final class MenuModel {
     @ObservationIgnored var opensWhenMounted: Set<String> = []
 
     /// A model over `client`, which keeps the Drives' toggles in `toggles`, how far setting
-    /// up went in `progress`, and words times and sizes with `format`. `openURL` shows a web
-    /// page in the default browser, or a folder in Finder.
+    /// up went in `progress`, and words times and sizes with `format`. `launchAtLogin` is
+    /// the login job, if the app has one. `notify` posts a notification. `openURL` shows a
+    /// web page in the default browser, or a folder in Finder.
     public init(
         client: any SlashfsClient, toggles: any MountToggles,
         progress: any OnboardingProgressStore, format: MenuFormat = .current,
+        launchAtLogin: LaunchAtLoginSetup? = nil,
+        notify: @escaping @MainActor (Notice) -> Void = { _ in },
         openURL: @escaping @MainActor (URL) -> Void
     ) {
         self.client = client
         self.toggles = toggles
         keptProgress = progress
         self.format = format
+        launch = launchAtLogin
+        self.notify = notify
         self.openURL = openURL
         signIn = .checking
         toggledOn = toggles.driveIDs
@@ -97,16 +114,23 @@ public final class MenuModel {
         toggles = nil
         keptProgress = nil
         format = .current
+        launch = nil
+        notify = { _ in }
         openURL = { _ in }
         signIn = .unavailable(Self.detail(of: error))
         toggledOn = []
     }
 
-    /// Starts hearing how the mounts go, reads whether this Mac is signed in and, if it
-    /// is, lists the Drives and mounts the ones toggled on. Then it resumes setting up where
-    /// the last launch left it, and asks for the setup window if this Mac isn't set up.
+    /// Clears what a crash left mounted, starts hearing how the mounts go, reads whether
+    /// this Mac is signed in and, if it is, lists the Drives, tells what the last run lost
+    /// and mounts the ones toggled on. Then it resumes setting up where the last launch
+    /// left it, and asks for the setup window if this Mac isn't set up.
     public func start() async {
         guard let client, signIn == .checking else { return }
+        refreshLaunchAtLogin()
+        // Calls on a mount a crash left on a dead server hang, Finder's included, so they go
+        // first. Each mount clears its own as well, so a failure here costs nothing more.
+        _ = try? await client.clearDeadMounts()
         watchMounts(client)
         let attempt = nextAttempt()
         do {
@@ -241,16 +265,10 @@ public final class MenuModel {
 
     /// Quits once every Drive is unmounted and has uploaded what it had left, or the user
     /// quits anyway. Signing out or removing this Mac finishes first, if one is waiting
-    /// already. The toggles stay, so the same Drives mount at the next launch.
+    /// already. The toggles stay, so the same Drives mount at the next launch. A second
+    /// call waits for the same Quit.
     public func quit() async {
-        guard !isQuitting else { return }
-        isQuitting = true
-        if let leaving {
-            uploadWait?.reason = .quit
-            await leaving.value
-        } else {
-            await waitForUploads(.quit)
-        }
+        await quitting().value
     }
 
     /// Signs out or removes this Mac, as the one thing leaving, which Quit waits for: waits
