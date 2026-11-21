@@ -58,7 +58,7 @@ public final class MenuModel {
     /// Posts a notification.
     @ObservationIgnored let notify: @MainActor (Notice) -> Void
     /// The login job and the user's setting for it, if the app has one.
-    @ObservationIgnored let launch: LaunchAtLoginSetup?
+    @ObservationIgnored let launchSetup: LaunchAtLoginSetup?
     /// The Quit that is running, which logout and a second Quit wait for too.
     @ObservationIgnored var quitTask: Task<Void, Never>?
     /// The Drives whose lost changes this run has asked the Client about, by Drive ID.
@@ -101,7 +101,7 @@ public final class MenuModel {
         self.toggles = toggles
         keptProgress = progress
         self.format = format
-        launch = launchAtLogin
+        launchSetup = launchAtLogin
         self.notify = notify
         self.openURL = openURL
         signIn = .checking
@@ -114,7 +114,7 @@ public final class MenuModel {
         toggles = nil
         keptProgress = nil
         format = .current
-        launch = nil
+        launchSetup = nil
         notify = { _ in }
         openURL = { _ in }
         signIn = .unavailable(Self.detail(of: error))
@@ -130,7 +130,7 @@ public final class MenuModel {
         refreshLaunchAtLogin()
         // Calls on a mount a crash left on a dead server hang, Finder's included, so they go
         // first. Each mount clears its own as well, so a failure here costs nothing more.
-        _ = try? await client.clearDeadMounts()
+        try? await client.clearDeadMounts()
         watchMounts(client)
         let attempt = nextAttempt()
         do {

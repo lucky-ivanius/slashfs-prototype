@@ -23,6 +23,8 @@ public protocol LoginItem: AnyObject {
     /// Unregisters the job. launchd stops it if it is running, so the job's own copy must
     /// only do this as it exits.
     func unregister() throws
+    /// Starts the job if it isn't running, and says whether it runs now.
+    func kickstart() -> Bool
     /// Opens System Settings at Login Items, where the user allows the job.
     func openSystemSettings()
 }
@@ -96,7 +98,7 @@ public enum LaunchDecision: Equatable, Sendable {
     /// The decision for a copy that launchd started as the job (`isJob`) or that was opened
     /// another way, given the user's setting, the job's status and whether another copy of
     /// the app keeps running.
-    public static func at(
+    public static func forThisCopy(
         isJob: Bool, wantsLaunchAtLogin: Bool, status: LoginItemStatus, anotherCopyRuns: Bool
     ) -> LaunchDecision {
         if isJob {
@@ -115,6 +117,36 @@ public enum LaunchDecision: Equatable, Sendable {
         case .requiresApproval, .notFound: return .run
         }
     }
+
+    /// Carries the decision out with the login job `item`, and says whether this copy goes
+    /// on to run the app. A copy that can't hand off runs the app itself, without restarts
+    /// after a crash, so that some copy always does.
+    @MainActor
+    public func carryOut(with item: any LoginItem) -> Bool {
+        switch self {
+        case .run:
+            return true
+        case .stop:
+            return false
+        case .unregisterAndStop:
+            // launchd may stop this copy as it unregisters; either way nothing has started.
+            try? item.unregister()
+            return false
+        case .handOff, .registerAndHandOff:
+            if self == .registerAndHandOff {
+                // The job runs at once (`RunAtLoad`).
+                try? item.register()
+            }
+            if item.kickstart() { return false }
+            // launchd refuses a job whose bundle was rebuilt or updated since it was
+            // registered ("Launch Constraint Violation"). Registering again while the new
+            // copy runs fixed that in the spike (ADR-0013). The job isn't running, since
+            // kickstarting it failed, so unregistering stops nothing.
+            try? item.unregister()
+            try? item.register()
+            return !item.kickstart()
+        }
+    }
 }
 
 // MARK: - Launch at login in Settings
@@ -123,7 +155,7 @@ extension MenuModel {
     /// Reads where Launch at login stands again, as when Settings opens: the user may have
     /// changed it in System Settings meanwhile.
     public func refreshLaunchAtLogin() {
-        guard let launch else {
+        guard let launch = launchSetup else {
             launchAtLogin = .off
             return
         }
@@ -143,7 +175,7 @@ extension MenuModel {
     /// once the app quits (``stopLaunchingAtLoginIfTurnedOff()``), since unregistering it
     /// stops this very copy.
     public func setLaunchAtLogin(_ on: Bool) {
-        guard let launch else { return }
+        guard let launch = launchSetup else { return }
         launchAtLoginProblem = nil
         launch.preference.wantsLaunchAtLogin = on
         do {
@@ -170,7 +202,7 @@ extension MenuModel {
     /// Unregisters the job if the user turned Launch at login off, as the app quits. It
     /// stops this copy if it is the job's, so call it last.
     public func stopLaunchingAtLoginIfTurnedOff() {
-        guard let launch, !launch.preference.wantsLaunchAtLogin,
+        guard let launch = launchSetup, !launch.preference.wantsLaunchAtLogin,
             launch.item.status != .notRegistered
         else { return }
         try? launch.item.unregister()
@@ -178,7 +210,7 @@ extension MenuModel {
 
     /// Opens System Settings at Login Items, where the user allows the app to open at login.
     public func openLoginItems() {
-        launch?.item.openSystemSettings()
+        launchSetup?.item.openSystemSettings()
     }
 
     /// What Settings says under "Launch at login".

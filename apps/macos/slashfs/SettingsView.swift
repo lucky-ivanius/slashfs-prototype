@@ -16,10 +16,7 @@ struct SettingsView: View {
                     .buttonStyle(.outline)
                     .disabled(!model.canRemoveThisMac)
             }
-            if let title = model.removeThisMacProblemLines.first {
-                ProblemText(title: title, detail: model.removeThisMacProblemLines.dropFirst().first)
-                    .padding(.bottom, 16)
-            }
+            ProblemLines(lines: model.removeThisMacProblemLines)
             SettingsRow(title: String(localized: "Launch at login"), detail: model.launchAtLoginDetail) {
                 Toggle(
                     String(localized: "Launch at login"),
@@ -35,10 +32,7 @@ struct SettingsView: View {
                     .buttonStyle(.outline)
                     .padding(.bottom, 16)
             }
-            if let title = model.launchAtLoginProblemLines.first {
-                ProblemText(title: title, detail: model.launchAtLoginProblemLines.dropFirst().first)
-                    .padding(.bottom, 16)
-            }
+            ProblemLines(lines: model.launchAtLoginProblemLines)
             SettingsRow(title: "slashfs", detail: Self.version) {
                 EmptyView()
             } leading: {
@@ -78,6 +72,19 @@ struct SettingsView: View {
         return MenuModel.version(
             info["CFBundleShortVersionString"] as? String ?? "?",
             build: info["CFBundleVersion"] as? String ?? "?")
+    }
+}
+
+/// A problem under a setting, from the model's lines: what went wrong, then the detail. No
+/// lines show nothing.
+private struct ProblemLines: View {
+    let lines: [String]
+
+    var body: some View {
+        if let title = lines.first {
+            ProblemText(title: title, detail: lines.dropFirst().first)
+                .padding(.bottom, 16)
+        }
     }
 }
 

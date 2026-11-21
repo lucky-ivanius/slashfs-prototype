@@ -541,17 +541,17 @@ impl Client {
     }
 
     /// Force-unmounts every slashfs Drive on this Mac whose server is gone, as a crash
-    /// leaves them, and returns how many it unmounted. Calls on such a mount hang until
-    /// then. Drives that another process, such as the CLI, still serves are left be. It
-    /// reads neither the network nor the Keychain, so the app calls it first at every start.
+    /// leaves them. Calls on such a mount hang until then. Drives that another process,
+    /// such as the CLI, still serves are left be. It reads neither the network nor the
+    /// Keychain, so the app calls it first at every start.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if the mount table can't be read.
-    pub async fn clear_dead_mounts(&self) -> Result<u32, ClientError> {
+    pub async fn clear_dead_mounts(&self) -> Result<(), ClientError> {
         let mounts = Arc::clone(&self.drives.mounts);
-        let cleared = on_thread(move || mounts.clear_dead_mounts()).await??;
-        Ok(u32::try_from(cleared.len()).unwrap_or(u32::MAX))
+        on_thread(move || mounts.clear_dead_mounts()).await??;
+        Ok(())
     }
 
     /// The Pending bytes of file content that Drive `drive_id` was quitting with when the

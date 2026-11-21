@@ -9,7 +9,8 @@ import UserNotifications
 /// - Logout, restart or shut down: loginwindow sends the Quit Apple Event with that reason,
 ///   then launchd sends SIGTERM 2–3 s later and SIGKILL 50 s after that. The app replies
 ///   `terminateLater`, treats the SIGTERM as the same request, and gives the Drives 45 s from
-///   the first of them to upload, without asking the user anything.
+///   the first of them to upload. Nothing waits for the user: the wait window may show, but
+///   the deadline ends the wait.
 ///
 /// Every one of these exits 0, so launchd doesn't start the app again.
 @MainActor
@@ -49,8 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return .terminateLater
         }
         guard !isLoggingOut else { return .terminateCancel }
-        // The wait window may need the user, which AppKit's terminateLater run loop mode
-        // doesn't serve well, so the app quits by itself once the model is done.
+        // The wait window and the menu stay usable while the Drives upload, as they are
+        // outside AppKit's terminateLater wait, so the app quits by itself once the model is
+        // done. A script's Quit sees it cancelled, though the app then quits.
         Task {
             await model.quit()
             finish()
@@ -77,10 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             finish()
         }
         // Letting go of the Writer Leases waits for a Coordinator that may not answer; the
-        // leases expire by themselves. A main-queue timer wouldn't fire while AppKit waits
-        // for the reply.
+        // leases expire by themselves. Off the main queue, so a busy main thread can't hold
+        // it up, and `_exit`, so no exit handler races the Client's threads: it must be 0.
         DispatchQueue.global().asyncAfter(deadline: .now() + (budget + Self.exitGrace).timeInterval) {
-            exit(0)
+            _exit(0)
         }
     }
 
@@ -88,6 +90,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func finish() {
         guard !canTerminate else { return }
         canTerminate = true
+        // Nothing is left to upload, so a SIGTERM may end the app at once from here on.
+        // Unregistering the job sends one to this very copy, and must not leave it waiting
+        // 50 s for launchd's SIGKILL.
+        sigterm?.cancel()
+        signal(SIGTERM, SIG_DFL)
         // At logout, System Settings' daemon may not answer; a job the user turned off then
         // stops itself at the next login.
         if !isLoggingOut {

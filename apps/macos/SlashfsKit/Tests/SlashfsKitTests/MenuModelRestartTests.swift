@@ -239,9 +239,55 @@ struct LaunchDecisionTests {
         isJob: Bool, wants: Bool, status: LoginItemStatus, anotherCopyRuns: Bool, expected: LaunchDecision
     ) {
         #expect(
-            LaunchDecision.at(
+            LaunchDecision.forThisCopy(
                 isJob: isJob, wantsLaunchAtLogin: wants, status: status, anotherCopyRuns: anotherCopyRuns)
                 == expected)
+    }
+
+    @MainActor @Test func aCopyThatHandsOffStartsTheJobAndStops() {
+        let item = FakeLoginItem(status: .enabled)
+
+        #expect(!LaunchDecision.handOff.carryOut(with: item))
+        #expect(item.kickstarts == 1)
+        #expect(item.registers == 0)
+    }
+
+    @MainActor @Test func theFirstLaunchRegistersTheJobBeforeHandingOff() {
+        let item = FakeLoginItem(status: .notRegistered)
+
+        #expect(!LaunchDecision.registerAndHandOff.carryOut(with: item))
+        #expect(item.registers == 1)
+        #expect(item.status == .enabled)
+    }
+
+    @MainActor @Test func aJobLaunchdRefusesIsRegisteredAgainBeforeHandingOff() {
+        let item = FakeLoginItem(status: .enabled)
+        item.kickstartResults = [false, true]
+
+        #expect(!LaunchDecision.handOff.carryOut(with: item))
+        #expect(item.unregisters == 1)
+        #expect(item.registers == 1)
+        #expect(item.kickstarts == 2)
+    }
+
+    @MainActor @Test func aCopyThatCantHandOffRunsTheAppItself() {
+        let item = FakeLoginItem(status: .enabled)
+        item.kickstartResults = [false, false]
+
+        #expect(LaunchDecision.handOff.carryOut(with: item))
+    }
+
+    @MainActor @Test func aJobTheUserTurnedOffUnregistersAndStops() {
+        let item = FakeLoginItem(status: .enabled)
+
+        #expect(!LaunchDecision.unregisterAndStop.carryOut(with: item))
+        #expect(item.unregisters == 1)
+        #expect(item.kickstarts == 0)
+    }
+
+    @MainActor @Test func onlyRunRunsTheApp() {
+        #expect(LaunchDecision.run.carryOut(with: FakeLoginItem(status: .enabled)))
+        #expect(!LaunchDecision.stop.carryOut(with: FakeLoginItem(status: .enabled)))
     }
 }
 
@@ -264,6 +310,9 @@ struct TestError: Error, CustomStringConvertible {
 final class FakeLoginItem: LoginItem {
     var status: LoginItemStatus
     var registerFailure: (any Error)?
+    /// What each `kickstart()` returns, in order; once used up, it succeeds.
+    var kickstartResults: [Bool] = []
+    private(set) var kickstarts = 0
     private(set) var registers = 0
     private(set) var unregisters = 0
     private(set) var settingsOpened = 0
@@ -281,6 +330,11 @@ final class FakeLoginItem: LoginItem {
     func unregister() throws {
         unregisters += 1
         status = .notRegistered
+    }
+
+    func kickstart() -> Bool {
+        kickstarts += 1
+        return kickstartResults.isEmpty ? true : kickstartResults.removeFirst()
     }
 
     func openSystemSettings() {

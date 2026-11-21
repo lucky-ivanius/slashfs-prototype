@@ -22,46 +22,33 @@ enum LaunchAgent {
         ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label
     }
 
+    /// The job, the user's setting for it, and whether this copy is the job's.
+    @MainActor
+    static func setup() -> LaunchAtLoginSetup {
+        LaunchAtLoginSetup(item: AgentLoginItem(), preference: DefaultsLaunchPreference(), isJob: isThisProcess)
+    }
+
     /// Decides, before anything touches the Keychain, a mount or a Writer Lease, whether this
     /// copy runs the app, and exits 0 if it doesn't: it hands off to the job, or another
     /// copy runs already.
     @MainActor
     static func runHereOrStop() {
-        let item = AgentLoginItem()
-        let decision = LaunchDecision.at(
-            isJob: isThisProcess,
-            wantsLaunchAtLogin: DefaultsLaunchPreference().wantsLaunchAtLogin,
-            status: item.status,
+        let setup = setup()
+        let decision = LaunchDecision.forThisCopy(
+            isJob: setup.isJob,
+            wantsLaunchAtLogin: setup.preference.wantsLaunchAtLogin,
+            status: setup.item.status,
             // A copy that hands off to the job exits within moments of starting it, so the
             // job's copy gives it that long.
-            anotherCopyRuns: anotherCopyRuns(waiting: isThisProcess ? .seconds(2) : .zero))
-        switch decision {
-        case .run:
-            return
-        case .stop:
+            anotherCopyRuns: anotherCopyRuns(waiting: setup.isJob ? .seconds(2) : .zero))
+        if !decision.carryOut(with: setup.item) {
             exit(0)
-        case .unregisterAndStop:
-            // launchd may stop this copy as it unregisters; either way nothing has started.
-            try? item.unregister()
-            exit(0)
-        case .handOff, .registerAndHandOff:
-            if decision == .registerAndHandOff {
-                // The job runs at once (`RunAtLoad`).
-                try? item.register()
-            }
-            if kickstart() { exit(0) }
-            // launchd refuses a job whose bundle was rebuilt or updated since it was
-            // registered ("Launch Constraint Violation"). Registering again while the new
-            // copy runs fixes that (ADR-0013, spike findings).
-            try? item.unregister()
-            try? item.register()
-            if kickstart() { exit(0) }
-            // No job would run the app, so this copy does, without restarts after a crash.
         }
     }
 
-    /// Starts the job if it isn't running, and says whether it runs now.
-    private static func kickstart() -> Bool {
+    /// Starts the job if it isn't running, and says whether it runs now. Kickstarting a job
+    /// that runs already succeeds.
+    fileprivate static func kickstart() -> Bool {
         let launchctl = Process()
         launchctl.executableURL = URL(filePath: "/bin/launchctl")
         launchctl.arguments = ["kickstart", "gui/\(getuid())/\(label)"]
@@ -81,14 +68,14 @@ enum LaunchAgent {
     private static func anotherCopyRuns(waiting: Duration) -> Bool {
         let giveUp = ContinuousClock.now + waiting
         while true {
-            guard otherCopies() else { return false }
+            guard anotherCopyIsAlive() else { return false }
             guard ContinuousClock.now < giveUp else { return true }
             // Lets LaunchServices tell this process about copies that ended.
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         }
     }
 
-    private static func otherCopies() -> Bool {
+    private static func anotherCopyIsAlive() -> Bool {
         guard let bundleID = Bundle.main.bundleIdentifier else { return false }
         let me = getpid()
         return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {
@@ -118,6 +105,10 @@ final class AgentLoginItem: LoginItem {
 
     func unregister() throws {
         try service.unregister()
+    }
+
+    func kickstart() -> Bool {
+        LaunchAgent.kickstart()
     }
 
     func openSystemSettings() {

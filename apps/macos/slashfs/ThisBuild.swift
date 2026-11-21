@@ -11,9 +11,7 @@ extension MenuModel {
             return MenuModel(
                 client: client, toggles: DefaultsMountToggles(),
                 progress: DefaultsOnboardingProgress(),
-                launchAtLogin: LaunchAtLoginSetup(
-                    item: AgentLoginItem(), preference: DefaultsLaunchPreference(),
-                    isJob: LaunchAgent.isThisProcess),
+                launchAtLogin: LaunchAgent.setup(),
                 notify: Notifications.post
             ) { url in
                 // A web page opens in the default browser and a mounted Drive in Finder. A

@@ -404,9 +404,8 @@ final class FakeClient: SlashfsClient, Sendable {
         waiting?.resume()
     }
 
-    func clearDeadMounts() async throws -> UInt32 {
+    func clearDeadMounts() async throws {
         state.withLock { $0.startCalls.append("clearDeadMounts") }
-        return 0
     }
 
     func takeLostPending(driveId: String) async throws -> UInt64? {

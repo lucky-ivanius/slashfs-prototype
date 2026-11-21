@@ -58,9 +58,9 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// as at logout. A waiting `unmountAll()` returns soon after, and what was given up on
     /// stays on record for `takeLostPending(driveId:)` at the next start.
     func giveUpPendingAfter(within: TimeInterval)
-    /// Force-unmounts every Drive a crash left on a dead server, whose calls hang, and
-    /// returns how many. It reads neither the network nor the Keychain.
-    func clearDeadMounts() async throws -> UInt32
+    /// Force-unmounts every Drive a crash left on a dead server, whose calls hang. It reads
+    /// neither the network nor the Keychain.
+    func clearDeadMounts() async throws
     /// The bytes of changes Drive `driveId` lost when the app last stopped before uploading
     /// them (0 when only names or folders changed), or `nil` if it lost none. Each loss is
     /// told once.

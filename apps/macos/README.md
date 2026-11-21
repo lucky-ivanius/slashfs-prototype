@@ -17,7 +17,7 @@ the data protection keychain.
 | :-- | :-- |
 | `project.yml` | The XcodeGen spec. The generated `slashfs.xcodeproj` is not committed. |
 | `Config/` | Per-configuration settings. `Local.xcconfig`, which git ignores, sets your signing team. `LaunchAgent.plist` is the login job's plist, which the build fills in with the bundle ID. |
-| `slashfs/` | The app target: the SwiftUI menu, the menu bar icon, the build's network and keychain access group, and its entitlements. |
+| `slashfs/` | The app target: the SwiftUI menu, the menu bar icon, the build's network and keychain access group, and its entitlements; the app delegate, which gets the app through Quit and logout and posts notifications; and the login job, through `SMAppService`. |
 | `SlashfsKit/` | A local Swift package. `SlashfsFFI` is the generated bindings and the XCFramework. `SlashfsKit` has the `SlashfsClient` protocol the generated `Client` conforms to, and `MenuModel`, the menu's state and words. Its tests use Swift Testing and a `FakeClient`. |
 | `scripts/build-rust.sh` | Builds `slashfs-ffi` for Apple Silicon as `SlashfsKit/Frameworks/SlashfsFFI.xcframework` and writes the bindings to `SlashfsKit/Sources/SlashfsFFI/`. Neither is committed. |
 
