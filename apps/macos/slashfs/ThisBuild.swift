@@ -10,7 +10,9 @@ extension MenuModel {
             let client = try Client(config: ThisBuild.clientConfig())
             return MenuModel(
                 client: client, toggles: DefaultsMountToggles(),
-                progress: DefaultsOnboardingProgress()
+                progress: DefaultsOnboardingProgress(),
+                launchAtLogin: LaunchAgent.setup(),
+                notify: Notifications.post
             ) { url in
                 // A web page opens in the default browser and a mounted Drive in Finder. A
                 // Mac with no browser shows its own alert.

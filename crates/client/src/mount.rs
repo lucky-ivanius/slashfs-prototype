@@ -27,7 +27,9 @@
 //! as an app needs.
 //!
 //! [`mounted_drives`], [`query`] and [`unmount`] work on Drives mounted by any process on
-//! this device, through the mount table and the status sockets.
+//! this device, through the mount table and the status sockets, and
+//! [`clear_dead_mounts`] force-unmounts those whose server is gone, as at a start after a
+//! crash.
 //!
 //! Drive content stays in RAM: nothing is written to disk except the empty mountpoint
 //! folder, the status socket and the lost-Pending record, none of which holds any data.
@@ -1039,6 +1041,35 @@ fn unmount_patiently<A: MountAdapter>(
             Err(_) => std::thread::sleep(env.timings.unmount_retry),
         }
     }
+}
+
+/// Force-unmounts every slashfs Drive on this device whose server is gone, as a crash
+/// leaves them, and returns where each was. A dead mount is `hard`, so calls on it hang
+/// until then. A Drive whose server still answers on its status socket, in this process or
+/// another, is left be. A start runs this before mounting anything, since it needs neither
+/// the network nor the Keychain. A dead mount that won't unmount is not returned; the
+/// failure is logged by Drive tag, since the mountpoint names the Drive.
+///
+/// # Errors
+///
+/// Returns an error if the mount table can't be read.
+pub fn clear_dead_mounts<A: MountAdapter>(env: &MountEnv<A>) -> Result<Vec<PathBuf>> {
+    let mut cleared = Vec::new();
+    for drive in mounted_drives(env)? {
+        // A server that answers with something unreadable is still there.
+        if !matches!(query(env, &drive), Ok(None)) {
+            continue;
+        }
+        match unmount_patiently(env, &drive.mountpoint, true) {
+            Ok(()) => cleared.push(drive.mountpoint),
+            Err(error) => tracing::warn!(
+                drive = drive.tag,
+                kind = %error.kind(),
+                "a dead mount could not be unmounted"
+            ),
+        }
+    }
+    Ok(cleared)
 }
 
 /// Every slashfs Drive mounted on this device, by any process.

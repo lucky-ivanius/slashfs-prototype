@@ -16,19 +16,30 @@
 //! from the Recovery Phrase; and [`Client::recovery_phrase`] reads the phrase back, for the
 //! app to show until the user has written it down.
 //!
+//! Restarts (SPEC §5.7): every mount claims the Writer Lease with the holder ID this Mac
+//! keeps for the Drive (ADR-0012), so a restart after a crash gets back the lease its killed
+//! run held and mounts writable. [`Client::clear_dead_mounts`] force-unmounts what a crash
+//! left on a dead server, and each mount clears its own as well. While a mount quits with
+//! something Pending, it keeps the lost-Pending record in
+//! `~/Library/Application Support/slashfs`, and [`Client::take_lost_pending`] reads it at
+//! the next start. At logout, [`Client::give_up_pending_after`] sets how long the Drives
+//! have left to upload.
+//!
 //! The Relayer and 0G are connected at the first call that needs them, once the user is
 //! signed in, and kept until Sign Out.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use slashfs_client::drives::{self, DriveDirectory, NamedDrive, RelayerDirectory};
+use slashfs_client::holder::kept_holder;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{
     self, MountEnv, MountOptions, MountPhase, MountWatch, Mounts, TakeOverPhase, TakeOverState,
 };
 use slashfs_client::network::Access;
+use slashfs_client::records::{self, RecordStore};
 use slashfs_client::{Network, SecretStore};
 use slashfs_core::storage::zero_g::ZeroGStorage;
 
@@ -54,6 +65,19 @@ pub(crate) fn mount_env() -> anyhow::Result<MountEnv<Adapter>> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn mount_env() -> anyhow::Result<MountEnv<Adapter>> {
     Err(anyhow::anyhow!("this platform has no mount adapter yet"))
+}
+
+/// Where the lost-Pending records go: `~/Library/Application Support/slashfs` on macOS.
+#[cfg(target_os = "macos")]
+fn record_store() -> anyhow::Result<Arc<dyn RecordStore>> {
+    Ok(Arc::new(records::DirRecords::new(
+        slashfs_client::macos::records_dir()?,
+    )))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn record_store() -> anyhow::Result<Arc<dyn RecordStore>> {
+    Err(anyhow::anyhow!("this platform has no record store yet"))
 }
 
 /// One of the user's Drives.
@@ -251,6 +275,7 @@ struct Connection {
 pub(crate) struct DriveState {
     network: Network,
     secrets: Arc<dyn SecretStore>,
+    records: Arc<dyn RecordStore>,
     mounts: Arc<Mounts<Adapter>>,
     connection: Mutex<Option<Connection>>,
     watch: Mutex<Option<MountWatch>>,
@@ -261,6 +286,7 @@ impl DriveState {
         Ok(Self {
             network,
             secrets,
+            records: record_store()?,
             mounts: Arc::new(Mounts::new(Arc::new(mount_env()?))),
             connection: Mutex::default(),
             watch: Mutex::default(),
@@ -345,18 +371,29 @@ impl DriveState {
         Ok((drive, directory, storage))
     }
 
+    /// How the app mounts `drive`: at `~/slashfs/<name>`, claiming the Writer Lease with the
+    /// holder ID this Mac keeps for it, so a restart after a crash gets the lease back
+    /// (ADR-0012); clearing a dead mount of it first; and keeping the lost-Pending record
+    /// while it quits. Only one copy of the app runs, so only it uses the kept holder.
+    fn options(&self, drive: &NamedDrive) -> anyhow::Result<MountOptions> {
+        Ok(MountOptions {
+            holder: kept_holder(self.secrets.as_ref(), &drive.drive.id)?,
+            clear_dead_mount: true,
+            records: Some(Arc::clone(&self.records)),
+            ..MountOptions::new(mount::default_mountpoint(&drive.name)?)
+        })
+    }
+
     fn mount(&self, drive_id: &[u8; 32]) -> anyhow::Result<()> {
         let (drive, directory, storage) = self.mount_parts(drive_id)?;
-        let mountpoint = mount::default_mountpoint(&drive.name)?;
-        self.mounts
-            .mount(storage, directory, drive, MountOptions::new(mountpoint))
+        let options = self.options(&drive)?;
+        self.mounts.mount(storage, directory, drive, options)
     }
 
     fn take_over(&self, drive_id: &[u8; 32]) -> anyhow::Result<()> {
         let (drive, directory, storage) = self.mount_parts(drive_id)?;
-        let mountpoint = mount::default_mountpoint(&drive.name)?;
-        self.mounts
-            .take_over(storage, directory, drive, MountOptions::new(mountpoint))
+        let options = self.options(&drive)?;
+        self.mounts.take_over(storage, directory, drive, options)
     }
 }
 
@@ -493,6 +530,42 @@ impl Client {
     /// give up on its Pending when unmounted.
     pub fn discard_pending(&self) {
         self.drives.mounts.discard_all();
+    }
+
+    /// Gives up on what every Drive still has to upload once `within` has passed, as at
+    /// logout, when macOS allows only so long. A waiting [`Client::unmount_all`] returns
+    /// soon after. Unlike [`Client::discard_pending`], each Drive's lost-Pending record
+    /// stays, so [`Client::take_lost_pending`] tells the next start what was lost.
+    pub fn give_up_pending_after(&self, within: Duration) {
+        self.drives.mounts.quit_all_by(Instant::now() + within);
+    }
+
+    /// Force-unmounts every slashfs Drive on this Mac whose server is gone, as a crash
+    /// leaves them. Calls on such a mount hang until then. Drives that another process,
+    /// such as the CLI, still serves are left be. It reads neither the network nor the
+    /// Keychain, so the app calls it first at every start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if the mount table can't be read.
+    pub async fn clear_dead_mounts(&self) -> Result<(), ClientError> {
+        let mounts = Arc::clone(&self.drives.mounts);
+        on_thread(move || mounts.clear_dead_mounts()).await??;
+        Ok(())
+    }
+
+    /// The Pending bytes of file content that Drive `drive_id` was quitting with when the
+    /// app last stopped before uploading them (0 when only names or folders changed), or
+    /// `None` if nothing was lost. Each loss is told once: the record goes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if the ID is not valid, or the record can't be read
+    /// or deleted.
+    pub async fn take_lost_pending(&self, drive_id: String) -> Result<Option<u64>, ClientError> {
+        let id = parse_drive_id(&drive_id)?;
+        let records = Arc::clone(&self.drives.records);
+        Ok(on_thread(move || records::take_lost_pending(records.as_ref(), &id)).await??)
     }
 
     /// Tells `listener` about every mount now, then whenever one changes, until another

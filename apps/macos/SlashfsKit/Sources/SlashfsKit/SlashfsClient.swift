@@ -1,3 +1,4 @@
+import Foundation
 @_exported import SlashfsFFI
 
 /// What the menu needs from the slashfs Client. The generated `Client` from slashfs-ffi
@@ -53,6 +54,17 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Gives up on what every Drive being unmounted still has to upload, so a waiting
     /// `unmountAll()` returns within moments. What it gives up on is lost.
     func discardPending()
+    /// Gives up on what every Drive still has to upload once `within` seconds have passed,
+    /// as at logout. A waiting `unmountAll()` returns soon after, and what was given up on
+    /// stays on record for `takeLostPending(driveId:)` at the next start.
+    func giveUpPendingAfter(within: TimeInterval)
+    /// Force-unmounts every Drive a crash left on a dead server, whose calls hang. It reads
+    /// neither the network nor the Keychain.
+    func clearDeadMounts() async throws
+    /// The bytes of changes Drive `driveId` lost when the app last stopped before uploading
+    /// them (0 when only names or folders changed), or `nil` if it lost none. Each loss is
+    /// told once.
+    func takeLostPending(driveId: String) async throws -> UInt64?
     /// Tells `listener` about every mount now, then whenever one changes.
     func watchMounts(listener: any MountListener) throws
 }

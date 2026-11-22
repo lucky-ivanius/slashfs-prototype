@@ -543,17 +543,29 @@ mod tests {
         assert_eq!(directory.drives()[0].head, None);
     }
 
-    /// The fake 0G, taking its time over each Commit as a large upload does.
-    struct SlowStorage(FakeStorage);
+    /// The fake 0G, taking its time over each Commit as a large upload does: it lands only
+    /// once the seed has renewed its Writer Lease `renewals` times, or after 10 s. Waiting
+    /// on the renewals, not a fixed time, keeps a busy machine from making the test flaky.
+    struct SlowStorage<'a> {
+        store: FakeStorage,
+        directory: &'a FakeDirectory,
+        renewals: usize,
+    }
 
-    impl Storage for SlowStorage {
+    impl Storage for SlowStorage<'_> {
         fn commit(
             &self,
             drive_id: &[u8; 32],
             packs: &[slashfs_core::pack::Pack],
         ) -> slashfs_core::Result<Vec<TxSeq>> {
-            std::thread::sleep(Duration::from_millis(300));
-            self.0.commit(drive_id, packs)
+            let give_up = std::time::Instant::now() + Duration::from_secs(10);
+            // The first claim is the seed's own, before any renewal.
+            while self.directory.lease_claims() < 1 + self.renewals
+                && std::time::Instant::now() < give_up
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.store.commit(drive_id, packs)
         }
 
         fn read_range(
@@ -562,18 +574,19 @@ mod tests {
             offset: u64,
             length: u64,
         ) -> slashfs_core::Result<Vec<u8>> {
-            self.0.read_range(tx_seq, offset, length)
+            self.store.read_range(tx_seq, offset, length)
         }
     }
 
     #[test]
     fn a_seed_renews_its_writer_lease_for_as_long_as_it_runs() {
-        let (store, directory, keys) = (
-            SlowStorage(FakeStorage::new()),
-            FakeDirectory::default(),
-            new_mac(),
-        );
+        let (directory, keys) = (FakeDirectory::default(), new_mac());
         drives::init(&directory, &keys, "Drive").unwrap();
+        let store = SlowStorage {
+            store: FakeStorage::new(),
+            directory: &directory,
+            renewals: 3,
+        };
         let lease = LeaseConfig {
             renew_every: Duration::from_millis(50),
             ..LeaseConfig::default()
@@ -589,7 +602,8 @@ mod tests {
         )
         .unwrap();
 
-        // The claim it started with, and a renewal every 50 ms of the 300 ms upload.
+        // The claim it started with, and the renewals the upload waited for. Without them it
+        // would have waited 10 s and landed with fewer.
         assert!(
             directory.lease_claims() >= 4,
             "{}",

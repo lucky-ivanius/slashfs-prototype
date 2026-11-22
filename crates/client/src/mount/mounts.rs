@@ -5,7 +5,8 @@
 //! reports every mount as a [`MountReport`], at once with [`Mounts::reports`] or whenever
 //! one changes with [`Mounts::watch`]. [`Mounts::unmount_all`] unmounts every Drive and
 //! waits until each has Committed what it had Pending, as Quit does, unless
-//! [`Mounts::discard_all`] gives up on it ("Quit Anyway").
+//! [`Mounts::discard_all`] gives up on it ("Quit Anyway") or the deadline
+//! [`Mounts::quit_all_by`] sets passes, as at logout.
 //!
 //! [`Mounts::take_over`] makes a Drive mounted read-only here writable ("Make writable
 //! here", SPEC §5.6). The read-only mount keeps serving while the device holding the Writer
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use slashfs_core::Storage;
@@ -420,6 +421,34 @@ impl<A: MountAdapter> Mounts<A> {
         for control in running {
             control.discard();
         }
+    }
+
+    /// Gives up on what every mount still running has Pending once `deadline` passes, as
+    /// [`MountControl::quit_by`] does: at logout, when the platform allows only so long. A
+    /// [`Mounts::unmount_all`] waiting for them returns soon after, and each mount's
+    /// [`MountReport::failure`] says what ran out of time. Unlike
+    /// [`discard_all`](Self::discard_all), it keeps each lost-Pending record, so the next
+    /// start can tell the user what was lost.
+    pub fn quit_all_by(&self, deadline: Instant) {
+        let running: Vec<MountControl> = lock(&self.table.entries)
+            .values()
+            .filter(|e| e.outcome.is_none())
+            .map(|e| e.control.clone())
+            .collect();
+        for control in running {
+            control.quit_by(deadline);
+        }
+    }
+
+    /// Force-unmounts every Drive on this device whose server is gone, as
+    /// [`clear_dead_mounts`](super::clear_dead_mounts) does, and returns where each was.
+    /// The Drives these mounts serve are left be.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mount table can't be read.
+    pub fn clear_dead_mounts(&self) -> Result<Vec<PathBuf>> {
+        super::clear_dead_mounts(&self.env)
     }
 
     /// Every mount kept, running or over, in Drive ID order.

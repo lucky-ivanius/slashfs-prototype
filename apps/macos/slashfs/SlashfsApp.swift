@@ -1,13 +1,27 @@
 import SlashfsKit
 import SwiftUI
 
+/// Where the app starts. Only one copy runs (SPEC §5.7): before anything touches the
+/// Keychain or a mount, a copy that launchd didn't start as the login job hands off to it,
+/// and a second copy stops.
+@main
+@MainActor
+enum Main {
+    static func main() {
+        LaunchAgent.runHereOrStop()
+        SlashfsApp.main()
+    }
+}
+
 /// The slashfs menu bar app. It runs the Client in its own process, through slashfs-ffi
 /// (ADR-0013). Besides the menu it has its windows: setting slashfs up, which opens at a
 /// launch that needs it, "New Drive…", the wait for uploads before Quit, Sign Out or
-/// Remove This Mac, and Settings.
-@main
+/// Remove This Mac, and Settings. The app delegate owns the model, and gets it through
+/// Quit and logout.
 struct SlashfsApp: App {
-    @State private var model = MenuModel.forThisBuild()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    private var model: MenuModel { delegate.model }
 
     var body: some Scene {
         MenuBarExtra {

@@ -161,6 +161,7 @@ extension MenuModel {
             let list = try await client.drives()
             guard case .signedIn = signIn else { return }
             drives = .listed(list)
+            await tellLostChanges(in: list, with: client)
             for drive in list.drives where toggledOn.contains(drive.id) {
                 if let report = mounts[drive.id], !report.isOver { continue }
                 await mount(drive.id, with: client)

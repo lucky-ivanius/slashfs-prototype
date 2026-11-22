@@ -566,6 +566,28 @@ fn a_restart_without_the_kept_holder_mounts_read_only_while_the_old_lease_lasts(
 }
 
 #[test]
+fn a_start_force_unmounts_every_dead_mount_and_leaves_served_ones() {
+    let (world, mac) = (World::new(), Mac::new());
+    let (served, _) = world.mount(&mac, mac.options());
+    serving(&served);
+    let dead = mac.home.path().join("slashfs").join("Gone");
+    std::fs::create_dir_all(&dead).unwrap();
+    mac.mounts.leave_dead_mount(&dead, "0badf00d");
+
+    let cleared = mount::clear_dead_mounts(&mac.env).unwrap();
+
+    assert_eq!(cleared, vec![dead.canonicalize().unwrap()]);
+    let left: Vec<PathBuf> = mount::mounted_drives(&mac.env)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.mountpoint)
+        .collect();
+    assert_eq!(left, vec![mac.mountpoint().canonicalize().unwrap()]);
+    served.control().unmount(false).unwrap();
+    served.wait().unwrap();
+}
+
+#[test]
 fn a_mountpoint_left_with_a_dead_mount_is_refused_unless_it_is_cleared() {
     let (world, mac) = (World::new(), Mac::new());
     crash(&world, &mac, &slashfs_core::lease::LeaseHolder::generate());

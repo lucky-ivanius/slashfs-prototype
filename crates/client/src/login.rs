@@ -2,8 +2,9 @@
 //! (SPEC §5.7).
 //!
 //! On macOS the app registers its own executable as an `SMAppService.agent` job
-//! (ADR-0013), which is Swift API, so the app implements [`LoginItem`] itself. The CLI never
-//! starts at login.
+//! (ADR-0013), which is Swift API that no Rust code calls, so the app has its own
+//! `LoginItem` protocol in SlashfsKit and doesn't use this trait. The CLI never starts at
+//! login.
 
 use anyhow::Result;
 

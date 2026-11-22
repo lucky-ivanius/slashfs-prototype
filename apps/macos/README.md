@@ -16,8 +16,8 @@ the data protection keychain.
 | Path | What it is |
 | :-- | :-- |
 | `project.yml` | The XcodeGen spec. The generated `slashfs.xcodeproj` is not committed. |
-| `Config/` | Per-configuration settings. `Local.xcconfig`, which git ignores, sets your signing team. |
-| `slashfs/` | The app target: the SwiftUI menu, the menu bar icon, the build's network and keychain access group, and its entitlements. |
+| `Config/` | Per-configuration settings. `Local.xcconfig`, which git ignores, sets your signing team. `LaunchAgent.plist` is the login job's plist, which the build fills in with the bundle ID. |
+| `slashfs/` | The app target: the SwiftUI menu, the menu bar icon, the build's network and keychain access group, and its entitlements; the app delegate, which gets the app through Quit and logout and posts notifications; and the login job, through `SMAppService`. |
 | `SlashfsKit/` | A local Swift package. `SlashfsFFI` is the generated bindings and the XCFramework. `SlashfsKit` has the `SlashfsClient` protocol the generated `Client` conforms to, and `MenuModel`, the menu's state and words. Its tests use Swift Testing and a `FakeClient`. |
 | `scripts/build-rust.sh` | Builds `slashfs-ffi` for Apple Silicon as `SlashfsKit/Frameworks/SlashfsFFI.xcframework` and writes the bindings to `SlashfsKit/Sources/SlashfsFFI/`. Neither is committed. |
 
@@ -47,6 +47,20 @@ Or open `slashfs.xcodeproj` and run the `slashfs` scheme. Either way the Debug b
 signed ad hoc and keeps its session in the login keychain. After a rebuild, macOS may ask
 for your login password the first time the new build reads the session, because the item
 trusts the build that made it; choose Always Allow.
+
+The app registers itself as a login job at its first launch, since "Launch at login" is on
+by default, and the copy you opened hands off to the job and exits. That copy is the one
+Xcode's debugger follows, so to debug, turn "Launch at login" off in Settings first, or run
+`defaults write com.slashfs.app.dev launchAtLogin -bool false`. `launchctl print
+gui/$(id -u)/com.slashfs.app.dev.agent` shows the job. After a rebuild, launchd may refuse
+the job until it is registered again; the copy you open does that by itself, and runs the
+app on its own if it still can't hand off. If the job still won't start (`job state = spawn
+failed`, and Console shows "Launch Constraint Violation"), LaunchServices probably knows
+two copies of the Debug app, such as `build/Build/Products/Debug/slashfs.app` next to the
+one you open. Its job then gets no code hash to match. Quit slashfs, run `lsregister -u` on
+the copy you don't use (`lsregister` is in
+`/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`),
+run `launchctl bootout gui/$(id -u)/com.slashfs.app.dev.agent`, and open the app again.
 
 To use the data protection keychain as Release does, sign with your Apple Developer team:
 copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`, set your team ID, and run
@@ -96,4 +110,36 @@ first warns that the Recovery Phrase is needed to come back, then deletes the Ma
 and forgets the toggles and any setup progress. Quitting while Sign Out waits quits once
 signed out.
 
-Settings has "Remove This Mac…" and About, with the version, each a hairline row.
+Settings has "Remove This Mac…", "Launch at login" and About, with the version, each a
+hairline row.
+
+## Launch at login and restarts
+
+"Launch at login", on by default, registers the app's own executable as an
+`SMAppService.agent` job (SPEC §5.7, ADR-0013): `Contents/Library/LaunchAgents/<bundle
+ID>.agent.plist`. launchd starts the app at every login, and again at once after a crash
+(10 s after it started, if it crashed sooner), but not after it exits 0. Quit, Sign Out and
+every other deliberate stop exit 0. A copy opened from Finder while the job runs reaches the
+running copy; while it doesn't, the new copy starts the job with `launchctl kickstart` and
+exits 0 before it reads the Keychain or mounts anything. A second copy started some other
+way stops too.
+
+Turning "Launch at login" off unregisters the job, but only as the app quits when the job
+runs this copy, since unregistering stops it; until then the app still restarts after a
+crash. If System Settings › Login Items has the app turned off, Settings says so and opens
+it there.
+
+At every start the app first force-unmounts Drives a crash left on a dead server, whose
+calls would hang, then mounts the toggled Drives. Each mount claims its Writer Lease with
+the holder ID the app keeps for the Drive in its Keychain group (ADR-0012), so a restart
+after a crash gets the lease back and mounts writable.
+
+At logout, restart and shut down, loginwindow asks the app to quit, and launchd sends
+SIGTERM 2–3 s later; the app takes either as the same request. It unmounts every Drive,
+even with files open, and gives them 45 s from the first request to upload what they have
+left, without asking anything, then exits; launchd kills it 50 s after the SIGTERM. While a
+Drive uploads as it quits, `~/Library/Application Support/slashfs/` holds a record of how
+much it has left. If the upload fails, runs out of time or the app is killed, the next
+start finds the record and posts a notification such as "Changes to Work weren’t uploaded:
+12.4 MB of changes were lost when slashfs stopped before uploading them." The app writes no
+log file.

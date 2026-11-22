@@ -20,11 +20,9 @@ struct MenuContent: View {
         }
         .keyboardShortcut(",")
         Button("Quit slashfs") {
-            Task {
-                // Every Drive uploads what it has left first, in the wait window.
-                await model.quit()
-                NSApplication.shared.terminate(nil)
-            }
+            // The app delegate has every Drive upload what it has left first, in the wait
+            // window, as for a Quit from anywhere else.
+            NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
         .disabled(model.isQuitting)
