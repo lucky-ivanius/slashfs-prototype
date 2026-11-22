@@ -54,7 +54,13 @@ Xcode's debugger follows, so to debug, turn "Launch at login" off in Settings fi
 `defaults write com.slashfs.app.dev launchAtLogin -bool false`. `launchctl print
 gui/$(id -u)/com.slashfs.app.dev.agent` shows the job. After a rebuild, launchd may refuse
 the job until it is registered again; the copy you open does that by itself, and runs the
-app on its own if it still can't hand off.
+app on its own if it still can't hand off. If the job still won't start (`job state = spawn
+failed`, and Console shows "Launch Constraint Violation"), LaunchServices probably knows
+two copies of the Debug app, such as `build/Build/Products/Debug/slashfs.app` next to the
+one you open. Its job then gets no code hash to match. Quit slashfs, run `lsregister -u` on
+the copy you don't use (`lsregister` is in
+`/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`),
+run `launchctl bootout gui/$(id -u)/com.slashfs.app.dev.agent`, and open the app again.
 
 To use the data protection keychain as Release does, sign with your Apple Developer team:
 copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`, set your team ID, and run

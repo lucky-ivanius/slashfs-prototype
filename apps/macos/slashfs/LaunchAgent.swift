@@ -48,19 +48,47 @@ enum LaunchAgent {
 
     /// Starts the job if it isn't running, and says whether it runs now. Kickstarting a job
     /// that runs already succeeds.
+    ///
+    /// `launchctl kickstart` exits 0 once launchd has scheduled the start, even when the
+    /// start then fails, as with a "Launch Constraint Violation" after a rebuild: launchd
+    /// kills each try and retries every 10 s. So this waits until the job has a process.
     fileprivate static func kickstart() -> Bool {
-        let launchctl = Process()
-        launchctl.executableURL = URL(filePath: "/bin/launchctl")
-        launchctl.arguments = ["kickstart", "gui/\(getuid())/\(label)"]
-        launchctl.standardOutput = FileHandle.nullDevice
-        launchctl.standardError = FileHandle.nullDevice
-        do {
-            try launchctl.run()
-        } catch {
+        guard launchctl(["kickstart", "gui/\(getuid())/\(label)"])?.status == 0 else { return false }
+        let giveUp = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < giveUp {
+            if jobHasProcess() { return true }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return false
+    }
+
+    /// Whether launchd runs the job now: `launchctl print` lists a `pid` for it.
+    private static func jobHasProcess() -> Bool {
+        guard let print = launchctl(["print", "gui/\(getuid())/\(label)"]), print.status == 0 else {
             return false
         }
-        launchctl.waitUntilExit()
-        return launchctl.terminationStatus == 0
+        return print.output.split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
+        }
+    }
+
+    /// Runs `launchctl` with `arguments`, and returns its exit status and output.
+    private static func launchctl(_ arguments: [String]) -> (status: Int32, output: String)? {
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/launchctl")
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        // Read before waiting, so a full pipe can't stall launchctl.
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return (process.terminationStatus, output)
     }
 
     /// Whether another copy of this build is running, and still is after `waiting`.
