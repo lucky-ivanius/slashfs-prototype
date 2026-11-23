@@ -233,3 +233,19 @@ spike.
 - Open after this run: whether the logout goes on by itself if the app quits while the alert
   is up, without Try Again. The next run tests that: `FinishBy = quit` (now the default) makes
   the app quit by itself at t+60.
+
+#### Logout 3: regular app, quits by itself, 2026-11-23 23:15
+
+No clicks after Log Out. The app stopped the logout and quit by itself at t+60 (`FinishBy =
+quit`). **The logout went on by itself.**
+
+| t+ (cancel at 23:15:57.924) | |
+| :-- | :-- |
+| 0.0 | `rlgo` from loginwindow; `terminateCancel`. loginwindow had asked LaunchdSpike first, ahead of Brave and T3 Code, which stayed open. The same "interrupted logout" alert, at layer 1000. |
+| 0.0 to 60.0 | All 13 rounds of checks succeed: URLSession, `reqwest`, `platform`, `bundled`. |
+| 45.0 | loginwindow's own 45 s termination timer fires: "Application failed to quit". It tries to show its alert again, finds one open and ignores it. Nothing else changes, and no signal comes. |
+| 60.1 | The app quits by itself, exit 0. 25 ms later loginwindow logs "App:LaunchdSpike quit … calling quitNextApp", and asks Brave and T3 Code to quit. |
+| 65.1 | `AllGUIAppsQuit`, `PointOfNoReturn`, and the logout completes. The alert went away on its own. |
+
+So the real app needs no resend after a logout: once nothing is Pending, it quits, and the
+stopped logout carries on. The apps after it in loginwindow's list are asked only then.
