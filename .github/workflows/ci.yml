@@ -18,6 +18,10 @@ jobs:
   changes:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
+    # paths-filter lists a PR's files through the API, which needs pull-requests: read.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       macos-app: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.macos-app == 'true' }}
