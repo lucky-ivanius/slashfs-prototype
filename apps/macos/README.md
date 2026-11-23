@@ -141,7 +141,10 @@ once. Otherwise it stops the request, unmounts every Drive, even with files open
 the wait window, "Uploading before logging out", with no time limit. Once every Drive has
 uploaded its changes, the app quits and the Mac logs out by itself. "Log Out Anyway…" gives up
 on what is left after a warning. macOS shows its own "“slashfs” interrupted logout." alert
-next to the window; its Try Again joins the same wait.
+next to the window; its Try Again joins the same wait. Unit tests can't reach loginwindow,
+so check this by hand with `scripts/macos-logout-checks.sh` from the repo root. It builds
+the Debug app, walks you through each logout, restart and Try Again, picks up where it left
+off after you log back in, and can post the results on the PR.
 
 A SIGTERM with no request before it, from `launchctl bootout`, `sudo shutdown` or MDM, can't
 be stopped. The app unmounts every Drive and gives them 45 s from the SIGTERM to upload what

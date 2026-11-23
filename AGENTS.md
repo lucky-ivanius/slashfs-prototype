@@ -24,7 +24,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
   - `project.yml` is the XcodeGen spec. Never commit `slashfs.xcodeproj`.
   - Menu wording says "uploaded" and "another Mac", never "saved", "Commit" or "Pending".
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
-- `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session.
+- `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session. `scripts/macos-logout-checks.sh` is a wizard for the macOS app's hand checks of logout, restart and Try Again, which no unit test can reach.
 - `relayer/` is the Relayer, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `relayer/`. The repo root has no `package.json`.
 - `spikes/` holds throwaway Phase 0 experiments, outside the Cargo workspace. Don't build on them.
 
