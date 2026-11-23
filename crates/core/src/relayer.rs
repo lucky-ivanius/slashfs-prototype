@@ -203,10 +203,17 @@ impl RelayerClient {
 
     /// A client for the Relayer at `base_url` that asks `token` for the sign-in token
     /// before each call.
+    ///
+    /// # Panics
+    ///
+    /// If the TLS backend can't be set up, as `reqwest::Client::new` does.
     #[must_use]
     pub fn with_token(base_url: &str, token: Arc<dyn AccessToken>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // Trusts only the TLS roots built into the binary (ADR-0013).
+            http: slashfs_http::client_builder()
+                .build()
+                .expect("the HTTP client could not be set up"),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
         }

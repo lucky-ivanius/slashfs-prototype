@@ -458,9 +458,17 @@ struct OAuthError {
     error_description: Option<String>,
 }
 
+/// A client for Clerk's endpoints that trusts only the TLS roots built into the binary
+/// (ADR-0013).
+fn http_client() -> Result<reqwest::blocking::Client> {
+    slashfs_http::blocking_client_builder()
+        .build()
+        .context("could not set up the HTTP client for Clerk")
+}
+
 fn token_request(app: &ClerkApp, form: &[(&str, &str)]) -> Result<TokenResponse> {
     let url = app.endpoint("/oauth/token");
-    let response = reqwest::blocking::Client::new()
+    let response = http_client()?
         .post(&url)
         .form(form)
         .timeout(Duration::from_secs(30))
@@ -490,7 +498,7 @@ struct UserInfo {
 /// The signed-in account, from Clerk's userinfo endpoint.
 fn read_account(app: &ClerkApp, access_token: &str) -> Result<Account> {
     let url = app.endpoint("/oauth/userinfo");
-    let info: UserInfo = reqwest::blocking::Client::new()
+    let info: UserInfo = http_client()?
         .get(&url)
         .bearer_auth(access_token)
         .timeout(Duration::from_secs(30))

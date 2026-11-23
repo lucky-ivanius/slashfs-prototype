@@ -7,6 +7,7 @@ members = [
     "crates/cli",
     "crates/ffi",
     "crates/zg",
+    "crates/http",
 ]
 # Phase 0 spikes are throwaway and build on their own. Tools under `tools/` (such as the
 # 0G golden-vector generator, which needs the 0G SDK) build on their own too.
@@ -23,3 +24,4 @@ slashfs-core = { path = "crates/core" }
 slashfs-nfs = { path = "crates/nfs" }
 slashfs-client = { path = "crates/client" }
 slashfs-zg = { path = "crates/zg" }
+slashfs-http = { path = "crates/http" }

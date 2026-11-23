@@ -26,9 +26,10 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Request ids. Each call is its own HTTP request, so they only need to differ.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// An HTTP client with [`DEFAULT_TIMEOUT`] per request, for clients built without one.
+/// An HTTP client with [`DEFAULT_TIMEOUT`] per request, for clients built without one. It
+/// trusts only the TLS roots built into the binary (ADR-0013).
 pub(crate) fn default_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    slashfs_http::client_builder()
         .timeout(DEFAULT_TIMEOUT)
         .build()
         .map_err(Error::HttpClient)

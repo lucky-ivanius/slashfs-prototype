@@ -1,0 +1,22 @@
+[package]
+name = "slashfs-http"
+description = "The HTTP clients every slashfs crate uses, which check TLS certificates against roots built into the binary (ADR-0013)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# reqwest 0.12, because every rustls feature of 0.13 pulls in `rustls-platform-verifier`,
+# which checks certificates through macOS `trustd`. At logout the app can't reach `trustd`
+# (ADR-0013), so no crate may depend on it. `rustls-tls-manual-roots` brings rustls (with
+# ring) and no roots at all: a client built without this crate's builders trusts nothing.
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-manual-roots"] }
+# The Mozilla root certificates, built into the binary (SPEC §5.7).
+webpki-root-certs = "1"
+
+[dev-dependencies]
+# A local TLS server whose certificate chains to a root of the test's own.
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["macros", "rt"] }
