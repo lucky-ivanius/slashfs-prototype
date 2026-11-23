@@ -9,6 +9,7 @@
 #   ./measure.sh finder                open the app from Finder, list every copy that runs for 8 s
 #   ./measure.sh pending on|off        whether the app stops a logout, restart or shut down (#90)
 #   ./measure.sh dock on|off           whether the app shows a Dock icon while Pending is on
+#   ./measure.sh finish quit|event     at the end of the wait, quit by itself or send the request again
 #   ./measure.sh mark <text>           write a marker line, such as "logout 1", into the log
 #   ./measure.sh log                   follow the log
 #
@@ -74,6 +75,11 @@ pending | dock)
 	*) echo "usage: $0 $1 on|off"; exit 2 ;;
 	esac
 	echo "$key = $(defaults read $label $key)"
+	;;
+finish)
+	[[ ${2:-} == (quit|event) ]] || { echo "usage: $0 finish quit|event"; exit 2; }
+	defaults write $label FinishBy $2
+	echo "FinishBy = $(defaults read $label FinishBy)"
 	;;
 mark)
 	shift

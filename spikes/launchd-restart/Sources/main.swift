@@ -64,6 +64,9 @@ let startedByLaunchd = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] =
 enum Settings {
     static var pending: Bool { UserDefaults.standard.bool(forKey: "Pending") }
     static var dockIconWhilePending: Bool { UserDefaults.standard.bool(forKey: "DockIconWhilePending") }
+    /// What the app does once the wait is over: `quit` exits by itself, `event` sends the
+    /// stopped request back to loginwindow.
+    static var finishBy: String { UserDefaults.standard.string(forKey: "FinishBy") ?? "quit" }
     static var resendAfter: Double {
         let value = UserDefaults.standard.double(forKey: "ResendAfterSeconds")
         return value > 0 ? value : 60
@@ -166,7 +169,7 @@ enum Main {
         log(
             "start ppid=\(getppid()) XPC_SERVICE_NAME=\(env["XPC_SERVICE_NAME"] ?? "-") "
                 + "startedByLaunchd=\(startedByLaunchd) agent=\(statusName(service.status)) "
-                + "pending=\(Settings.pending) dockIconWhilePending=\(Settings.dockIconWhilePending) "
+                + "pending=\(Settings.pending) dockIconWhilePending=\(Settings.dockIconWhilePending) finishBy=\(Settings.finishBy) "
                 + "os=\(ProcessInfo.processInfo.operatingSystemVersionString) "
                 + "bundle=\(Bundle.main.bundlePath)")
 
@@ -432,6 +435,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let request = stopped, !released else { return }
         released = true
         updateStatus()
+        if Settings.finishBy == "quit" {
+            // Nothing is Pending any more: quit, and see whether loginwindow's logout goes on
+            // by itself while its "interrupted logout" alert is up.
+            log("finish \(request.t()): quitting by itself (FinishBy=quit)")
+            NSApp.terminate(nil)
+            return
+        }
         let reason = request.reason
         let pid = request.senderPID
         let senderName = request.senderName
@@ -471,10 +481,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let heading = NSTextField(labelWithString: title)
             heading.font = .boldSystemFont(ofSize: 15)
             let body = NSTextField(wrappingLabelWithString:
-                "Spike #90: the app stopped the request (\(request.reason)). It sends it again by itself after \(Int(Settings.resendAfter)) s.")
+                "Spike #90: the app stopped the request (\(request.reason)). After \(Int(Settings.resendAfter)) s it \(Settings.finishBy == "quit" ? "quits" : "sends it again") by itself.")
             let status = NSTextField(labelWithString: "")
             status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-            let button = NSButton(title: "Send It Again Now", target: self, action: #selector(sendAgainNow))
+            let button = NSButton(title: Settings.finishBy == "quit" ? "Quit Now" : "Send It Again Now", target: self, action: #selector(sendAgainNow))
             let stack = NSStackView(views: [heading, body, status, button])
             stack.orientation = .vertical
             stack.alignment = .leading
@@ -500,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func sendAgainNow() {
-        log("Send It Again Now clicked\(stopped.map { " \($0.t())" } ?? "")")
+        log("\(sendButton?.title ?? "button") clicked\(stopped.map { " \($0.t())" } ?? "")")
         sendAgain()
     }
 
@@ -509,7 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let elapsed = Int(Date().timeIntervalSince(request.started))
         sendButton?.isEnabled = !released
         statusLabel?.stringValue = released
-            ? "t+\(elapsed) s: sent \(request.reason) again"
+            ? "t+\(elapsed) s: done (\(Settings.finishBy))"
             : "t+\(elapsed) s of \(Int(Settings.resendAfter)) s"
     }
 

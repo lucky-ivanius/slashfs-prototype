@@ -208,3 +208,28 @@ The app (t+ from its `terminateCancel` at 22:53:30.560):
 So a menu bar app cannot stop a logout. The next runs use `./measure.sh dock on`: with
 `Pending` on, the app switches to `.regular`, and LaunchServices then lists it as
 `type="Foreground"` (`lsappinfo`), the kind loginwindow asks before the point of no return.
+
+#### Logout 2: regular app (Dock icon), 2026-11-23 23:00
+
+**The logout stopped.** With `DockIconWhilePending` on, LaunchServices lists the app as
+`Foreground`, and loginwindow asks it in the regular-app phase (`StartGUIAppsQuit`), before the
+point of no return. loginwindow quit T3 Code first (it was earlier in the list), then asked the
+spike.
+
+| t+ (cancel at 23:00:28.361) | |
+| :-- | :-- |
+| 0.0 | Quit Apple Event `rlgo` from loginwindow; `terminateCancel`. loginwindow: "recieved a kAEAnswer event with a userCanceledErr. logoutPhase = 4". |
+| 0.0 | loginwindow shows its alert, a window at layer 1000: **"“LaunchdSpike” interrupted logout." / "To continue logging out, quit “LaunchdSpike”."** with a Try Again button. It logs "set ok to logout to NO (ui is showing so require acknowledgement)". |
+| 0.0 to 20.0 | Every check, every 5 s, succeeds: URLSession, `reqwest`, `platform` and `bundled`. trustd answers. The main queue answers every second. |
+| 10.7 | The user clicked Try Again. loginwindow sent `rlgo` again; the app joined the wait and cancelled again. The same alert came back. |
+| 15.0 | "Send It Again Now": the app sent `aevt/rlgo` to loginwindow. Automation status -1744 (would ask) before and after, yet the send returned at once and **no prompt appeared**. loginwindow received it ("Received a kAEReallyLogOut") and **rejected it**: "already in flight: Logout … still waiting on: LaunchdSpike", and showed its "already logging out" alert. |
+| 22.5 | The user clicked Try Again. loginwindow sent `rlgo`; the app, released, replied `terminateNow` and exited 0. The logout went on. |
+
+- No SIGTERM and no SIGKILL during the whole 22 s wait: launchd sends SIGTERM only once
+  loginwindow passes the point of no return, and a stopped logout never gets there.
+- The stopped logout stays in flight in loginwindow, waiting on the app. Sending the request
+  again doesn't work while it is in flight. What ends it is the app quitting when loginwindow
+  asks again (Try Again).
+- Open after this run: whether the logout goes on by itself if the app quits while the alert
+  is up, without Try Again. The next run tests that: `FinishBy = quit` (now the default) makes
+  the app quit by itself at t+60.
