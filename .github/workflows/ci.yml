@@ -1,6 +1,6 @@
 name: ci
 
-# PRs only: every commit on main already passed as a PR, and macOS minutes bill at 10x.
+# PRs only: every commit on main already passed as a PR, and macOS minutes bill at 20x a Linux minute.
 # Run by hand from the Actions tab when needed.
 on:
   pull_request:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   # Decides which jobs a change needs, on a cheap Linux runner. A manual run does all of them.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
@@ -53,8 +53,8 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    # The client targets Apple Silicon only (SPEC §3); macos-latest runs on arm64.
-    runs-on: macos-latest
+    # The client targets Apple Silicon only (SPEC §3); Blacksmith macOS runners are M4 (arm64).
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
   macos-app:
     needs: changes
     if: needs.changes.outputs.macos-app == 'true'
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -93,7 +93,7 @@ jobs:
   relayer:
     needs: changes
     if: needs.changes.outputs.relayer == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     defaults:
       run:
