@@ -11,9 +11,12 @@
  *
  * Routes:
  * - `GET /health`: liveness and the configured 0G network.
- * - `POST /v1/commits`: pays for one Commit's Packs, to a Drive the caller owns.
- * - `/v1/drives`: creates and lists the caller's Drives, moves their Heads, and claims,
- *   renews and releases their Writer Leases.
+ * - `POST /v1/commits`: pays for one Commit's Packs, to a Drive in one of the caller's
+ *   Workspaces.
+ * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in.
+ * - `/v1/workspaces`: lists the caller's Workspaces, and sets up their personal one.
+ * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
+ *   Heads, and claims, renews and releases their Writer Leases.
  *
  * Every route but `/health` needs a Clerk sign-in token.
  *
@@ -24,15 +27,18 @@ import { Hono } from "hono";
 import { methodNotAllowed } from "hono/method-not-allowed";
 
 import { CoordinatorError } from "./lib/errors.ts";
+import { account } from "./routes/account.ts";
 import { commits } from "./routes/commits.ts";
 import { drives } from "./routes/drives.ts";
 import { health } from "./routes/health.ts";
+import { workspaces } from "./routes/workspaces.ts";
 import type { AppEnv } from "./types.ts";
 
+export { AccountState } from "./durable-objects/account-state.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
-export { UserDrives } from "./durable-objects/user-drives.ts";
 export { UserUsage } from "./durable-objects/user-usage.ts";
+export { WorkspaceState } from "./durable-objects/workspace-state.ts";
 
 const app = new Hono<AppEnv>();
 
@@ -40,6 +46,8 @@ app.use(methodNotAllowed({ app }));
 
 app.route("/", health);
 app.route("/", commits);
+app.route("/", account);
+app.route("/", workspaces);
 app.route("/", drives);
 
 app.onError((error, c) => {

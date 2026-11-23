@@ -12,9 +12,11 @@
 //! XChaCha20-Poly1305 with a fresh random 24-byte nonce, which is authenticated: a
 //! single flipped byte makes decryption fail rather than return garbage.
 //!
-//! Above the Drive Keys sits the user's [`MasterKey`], shown once as a 24-word BIP39
-//! Recovery Phrase. It wraps each Drive Key, together with the Drive's name, for the
-//! Drive's Durable Object (SPEC §5.1, ADR-0009).
+//! Above the Drive Keys sits their Workspace's [`WorkspaceKey`], which wraps each Drive Key,
+//! together with the Drive's name, for the Drive's Durable Object (ADR-0009, ADR-0016).
+//! Above that sits the user's [`MasterKey`], shown once as a 24-word BIP39 Recovery Phrase.
+//! It wraps the Workspace Key of the user's personal Workspace, and the account's X25519
+//! [`AccountKeyPair`] is derived from it (SPEC §5.1).
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -41,13 +43,126 @@ const INFO_CHUNK_ID: &[u8] = b"slashfs/v1/chunk-id";
 const INFO_CHUNK_ENC: &[u8] = b"slashfs/v1/chunk-encryption";
 const INFO_MANIFEST_ENC: &[u8] = b"slashfs/v1/manifest-encryption";
 
-/// HKDF `info` for the key, derived from the Master Key, that wraps Drive Keys.
+/// HKDF `info` for the key, derived from a Workspace Key, that wraps Drive Keys.
 const INFO_DRIVE_KEY_WRAP: &[u8] = b"slashfs/v1/drive-key-wrap";
+
+/// HKDF `info` for the account's X25519 secret, derived from the Master Key (ADR-0016).
+const INFO_ACCOUNT_KEY_PAIR: &[u8] = b"slashfs/v1/account-key-pair";
+
+/// HKDF `info` for the key, derived from the Master Key, that wraps a personal Workspace's
+/// Workspace Key (ADR-0016).
+const INFO_WORKSPACE_KEY_WRAP: &[u8] = b"slashfs/v1/workspace-key-wrap";
+
+/// Which Workspace, and which of its Drive Key Generations, a wrapped key belongs to. A key
+/// wrapped for one only unwraps for the same one, so the Coordinator can't pass one
+/// Workspace's key off as another's, or an old generation's as the newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBinding<'a> {
+    /// The Workspace ID: the owner's Clerk user ID for a personal Workspace.
+    pub workspace_id: &'a str,
+    /// The Drive Key Generation, from 1.
+    pub generation: u32,
+}
+
+impl KeyBinding<'_> {
+    /// The associated data that binds a wrapped key to this Workspace and generation, and to
+    /// `more` (a Drive ID, for a Drive Key). `None` if the Workspace ID is too long to frame.
+    fn associated_data(&self, more: &[u8]) -> Option<Vec<u8>> {
+        let id = self.workspace_id.as_bytes();
+        let len = u16::try_from(id.len()).ok()?;
+        let mut aad = Vec::with_capacity(2 + id.len() + 4 + more.len());
+        aad.extend_from_slice(&len.to_be_bytes());
+        aad.extend_from_slice(id);
+        aad.extend_from_slice(&self.generation.to_be_bytes());
+        aad.extend_from_slice(more);
+        Some(aad)
+    }
+}
+
+/// A Workspace's 256-bit Workspace Key, which wraps the Drive Keys of its Drives (SPEC §5.1).
+///
+/// A personal Workspace keeps it wrapped under the owner's [`MasterKey`] at the Coordinator.
+/// It exists unwrapped only in the RAM of a device using the Workspace. Its `Debug` output
+/// leaves the key out.
+pub struct WorkspaceKey([u8; 32]);
+
+impl WorkspaceKey {
+    /// Generates a fresh random Workspace Key.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Returns the raw key bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    /// Wraps a Drive Key, and the Drive's name, for the Drive's Durable Object (ADR-0009,
+    /// ADR-0016).
+    ///
+    /// The result is bound to `at` and `drive_id`, so it only unwraps for that Drive, in that
+    /// Workspace, at that generation: whoever holds it can't pass one Drive's key off as
+    /// another's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encrypt`] if the Workspace ID is longer than 65,535 bytes or the
+    /// AEAD backend rejects the input.
+    pub fn wrap_drive_key(
+        &self,
+        at: &KeyBinding<'_>,
+        drive_id: &[u8; 32],
+        key: &DriveKey,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        let aad = at.associated_data(drive_id).ok_or(Error::Encrypt)?;
+        let mut plain = Vec::with_capacity(32 + name.len());
+        plain.extend_from_slice(&key.0);
+        plain.extend_from_slice(name.as_bytes());
+        seal_bound(&self.drive_wrapping_key(), &aad, &plain)
+    }
+
+    /// Unwraps what [`wrap_drive_key`](Self::wrap_drive_key) made for `at` and `drive_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decrypt`] if `wrapped` was made under another Workspace Key, for
+    /// another Drive, Workspace or generation, or has been changed.
+    pub fn unwrap_drive_key(
+        &self,
+        at: &KeyBinding<'_>,
+        drive_id: &[u8; 32],
+        wrapped: &[u8],
+    ) -> Result<UnwrappedDriveKey> {
+        let aad = at.associated_data(drive_id).ok_or(Error::Decrypt)?;
+        let plain = open_bound(&self.drive_wrapping_key(), &aad, wrapped)?;
+        let (key, name) = plain.split_at_checked(32).ok_or(Error::Decrypt)?;
+        Ok(UnwrappedDriveKey {
+            key: DriveKey(key.try_into().expect("split at 32")),
+            name: String::from_utf8(name.to_vec()).map_err(|_| Error::Decrypt)?,
+        })
+    }
+
+    fn drive_wrapping_key(&self) -> Key {
+        Key::clone_from_slice(&derive(&self.0, INFO_DRIVE_KEY_WRAP))
+    }
+}
+
+impl std::fmt::Debug for WorkspaceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceKey(..)")
+    }
+}
 
 /// How many words a Recovery Phrase has: BIP39 for 256 bits (SPEC §5.1).
 pub const RECOVERY_PHRASE_WORDS: usize = 24;
 
-/// The user's 256-bit Master Key, which wraps every one of their Drive Keys (SPEC §5.1).
+/// The user's 256-bit Master Key, which wraps their personal Workspace's Workspace Key and
+/// gives their account key pair (SPEC §5.1).
 ///
 /// It never leaves the user's Macs. It is shown to the user once as a Recovery Phrase and
 /// kept in the macOS Keychain. Its `Debug` output leaves the key out.
@@ -135,38 +250,70 @@ impl MasterKey {
         Ok(Self(bytes))
     }
 
-    /// Wraps a Drive Key, and the Drive's name, for the Drive's Durable Object.
-    ///
-    /// The result is bound to `drive_id`, so it only unwraps for that Drive: whoever holds
-    /// it can't pass one Drive's key off as another's.
+    /// Wraps a personal Workspace's Workspace Key for the Coordinator (ADR-0016). The result
+    /// is bound to `at`, so it only unwraps for that Workspace and Drive Key Generation.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Encrypt`] if the AEAD backend rejects the input.
-    pub fn wrap(&self, drive_id: &[u8; 32], key: &DriveKey, name: &str) -> Result<Vec<u8>> {
-        let mut plain = Vec::with_capacity(32 + name.len());
-        plain.extend_from_slice(&key.0);
-        plain.extend_from_slice(name.as_bytes());
-        seal_bound(&self.wrapping_key(), drive_id, &plain)
+    /// Returns [`Error::Encrypt`] if the Workspace ID is longer than 65,535 bytes or the
+    /// AEAD backend rejects the input.
+    pub fn wrap_workspace_key(&self, at: &KeyBinding<'_>, key: &WorkspaceKey) -> Result<Vec<u8>> {
+        let aad = at.associated_data(&[]).ok_or(Error::Encrypt)?;
+        seal_bound(&self.workspace_wrapping_key(), &aad, &key.0)
     }
 
-    /// Unwraps what [`wrap`](Self::wrap) made for `drive_id`.
+    /// Unwraps what [`wrap_workspace_key`](Self::wrap_workspace_key) made for `at`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Decrypt`] if `wrapped` was made under another Master Key, for
-    /// another Drive, or has been changed.
-    pub fn unwrap(&self, drive_id: &[u8; 32], wrapped: &[u8]) -> Result<UnwrappedDriveKey> {
-        let plain = open_bound(&self.wrapping_key(), drive_id, wrapped)?;
-        let (key, name) = plain.split_at_checked(32).ok_or(Error::Decrypt)?;
-        Ok(UnwrappedDriveKey {
-            key: DriveKey(key.try_into().expect("split at 32")),
-            name: String::from_utf8(name.to_vec()).map_err(|_| Error::Decrypt)?,
-        })
+    /// another Workspace or generation, or has been changed.
+    pub fn unwrap_workspace_key(
+        &self,
+        at: &KeyBinding<'_>,
+        wrapped: &[u8],
+    ) -> Result<WorkspaceKey> {
+        let aad = at.associated_data(&[]).ok_or(Error::Decrypt)?;
+        let plain = open_bound(&self.workspace_wrapping_key(), &aad, wrapped)?;
+        Ok(WorkspaceKey(plain.try_into().map_err(|_| Error::Decrypt)?))
     }
 
-    fn wrapping_key(&self) -> Key {
-        Key::clone_from_slice(&derive(&self.0, INFO_DRIVE_KEY_WRAP))
+    fn workspace_wrapping_key(&self) -> Key {
+        Key::clone_from_slice(&derive(&self.0, INFO_WORKSPACE_KEY_WRAP))
+    }
+
+    /// The account's X25519 key pair, derived from this Master Key with HKDF (ADR-0016).
+    /// Its public half is what the Coordinator keeps for the account.
+    #[must_use]
+    pub fn account_key_pair(&self) -> AccountKeyPair {
+        let secret = x25519_dalek::StaticSecret::from(derive(&self.0, INFO_ACCOUNT_KEY_PAIR));
+        AccountKeyPair {
+            public: x25519_dalek::PublicKey::from(&secret),
+            _secret: secret,
+        }
+    }
+}
+
+/// An account's X25519 key pair (SPEC §5.1). Its `Debug` output leaves the secret out.
+pub struct AccountKeyPair {
+    public: x25519_dalek::PublicKey,
+    // Shared Workspaces open what is sealed to the account with it (ADR-0016).
+    _secret: x25519_dalek::StaticSecret,
+}
+
+impl AccountKeyPair {
+    /// The public key, which the Coordinator keeps for the account.
+    #[must_use]
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public.to_bytes()
+    }
+}
+
+impl std::fmt::Debug for AccountKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountKeyPair")
+            .field("public", &hex_prefix(self.public.as_bytes()))
+            .finish_non_exhaustive()
     }
 }
 
@@ -181,7 +328,7 @@ fn derive(secret: &[u8; 32], info: &[u8]) -> [u8; 32] {
 
 /// A Drive's 256-bit root key. Every other key is derived from it (SPEC §5.1).
 ///
-/// It is kept wrapped under the user's [`MasterKey`] in the Drive's Durable Object.
+/// It is kept wrapped under its Workspace's [`WorkspaceKey`] in the Drive's Durable Object.
 #[derive(Clone)]
 pub struct DriveKey([u8; 32]);
 
@@ -523,12 +670,73 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_drive_key_unwraps_to_the_key_and_the_drive_name() {
+    fn the_account_key_pair_comes_from_the_master_key_and_never_changes() {
+        // Computed apart from this code, with Node's HKDF-SHA256 and X25519, so the public
+        // key the Coordinator keeps for an account stays the same across releases.
+        let pair = MasterKey::from_bytes([0; 32]).account_key_pair();
+
+        assert_eq!(
+            hex::encode(pair.public_key()),
+            "c1f2be2b9ab7070343d5cb7a5ddfc3b56e8646f8efe9e9031631199d6e93630e"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_workspace_key_opens_only_with_its_master_key_workspace_and_generation() {
         let master = MasterKey::generate();
+        let key = WorkspaceKey::generate();
+        let at = KeyBinding {
+            workspace_id: "user_alice",
+            generation: 1,
+        };
+
+        let wrapped = master.wrap_workspace_key(&at, &key).expect("wrap");
+
+        let opened = master.unwrap_workspace_key(&at, &wrapped).expect("unwrap");
+        assert_eq!(opened.to_bytes(), key.to_bytes());
+        let contains = |needle: &[u8]| wrapped.windows(needle.len()).any(|w| w == needle);
+        assert!(!contains(&key.to_bytes()));
+        for (master, at) in [
+            (&MasterKey::generate(), at),
+            (
+                &master,
+                KeyBinding {
+                    workspace_id: "user_bob",
+                    ..at
+                },
+            ),
+            (
+                &master,
+                KeyBinding {
+                    generation: 2,
+                    ..at
+                },
+            ),
+        ] {
+            assert!(matches!(
+                master.unwrap_workspace_key(&at, &wrapped),
+                Err(Error::Decrypt)
+            ));
+        }
+    }
+
+    /// Alice's personal Workspace at its first generation.
+    const ALICE: KeyBinding<'static> = KeyBinding {
+        workspace_id: "user_alice",
+        generation: 1,
+    };
+
+    #[test]
+    fn a_wrapped_drive_key_unwraps_to_the_key_and_the_drive_name() {
+        let workspace = WorkspaceKey::generate();
         let key = DriveKey::generate();
 
-        let wrapped = master.wrap(&[7; 32], &key, "Photos").expect("wrap");
-        let unwrapped = master.unwrap(&[7; 32], &wrapped).expect("unwrap");
+        let wrapped = workspace
+            .wrap_drive_key(&ALICE, &[7; 32], &key, "Photos")
+            .expect("wrap");
+        let unwrapped = workspace
+            .unwrap_drive_key(&ALICE, &[7; 32], &wrapped)
+            .expect("unwrap");
 
         assert_eq!(unwrapped.key.to_bytes(), key.to_bytes());
         assert_eq!(unwrapped.name, "Photos");
@@ -536,10 +744,11 @@ mod tests {
 
     #[test]
     fn a_wrapped_drive_key_holds_neither_the_key_nor_the_name_in_plaintext() {
-        let master = MasterKey::generate();
         let key = DriveKey::generate();
 
-        let wrapped = master.wrap(&[7; 32], &key, "Tax returns").expect("wrap");
+        let wrapped = WorkspaceKey::generate()
+            .wrap_drive_key(&ALICE, &[7; 32], &key, "Tax returns")
+            .expect("wrap");
 
         let contains = |needle: &[u8]| wrapped.windows(needle.len()).any(|w| w == needle);
         assert!(!contains(&key.to_bytes()));
@@ -547,28 +756,39 @@ mod tests {
     }
 
     #[test]
-    fn another_master_key_cannot_unwrap_a_drive_key() {
-        let wrapped = MasterKey::generate()
-            .wrap(&[7; 32], &DriveKey::generate(), "Drive")
+    fn another_workspace_key_cannot_unwrap_a_drive_key() {
+        let wrapped = WorkspaceKey::generate()
+            .wrap_drive_key(&ALICE, &[7; 32], &DriveKey::generate(), "Drive")
             .expect("wrap");
 
-        let other = MasterKey::generate().unwrap(&[7; 32], &wrapped);
+        let other = WorkspaceKey::generate().unwrap_drive_key(&ALICE, &[7; 32], &wrapped);
 
         assert!(matches!(other, Err(Error::Decrypt)));
     }
 
     #[test]
-    fn a_wrapped_drive_key_only_unwraps_for_its_own_drive() {
-        // So the Coordinator can't hand one Drive's key out as another's.
-        let master = MasterKey::generate();
-        let wrapped = master
-            .wrap(&[7; 32], &DriveKey::generate(), "Drive")
+    fn a_wrapped_drive_key_only_unwraps_for_its_own_drive_workspace_and_generation() {
+        // So the Coordinator can't hand one Drive's key out as another's, move it to another
+        // Workspace, or pass an old generation off as the newest.
+        let workspace = WorkspaceKey::generate();
+        let wrapped = workspace
+            .wrap_drive_key(&ALICE, &[7; 32], &DriveKey::generate(), "Drive")
             .expect("wrap");
+        let bobs = KeyBinding {
+            workspace_id: "user_bob",
+            ..ALICE
+        };
+        let later = KeyBinding {
+            generation: 2,
+            ..ALICE
+        };
 
-        assert!(matches!(
-            master.unwrap(&[8; 32], &wrapped),
-            Err(Error::Decrypt)
-        ));
+        for (at, drive_id) in [(ALICE, [8; 32]), (bobs, [7; 32]), (later, [7; 32])] {
+            assert!(matches!(
+                workspace.unwrap_drive_key(&at, &drive_id, &wrapped),
+                Err(Error::Decrypt)
+            ));
+        }
     }
 
     #[test]

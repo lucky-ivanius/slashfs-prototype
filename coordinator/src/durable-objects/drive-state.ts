@@ -1,10 +1,12 @@
 /**
- * One Drive's state (SPEC §4.2, ADR-0003): who owns it, its Drive Key wrapped under the
- * owner's Master Key, its Head, and its Writer Lease (SPEC §5.6). One instance per Drive ID.
+ * One Drive's state (SPEC §4.2, ADR-0003): the Workspace it belongs to, its Drive Key wrapped
+ * under the Workspace Key for one Drive Key Generation, its Head, and its Writer Lease
+ * (SPEC §5.6). One instance per Drive ID.
  *
- * The Coordinator never sees plaintext: the wrapped key is sealed on the owner's Mac, and the
- * Head is only a location on 0G. Every method takes the caller's Clerk user ID and acts only
- * for the owner, so no route can hand one user's Drive to another.
+ * The Coordinator never sees plaintext: the wrapped key is sealed on a Member's Mac, and the
+ * Head is only a location on 0G. Every method takes the Workspaces the caller can reach and
+ * acts only if the Drive's is one of them, so no route can hand one Workspace's Drive to
+ * someone outside it. A Drive made before Workspaces has none, and nobody reaches it.
  *
  * The Head moves only by compare-and-swap, and only for the device that holds the Writer
  * Lease. Each method reads and writes storage with no `await` in between, so two calls can't
@@ -41,14 +43,24 @@ export const LEASE_TTL_MS = 120_000;
  */
 export const TAKE_OVER_TTL_MS = 10_000;
 
-/** A Drive as its owner sees it. */
-export type DriveRecord = { driveId: Hex; wrappedKey: Hex; head: Head | null };
+/** A Drive as the Members of its Workspace see it. */
+export type DriveRecord = {
+  workspaceId: string;
+  driveId: Hex;
+  /** The Drive Key Generation `wrappedKey` is for, from 1. */
+  generation: number;
+  wrappedKey: Hex;
+  head: Head | null;
+};
+
+/** Which Workspaces a caller can reach, by ID. */
+export type Reachable = readonly string[];
 
 /**
  * - `created`: the Drive is new.
- * - `exists`: the caller already created this Drive with this key, so a retry changes
- *   nothing.
- * - `taken`: the ID belongs to another account's Drive, or to one of the caller's own
+ * - `exists`: this Drive was already created in this Workspace with this key, so a retry
+ *   changes nothing.
+ * - `taken`: the ID belongs to another Workspace's Drive, or to one of this Workspace's own
  *   Drives with another key (`yours`). Nothing changes either way.
  */
 export type CreateResult =
@@ -59,7 +71,7 @@ export type CreateResult =
  * - `moved`: the Head was `expected` and is now the new Head.
  * - `conflict`: the Head had moved on; it is `head`, and nothing changed.
  * - `not_holder`: the caller's device does not hold the Writer Lease, so nothing changed.
- * - `not_found`: the caller owns no Drive with this ID.
+ * - `not_found`: the caller reaches no Drive with this ID.
  */
 export type MoveResult =
   | { outcome: "moved"; head: Head }
@@ -75,7 +87,7 @@ export type MoveResult =
  *   it over: the caller should Commit what is Pending, then release it.
  * - `elsewhere`: another device holds it, and the caller did not ask to take it over.
  * - `waiting`: another device holds it, and has been asked to hand it over.
- * - `not_found`: the caller owns no Drive with this ID.
+ * - `not_found`: the caller reaches no Drive with this ID.
  */
 export type LeaseClaim =
   | { outcome: "held"; handOver: boolean; expiresInMs: number; head: Head | null }
@@ -86,11 +98,13 @@ export type LeaseClaim =
  * - `released`: the caller held the lease, and now nobody does.
  * - `handed_over`: the caller held it, and the device waiting to take it over holds it now.
  * - `not_held`: the caller did not hold it, so nothing changed.
- * - `not_found`: the caller owns no Drive with this ID.
+ * - `not_found`: the caller reaches no Drive with this ID.
  */
 export type ReleaseResult = { outcome: "released" | "handed_over" | "not_held" | "not_found" };
 
-type Stored = DriveRecord & { owner: string };
+/** What is stored. A Drive made before Workspaces lacks the Workspace and generation. */
+type Stored = Omit<DriveRecord, "workspaceId" | "generation"> &
+  Partial<Pick<DriveRecord, "workspaceId" | "generation">>;
 
 type StoredLease = {
   holder: LeaseHolder;
@@ -104,34 +118,34 @@ const KEY = "drive";
 const LEASE_KEY = "lease";
 
 export class DriveState extends DurableObject<CloudflareBindings> {
-  /** Creates the Drive for `owner`, unless this ID is already in use. */
-  create(owner: string, driveId: Hex, wrappedKey: Hex): CreateResult {
+  /** Creates the Drive in `workspaceId`, unless this ID is already in use. */
+  create(workspaceId: string, driveId: Hex, generation: number, wrappedKey: Hex): CreateResult {
     const stored = this.#stored();
     if (stored === undefined) {
-      const drive: DriveRecord = { driveId, wrappedKey, head: null };
-      this.ctx.storage.kv.put<Stored>(KEY, { ...drive, owner });
+      const drive: DriveRecord = { workspaceId, driveId, generation, wrappedKey, head: null };
+      this.ctx.storage.kv.put<Stored>(KEY, drive);
       return { outcome: "created", drive };
     }
-    const yours = stored.owner === owner;
-    if (yours && stored.wrappedKey === wrappedKey) {
-      return { outcome: "exists", drive: record(stored) };
+    const yours = stored.workspaceId === workspaceId;
+    const drive = record(stored);
+    if (yours && drive !== null && stored.wrappedKey === wrappedKey) {
+      return { outcome: "exists", drive };
     }
     return { outcome: "taken", yours };
   }
 
-  /** The Drive, if `owner` owns it. */
-  get(owner: string): DriveRecord | null {
-    const stored = this.#owned(owner);
-    return stored === undefined ? null : record(stored);
+  /** The Drive, if its Workspace is one of `reachable`. */
+  get(reachable: Reachable): DriveRecord | null {
+    return this.#reached(reachable);
   }
 
   /**
    * Moves the Head from `expected` to `head`, if it is still at `expected` and `holder`
    * holds the Writer Lease.
    */
-  moveHead(owner: string, { holder, expected, head }: MoveHeadRequest): MoveResult {
-    const stored = this.#owned(owner);
-    if (stored === undefined) {
+  moveHead(reachable: Reachable, { holder, expected, head }: MoveHeadRequest): MoveResult {
+    const stored = this.#reached(reachable);
+    if (stored === null) {
       return { outcome: "not_found" };
     }
     if (this.#lease()?.holder !== holder) {
@@ -150,12 +164,12 @@ export class DriveState extends DurableObject<CloudflareBindings> {
    * it to the Durable Object's clock, and tests pass their own.
    */
   claimLease(
-    owner: string,
+    reachable: Reachable,
     { holder, takeOver }: ClaimLeaseRequest,
     now: number = Date.now(),
   ): LeaseClaim {
-    const stored = this.#owned(owner);
-    if (stored === undefined) {
+    const stored = this.#reached(reachable);
+    if (stored === null) {
       return { outcome: "not_found" };
     }
     const lease = this.#lease();
@@ -188,8 +202,8 @@ export class DriveState extends DurableObject<CloudflareBindings> {
    * Lets go of the Writer Lease, if `holder` holds it. A device waiting to take it over
    * gets it at once.
    */
-  releaseLease(owner: string, holder: LeaseHolder, now: number = Date.now()): ReleaseResult {
-    if (this.#owned(owner) === undefined) {
+  releaseLease(reachable: Reachable, holder: LeaseHolder, now: number = Date.now()): ReleaseResult {
+    if (this.#reached(reachable) === null) {
       return { outcome: "not_found" };
     }
     const lease = this.#lease();
@@ -207,9 +221,10 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     return { outcome: "released" };
   }
 
-  #owned(owner: string): Stored | undefined {
+  #reached(reachable: Reachable): DriveRecord | null {
     const stored = this.#stored();
-    return stored?.owner === owner ? stored : undefined;
+    const drive = stored === undefined ? null : record(stored);
+    return drive !== null && reachable.includes(drive.workspaceId) ? drive : null;
   }
 
   #stored(): Stored | undefined {
@@ -225,6 +240,16 @@ export class DriveState extends DurableObject<CloudflareBindings> {
   }
 }
 
-function record({ driveId, wrappedKey, head }: Stored): DriveRecord {
-  return { driveId, wrappedKey, head };
+/** The Drive as its Members see it, or null for a Drive made before Workspaces. */
+function record({
+  workspaceId,
+  driveId,
+  generation,
+  wrappedKey,
+  head,
+}: Stored): DriveRecord | null {
+  if (workspaceId === undefined || generation === undefined) {
+    return null;
+  }
+  return { workspaceId, driveId, generation, wrappedKey, head };
 }

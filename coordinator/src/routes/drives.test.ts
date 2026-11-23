@@ -8,6 +8,7 @@ import {
   driveId,
   head,
   holder,
+  personalWorkspace,
   wrappedKey,
 } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
@@ -30,27 +31,36 @@ async function newUser(): Promise<string> {
   return bearer(`user_drives${users}`);
 }
 
+/** The body that creates Drive `id` in the caller's personal Workspace, at generation 1. */
+async function newDrive(authorization: string, id: Hex, key: Hex = wrappedKey(1)) {
+  return {
+    workspaceId: await personalWorkspace(authorization),
+    driveId: id,
+    generation: 1,
+    wrappedKey: key,
+  };
+}
+
+/** Drive `id` as the Members of `workspaceId` see it. */
+function record(workspaceId: string, id: Hex, key: Hex = wrappedKey(1), at: unknown = null) {
+  return { workspaceId, driveId: id, generation: 1, wrappedKey: key, head: at };
+}
+
 describe("POST /v1/drives", () => {
   it("creates a Drive with no Head, which then lists for its owner", async () => {
     const alice = await newUser();
 
     const created = await call("POST", "/v1/drives", {
       authorization: alice,
-      body: { driveId: driveId(1), wrappedKey: wrappedKey(1) },
+      body: await newDrive(alice, driveId(1)),
     });
 
+    const userId = `user_drives${users}`;
     expect(created.status).toBe(201);
-    expect(await created.json()).toEqual({
-      driveId: driveId(1),
-      wrappedKey: wrappedKey(1),
-      head: null,
-    });
+    expect(await created.json()).toEqual(record(userId, driveId(1)));
     const listed = await call("GET", "/v1/drives", { authorization: alice });
     expect(listed.status).toBe(200);
-    expect(await listed.json()).toEqual({
-      userId: `user_drives${users}`,
-      drives: [{ driveId: driveId(1), wrappedKey: wrappedKey(1), head: null }],
-    });
+    expect(await listed.json()).toEqual({ userId, drives: [record(userId, driveId(1))] });
   });
 
   it("treats a retry with the same body as done, and keeps one Drive", async () => {
@@ -59,7 +69,7 @@ describe("POST /v1/drives", () => {
 
     const retried = await call("POST", "/v1/drives", {
       authorization: alice,
-      body: { driveId: driveId(2), wrappedKey: wrappedKey(2) },
+      body: await newDrive(alice, driveId(2), wrappedKey(2)),
     });
 
     expect(retried.status).toBe(200);
@@ -76,7 +86,7 @@ describe("POST /v1/drives", () => {
 
     const response = await call("POST", "/v1/drives", {
       authorization: bob,
-      body: { driveId: driveId(3), wrappedKey: wrappedKey(4) },
+      body: await newDrive(bob, driveId(3), wrappedKey(4)),
     });
 
     expect(response.status).toBe(409);
@@ -95,14 +105,14 @@ describe("POST /v1/drives", () => {
 
     const response = await call("POST", "/v1/drives", {
       authorization: alice,
-      body: { driveId: driveId(4), wrappedKey: wrappedKey(5) },
+      body: await newDrive(alice, driveId(4), wrappedKey(5)),
     });
 
     expect(response.status).toBe(409);
     const listed = (await (await call("GET", "/v1/drives", { authorization: alice })).json()) as {
       drives: unknown[];
     };
-    expect(listed.drives).toEqual([{ driveId: driveId(4), wrappedKey: wrappedKey(4), head: null }]);
+    expect(listed.drives).toEqual([record(`user_drives${users}`, driveId(4), wrappedKey(4))]);
   });
 
   it("lists each user's Drives apart", async () => {
@@ -120,17 +130,17 @@ describe("POST /v1/drives", () => {
   });
 
   it.each([
-    ["no driveId", { wrappedKey: wrappedKey(1) }],
-    ["a short driveId", { driveId: "0x1234", wrappedKey: wrappedKey(1) }],
-    ["no wrappedKey", { driveId: driveId(8) }],
-    [
-      "a wrappedKey too short to hold a key",
-      { driveId: driveId(8), wrappedKey: `0x${"ab".repeat(71)}` },
-    ],
-    ["a wrappedKey over 512 bytes", { driveId: driveId(8), wrappedKey: `0x${"ab".repeat(513)}` }],
-    ["a wrappedKey that is not hex", { driveId: driveId(8), wrappedKey: `0x${"zz".repeat(96)}` }],
-  ])("refuses a body with %s", async (_, body) => {
-    const response = await call("POST", "/v1/drives", { authorization: await newUser(), body });
+    ["no driveId", { driveId: undefined }],
+    ["a short driveId", { driveId: "0x1234" }],
+    ["no wrappedKey", { wrappedKey: undefined }],
+    ["a wrappedKey too short to hold a key", { wrappedKey: `0x${"ab".repeat(71)}` }],
+    ["a wrappedKey over 512 bytes", { wrappedKey: `0x${"ab".repeat(513)}` }],
+    ["a wrappedKey that is not hex", { wrappedKey: `0x${"zz".repeat(96)}` }],
+  ])("refuses a body with %s", async (_, change) => {
+    const authorization = await newUser();
+    const body = { ...(await newDrive(authorization, driveId(8))), ...change };
+
+    const response = await call("POST", "/v1/drives", { authorization, body });
 
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "bad_request" });
@@ -158,11 +168,9 @@ describe("PUT /v1/drives/:driveId/head", () => {
     expect(await first.json()).toEqual({ head: head(41) });
     expect(second.status).toBe(200);
     const drive = await call("GET", `/v1/drives/${driveId(10)}`, { authorization: alice });
-    expect(await drive.json()).toEqual({
-      driveId: driveId(10),
-      wrappedKey: wrappedKey(1),
-      head: head(42),
-    });
+    expect(await drive.json()).toEqual(
+      record(`user_drives${users}`, driveId(10), wrappedKey(1), head(42)),
+    );
   });
 
   it("rejects an update based on an outdated Head, names the current one, and changes nothing", async () => {
@@ -234,7 +242,7 @@ describe("PUT /v1/drives/:driveId/head", () => {
   });
 });
 
-describe("a Drive another user owns", () => {
+describe("a Drive in another user's Workspace", () => {
   it("can't be read or have its Head moved, and answers like a Drive that doesn't exist", async () => {
     const alice = await newUser();
     const bob = await newUser();

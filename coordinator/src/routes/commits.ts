@@ -1,5 +1,5 @@
 /**
- * `POST /v1/commits`: pays for one Commit's Packs, to a Drive the caller owns. See
+ * `POST /v1/commits`: pays for one Commit's Packs, to a Drive in one of the caller's Workspaces. See
  * `lib/commit-request.ts` for the body and `services/submit-commit.ts` for the response.
  * Needs a Clerk sign-in token.
  */

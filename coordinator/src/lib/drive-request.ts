@@ -1,10 +1,12 @@
 /**
  * The bodies of the Drive routes (SPEC §4.2, §5.1).
  *
- * A Drive is created with its ID and its Drive Key wrapped under the owner's Master Key:
+ * A Drive is created in a Workspace with its ID and its Drive Key wrapped under the
+ * Workspace Key, for the Workspace's current Drive Key Generation (ADR-0016):
  *
  * ```json
- * { "driveId": "0x<32 bytes>", "wrappedKey": "0x<72 to 512 bytes>" }
+ * { "workspaceId": "user_…", "driveId": "0x<32 bytes>", "generation": 1,
+ *   "wrappedKey": "0x<72 to 512 bytes>" }
  * ```
  *
  * The Coordinator can't open `wrappedKey` and never tries. Its Head moves by compare-and-swap:
@@ -27,21 +29,19 @@
 
 import type { Hex } from "viem";
 
-import { badRequest, isBytes32, isHexBytes, isObject } from "./validate.ts";
-
-/**
- * The smallest wrapped Drive Key: a 24-byte nonce, the 32-byte key and a 16-byte tag. A
- * wrapped key also seals the Drive's name, so most are longer.
- */
-export const WRAPPED_KEY_MIN_BYTES = 72;
-
-/** Room for the key and a long Drive name, with plenty to spare. */
-export const WRAPPED_KEY_MAX_BYTES = 512;
+import { badRequest, isBytes32, isObject, parseWrappedKey } from "./validate.ts";
+import { parseWorkspaceId } from "./workspace-request.ts";
 
 /** Where a Drive's root folder node lives: a Pack's sequence number, offset and length. */
 export type Head = { txSeq: number; offset: number; length: number };
 
-export type CreateDriveRequest = { driveId: Hex; wrappedKey: Hex };
+export type CreateDriveRequest = {
+  workspaceId: string;
+  driveId: Hex;
+  /** The Drive Key Generation the key was wrapped for, from 1. */
+  generation: number;
+  wrappedKey: Hex;
+};
 
 /**
  * A Writer Lease holder ID: the random 32 bytes one mount names itself with, in lowercase
@@ -70,14 +70,13 @@ export function parseCreateDrive(body: unknown): CreateDriveRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
   }
+  const workspaceId = parseWorkspaceId(body.workspaceId);
   const driveId = parseDriveId(body.driveId);
-  const wrappedKey = body.wrappedKey;
-  if (!isHexBytes(wrappedKey, WRAPPED_KEY_MIN_BYTES, WRAPPED_KEY_MAX_BYTES)) {
-    throw badRequest(
-      `wrappedKey must be ${WRAPPED_KEY_MIN_BYTES} to ${WRAPPED_KEY_MAX_BYTES} bytes of 0x-prefixed hex`,
-    );
+  const { generation, wrappedKey } = body;
+  if (!isCount(generation) || generation === 0) {
+    throw badRequest("generation must be the Drive Key Generation, from 1");
   }
-  return { driveId, wrappedKey: wrappedKey.toLowerCase() as Hex };
+  return { workspaceId, driveId, generation, wrappedKey: parseWrappedKey(wrappedKey) };
 }
 
 /**

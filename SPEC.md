@@ -204,8 +204,19 @@ unwrapped keys. It provides:
     the current Head. If the generation is older than the Drive's, it refuses with
     `old_generation`. Either way it changes nothing. Each move is pushed to every mount
     connected to the Drive's Live Sync WebSocket.
-  - Routes for Workspaces, Members' sealed keys, Agents and new generations, and the Clerk
-    webhook, are added by #75's tickets.
+  - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
+    sets the account up. The same key again changes nothing; another one is refused with
+    `account_key_exists`, which tells a second Mac setting up the account at the same time
+    to recover instead. `GET /v1/account` reads it back.
+  - `GET /v1/workspaces` lists the caller's Workspaces that are set up, each with its Drive
+    Key Generation and wrapped Workspace Key. `PUT /v1/workspaces/personal` sets up the
+    caller's personal Workspace, whose ID is their Clerk user ID, at generation 1. A retry
+    with the same key changes nothing; another key is refused with `workspace_exists`.
+  - `POST /v1/drives` names the Workspace and the Drive Key Generation the key was wrapped
+    for. A Workspace the caller isn't a Member of, or that isn't set up, answers
+    `workspace_not_found`; another generation than the Workspace's answers `old_generation`.
+  - Routes for Members' sealed keys, Agents and new generations, and the Clerk webhook, are
+    added by #75's tickets.
 
 ## 5. Data model and flows
 

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use slashfs_client::drives::{self, DriveDirectory, NamedDrive};
 use slashfs_client::holder::kept_holder;
+use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{
     self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountEnv, MountEvent, MountHandle,
     MountOptions, MountPhase, MountState, ReadOnlyReason, TakeOverPhase, Timings,
@@ -118,6 +119,7 @@ impl Mac {
 struct World {
     net: Arc<Net>,
     directory: Arc<FakeDirectory>,
+    keys: MasterKeys,
     drive: NamedDrive,
 }
 
@@ -131,6 +133,7 @@ impl World {
         Self {
             net: Arc::new(Net::default()),
             directory,
+            keys,
             drive,
         }
     }
@@ -145,12 +148,22 @@ impl World {
 
     /// Mounts the Drive on `mac`, keeping what the mount reports.
     fn mount(&self, mac: &Mac, options: MountOptions) -> (MountHandle, Events) {
+        self.mount_drive(mac, self.drive.clone(), options)
+    }
+
+    /// Mounts `drive`, as opened from the Coordinator, on `mac`.
+    fn mount_drive(
+        &self,
+        mac: &Mac,
+        drive: NamedDrive,
+        options: MountOptions,
+    ) -> (MountHandle, Events) {
         let events = Events::default();
         let handle = mount::start(
             &mac.env,
             Arc::clone(&self.net),
             Arc::clone(&self.directory) as Arc<dyn DriveDirectory>,
-            self.drive.clone(),
+            drive,
             options,
             {
                 let events = events.clone();
@@ -214,6 +227,30 @@ fn a_drive_mounts_writable_and_unmounting_waits_until_what_was_saved_is_committe
         mountpoint: mac.mountpoint().canonicalize().unwrap()
     }));
     assert_eq!(events.last(), Some(&MountEvent::AllCommitted));
+}
+
+#[test]
+fn a_new_accounts_first_drive_reads_its_files_back_after_a_remount() {
+    let (world, mac) = (World::new(), Mac::new());
+    let (handle, _) = world.mount(&mac, mac.options());
+    serving(&handle);
+    mac.mounts
+        .save(&mac.mountpoint(), "a.txt", b"hello")
+        .unwrap();
+    handle.control().unmount(false).unwrap();
+    handle.wait().unwrap();
+
+    // Opened afresh, through the personal Workspace Key the Coordinator keeps wrapped.
+    let reopened = drives::open(world.directory.as_ref(), &world.keys, "Drive").unwrap();
+    let (handle, _) = world.mount_drive(&mac, reopened, mac.options());
+    serving(&handle);
+
+    assert_eq!(
+        mac.mounts.read(&mac.mountpoint(), "a.txt").unwrap(),
+        b"hello"
+    );
+    handle.control().unmount(false).unwrap();
+    handle.wait().unwrap();
 }
 
 #[test]

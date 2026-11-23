@@ -1,5 +1,5 @@
 /**
- * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user owns the Drive, count their
+ * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user reaches the Drive, count their
  * uploaded bytes, send every Pack in one `batchSubmit` from the sponsor wallet, and read
  * each Pack's sequence number from the receipt. Moving the Head is a separate call, once the
  * Packs are finalized.
@@ -49,7 +49,7 @@ export async function submitCommit(
   userId: string,
   request: CommitRequest,
 ): Promise<CommitResult> {
-  // Only a Drive's owner may add to it, so nobody else's Packs carry its tag.
+  // Only the Members of a Drive's Workspace may add to it, so nobody else's Packs carry its tag.
   await getDrive(env, userId, request.driveId);
 
   const bytes = chargedBytes(request);

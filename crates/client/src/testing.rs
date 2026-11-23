@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use slashfs_core::coordinator::{CoordinatorError, DriveListing, DriveRecord};
+use slashfs_core::coordinator::{CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord};
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
 use slashfs_core::view::{DriveView, ROOT};
 use slashfs_core::{Head, Storage};
 
-use crate::drives::DriveDirectory;
+use crate::drives::{DriveDirectory, Listing};
 use crate::keys::MasterKeys;
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
 use crate::mount::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
@@ -100,11 +100,13 @@ struct FakeLease {
     take_over: Option<LeaseHolder>,
 }
 
-/// One account's Drives, kept the way the Coordinator keeps them. Writer Leases never
-/// expire here.
+/// One account's public key, personal Workspace and Drives, kept the way the Coordinator
+/// keeps them. Writer Leases never expire here.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
+    account_key: Mutex<Option<[u8; 32]>>,
+    workspaces: Mutex<Vec<WorkspaceRecord>>,
     drives: Mutex<Vec<DriveRecord>>,
     leases: Mutex<HashMap<[u8; 32], FakeLease>>,
     /// How many claims of a Writer Lease there have been, renewals included.
@@ -120,11 +122,14 @@ impl Default for FakeDirectory {
 }
 
 impl FakeDirectory {
-    /// The Drives of the account `user_id`, which has none yet.
+    /// The account `user_id`, which is not set up yet: it has no public key, no personal
+    /// Workspace and no Drives.
     #[must_use]
     pub fn for_user(user_id: &str) -> Self {
         Self {
             user_id: user_id.to_string(),
+            account_key: Mutex::default(),
+            workspaces: Mutex::default(),
             drives: Mutex::default(),
             leases: Mutex::default(),
             claims: AtomicUsize::new(0),
@@ -136,6 +141,24 @@ impl FakeDirectory {
     #[must_use]
     pub fn drives(&self) -> Vec<DriveRecord> {
         lock(&self.drives).clone()
+    }
+
+    /// The account's public key, once a Mac has stored it.
+    #[must_use]
+    pub fn account_key(&self) -> Option<[u8; 32]> {
+        *lock(&self.account_key)
+    }
+
+    /// The account's Workspaces that are set up, as the Coordinator keeps them.
+    #[must_use]
+    pub fn workspaces(&self) -> Vec<WorkspaceRecord> {
+        lock(&self.workspaces).clone()
+    }
+
+    /// Lists `record` among the account's Drives as it is, as a Coordinator that made it up
+    /// or moved it would.
+    pub fn plant(&self, record: DriveRecord) {
+        lock(&self.drives).push(record);
     }
 
     /// Who holds a Drive's Writer Lease.
@@ -176,14 +199,44 @@ impl FakeDirectory {
 }
 
 impl DriveDirectory for FakeDirectory {
-    fn list(&self) -> Result<DriveListing> {
-        Ok(DriveListing {
+    fn list(&self) -> Result<Listing> {
+        Ok(Listing {
             user_id: self.user_id.clone(),
+            workspaces: self.workspaces(),
             drives: self.drives(),
         })
     }
 
-    fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()> {
+    fn set_account_key(&self, public_key: &[u8; 32]) -> Result<()> {
+        let mut stored = lock(&self.account_key);
+        match *stored {
+            None => *stored = Some(*public_key),
+            Some(key) if key == *public_key => {}
+            Some(_) => {
+                return Err(CoordinatorError::AccountKeyExists("another Master Key".into()).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()> {
+        let mut workspaces = lock(&self.workspaces);
+        match workspaces.iter().find(|w| w.personal) {
+            None => workspaces.push(WorkspaceRecord {
+                workspace_id: self.user_id.clone(),
+                personal: true,
+                generation: 1,
+                wrapped_key: wrapped_key.to_vec(),
+            }),
+            Some(w) if w.wrapped_key == wrapped_key => {}
+            Some(_) => {
+                return Err(CoordinatorError::WorkspaceExists("another key".into()).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn create(&self, drive: &NewDrive) -> Result<()> {
         {
             let mut failing = lock(&self.failing_creates);
             if *failing > 0 {
@@ -191,13 +244,27 @@ impl DriveDirectory for FakeDirectory {
                 return Err(anyhow!("the Coordinator is unreachable"));
             }
         }
+        let generation = self
+            .workspaces()
+            .into_iter()
+            .find(|w| w.workspace_id == drive.workspace_id)
+            .map(|w| w.generation);
+        match generation {
+            None => bail!("you have no Workspace with ID {}", drive.workspace_id),
+            Some(g) if g != drive.generation => {
+                bail!("the Drive Key was wrapped for another Drive Key Generation")
+            }
+            Some(_) => {}
+        }
         let mut drives = lock(&self.drives);
-        if drives.iter().any(|d| d.drive_id == *drive_id) {
+        if drives.iter().any(|d| d.drive_id == drive.drive_id) {
             return Err(CoordinatorError::DriveExists("taken".into()).into());
         }
         drives.push(DriveRecord {
-            drive_id: *drive_id,
-            wrapped_key: wrapped_key.to_vec(),
+            workspace_id: drive.workspace_id.clone(),
+            drive_id: drive.drive_id,
+            generation: drive.generation,
+            wrapped_key: drive.wrapped_key.clone(),
             head: None,
         });
         Ok(())
@@ -342,6 +409,9 @@ impl MemoryPressureSignal for FakeMemoryPressure {
 /// Saves a file into a served Drive, as an app would through the mount.
 type Saver = Arc<dyn Fn(&str, &[u8]) -> Result<()> + Send + Sync>;
 
+/// Reads a whole file of a served Drive, as an app would through the mount.
+type Reader = Arc<dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync>;
+
 /// One mount the fake mount table lists.
 struct FakeMount {
     tag: String,
@@ -349,6 +419,8 @@ struct FakeMount {
     /// How apps save into it, while a server serves it. `None` for a mount left by a
     /// server that stopped.
     saver: Option<Saver>,
+    /// How apps read from it, while a server serves it.
+    reader: Option<Reader>,
 }
 
 /// The mount table and the mount adapter, in memory. A served Drive takes saves through
@@ -385,6 +457,20 @@ impl FakeMounts {
         saver(name, content)
     }
 
+    /// The whole content of the file `name` at the top of the Drive mounted at
+    /// `mountpoint`, as an app would read it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nothing serves a Drive there, or it has no such file.
+    pub fn read(&self, mountpoint: &Path, name: &str) -> Result<Vec<u8>> {
+        let reader = lock(&self.mounts)
+            .get(&canonical(mountpoint))
+            .and_then(|m| m.reader.clone())
+            .ok_or_else(|| anyhow!("no Drive is served at {}", mountpoint.display()))?;
+        reader(name)
+    }
+
     /// Whether a Drive is mounted at `mountpoint`, and if so whether it is read-only.
     #[must_use]
     pub fn read_only(&self, mountpoint: &Path) -> Option<bool> {
@@ -405,6 +491,7 @@ impl FakeMounts {
             tag: tag.to_string(),
             read_only: false,
             saver: None,
+            reader: None,
         };
         lock(&self.mounts).insert(canonical(mountpoint), mount);
     }
@@ -453,6 +540,7 @@ impl Drop for FakeServed {
         // The server is gone, so nothing takes saves any more.
         if let Some(mount) = lock(&self.mounts.mounts).get_mut(&self.mountpoint) {
             mount.saver = None;
+            mount.reader = None;
         }
     }
 }
@@ -467,6 +555,15 @@ impl MountAdapter for Arc<FakeMounts> {
         mountpoint: &Path,
         read_only: bool,
     ) -> Result<FakeServed> {
+        let reader: Reader = {
+            let view = Arc::clone(&view);
+            Arc::new(move |name| {
+                let file = view.lookup(ROOT, name)?;
+                let size = view.getattr(file)?.size;
+                let count = u32::try_from(size).map_err(|_| anyhow!("{name} is too big"))?;
+                Ok(view.read(file, 0, count)?.0)
+            })
+        };
         let saver: Saver = Arc::new(move |name, content| {
             let file = view.create_file(ROOT, name, false)?;
             view.write(file.id, 0, content)?;
@@ -477,6 +574,7 @@ impl MountAdapter for Arc<FakeMounts> {
             tag: tag.to_string(),
             read_only,
             saver: Some(saver),
+            reader: Some(reader),
         };
         let mut mounts = lock(&self.mounts);
         if mounts.contains_key(&mountpoint) {

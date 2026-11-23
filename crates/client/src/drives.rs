@@ -1,13 +1,16 @@
-//! The signed-in user's Drives, by name (SPEC §5.1, ADR-0009).
+//! The signed-in user's Drives, by name (SPEC §5.1, ADR-0009, ADR-0016).
 //!
-//! Each Drive's state lives in its Durable Object on the Coordinator: its Drive Key, wrapped
-//! under the user's Master Key together with the Drive's name, and its Head. The Master
-//! Key lives in the device's [`SecretStore`]. To open a Drive by name, the Client lists the
-//! user's Drives, unwraps each one, and picks the one with that name. The Coordinator never
-//! sees a name or a key in plaintext.
+//! Every Drive belongs to a Workspace, and every account has a personal one. The Coordinator
+//! keeps the account's X25519 public key, the personal Workspace's Workspace Key wrapped
+//! under the user's Master Key, and, in each Drive's Durable Object, its Drive Key wrapped
+//! under the Workspace Key together with the Drive's name, and its Head. The Master Key lives
+//! in the device's [`SecretStore`]. To open a Drive by name, the Client lists the account's
+//! Workspaces and Drives, unwraps the Workspace Key and then each Drive Key, and picks the
+//! Drive with that name. The Coordinator never sees a name or a key in plaintext.
 //!
-//! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key
-//!   and returns its Recovery Phrase to show the user.
+//! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key,
+//!   stores the account's public key and sets up its personal Workspace, and returns the
+//!   Recovery Phrase to show the user.
 //! - [`recover`] puts the Master Key back on a device from the Recovery Phrase, which is
 //!   how a second Mac gets the user's Drives (SPEC §5.6). [`recovery_phrase`] reads the
 //!   phrase back, for an app that shows it while setting up.
@@ -23,8 +26,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use slashfs_core::coordinator::{CoordinatorClient, CoordinatorError, DriveListing, DriveRecord};
-use slashfs_core::crypto::MasterKey;
+use slashfs_core::coordinator::{
+    CoordinatorClient, CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord,
+};
+use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::{Drive, Head, HeadStore};
 
@@ -39,13 +44,40 @@ pub const DEFAULT_DRIVE_NAME: &str = "Drive";
 /// The longest Drive name, in characters.
 const MAX_NAME_CHARS: usize = 64;
 
-/// The Coordinator's record of the user's Drives (SPEC §4.2). It is shared between threads: a
-/// mount's Commits move the Head while its lease renews.
+/// What the Coordinator keeps for the signed-in account: its Workspaces and their Drives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// The account's Clerk user ID, which its Master Key is kept under.
+    pub user_id: String,
+    /// The Workspaces the account is a Member of that are set up.
+    pub workspaces: Vec<WorkspaceRecord>,
+    /// Every Drive in those Workspaces.
+    pub drives: Vec<DriveRecord>,
+}
+
+impl Listing {
+    /// The account's personal Workspace, once it is set up. Its ID is the account's user ID.
+    #[must_use]
+    pub fn personal(&self) -> Option<&WorkspaceRecord> {
+        self.workspaces
+            .iter()
+            .find(|w| w.personal && w.workspace_id == self.user_id)
+    }
+}
+
+/// The Coordinator's record of the user's account, Workspaces and Drives (SPEC §4.2). It is
+/// shared between threads: a mount's Commits move the Head while its lease renews.
 pub trait DriveDirectory: Send + Sync {
-    /// Every Drive the user owns, and which account they are signed in as.
-    fn list(&self) -> Result<DriveListing>;
-    /// Creates a Drive owned by the user, with no Head yet.
-    fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()>;
+    /// The account's Workspaces and their Drives, and which account they are signed in as.
+    fn list(&self) -> Result<Listing>;
+    /// Stores the account's X25519 public key. Fails with
+    /// [`CoordinatorError::AccountKeyExists`] if it has another one.
+    fn set_account_key(&self, public_key: &[u8; 32]) -> Result<()>;
+    /// Sets up the account's personal Workspace with its Workspace Key wrapped under the
+    /// Master Key, at the first Drive Key Generation.
+    fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()>;
+    /// Creates a Drive in one of the account's Workspaces, with no Head yet.
+    fn create(&self, drive: &NewDrive) -> Result<()>;
     /// Moves a Drive's Head from `expected` to `head` by compare-and-swap, for `holder`,
     /// which must hold the Writer Lease. Fails with [`CoordinatorError::HeadMoved`] if the
     /// Head is no longer `expected`, and [`CoordinatorError::NotLeaseHolder`] if `holder` does
@@ -107,13 +139,35 @@ impl CoordinatorDirectory {
 }
 
 impl DriveDirectory for CoordinatorDirectory {
-    fn list(&self) -> Result<DriveListing> {
-        Ok(self.runtime.block_on(self.client.list_drives())?)
+    fn list(&self) -> Result<Listing> {
+        // One after the other: at once, both could refresh an expiring session, and Clerk
+        // rotates the refresh token.
+        let workspaces = self.runtime.block_on(self.client.list_workspaces())?;
+        let drives = self.runtime.block_on(self.client.list_drives())?;
+        if workspaces.user_id != drives.user_id {
+            bail!("the Coordinator answered for two accounts at once; sign in again");
+        }
+        Ok(Listing {
+            user_id: drives.user_id,
+            workspaces: workspaces.workspaces,
+            drives: drives.drives,
+        })
     }
 
-    fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()> {
+    fn set_account_key(&self, public_key: &[u8; 32]) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.set_account_key(public_key))?)
+    }
+
+    fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()> {
         self.runtime
-            .block_on(self.client.create_drive(drive_id, wrapped_key))?;
+            .block_on(self.client.create_personal_workspace(wrapped_key))?;
+        Ok(())
+    }
+
+    fn create(&self, drive: &NewDrive) -> Result<()> {
+        self.runtime.block_on(self.client.create_drive(drive))?;
         Ok(())
     }
 
@@ -351,19 +405,68 @@ pub fn check_name(name: &str) -> Result<()> {
     }
 }
 
-/// The account's Drives that `master` opens, and how many it does not.
+/// The Drive Key Generation a new Workspace starts at.
+const FIRST_GENERATION: u32 = 1;
+
+/// A Workspace whose Workspace Key this Mac has unwrapped.
+struct OpenWorkspace {
+    id: String,
+    generation: u32,
+    key: WorkspaceKey,
+}
+
+impl OpenWorkspace {
+    /// What the Workspace's keys are bound to, at `generation`.
+    fn at(&self, generation: u32) -> KeyBinding<'_> {
+        KeyBinding {
+            workspace_id: &self.id,
+            generation,
+        }
+    }
+}
+
+/// The account's personal Workspace and Drives that `master` opens, and how many Drives it
+/// does not.
 struct Unlocked {
+    /// The personal Workspace, if it is set up and `master` opens its Workspace Key.
+    personal: Option<OpenWorkspace>,
     drives: Vec<NamedDrive>,
     unopened: usize,
 }
 
 impl Unlocked {
-    fn new(master: &MasterKey, records: Vec<DriveRecord>) -> Self {
-        let mut drives = Vec::with_capacity(records.len());
+    fn new(master: &MasterKey, listing: Listing) -> Self {
+        let personal = listing.personal().and_then(|w| {
+            let at = KeyBinding {
+                workspace_id: &w.workspace_id,
+                generation: w.generation,
+            };
+            let key = master.unwrap_workspace_key(&at, &w.wrapped_key).ok()?;
+            Some(OpenWorkspace {
+                id: w.workspace_id.clone(),
+                generation: w.generation,
+                key,
+            })
+        });
+        let mut drives = Vec::with_capacity(listing.drives.len());
         let mut unopened = 0;
-        for record in records {
-            match master.unwrap(&record.drive_id, &record.wrapped_key) {
-                Ok(unwrapped) => drives.push(NamedDrive {
+        for record in listing.drives {
+            // Each Drive Key unwraps only under its own Workspace's key, for its own Drive ID
+            // and generation, so the Coordinator can't swap one Drive's key for another's.
+            let unwrapped = personal
+                .as_ref()
+                .filter(|w| w.id == record.workspace_id)
+                .and_then(|w| {
+                    w.key
+                        .unwrap_drive_key(
+                            &w.at(record.generation),
+                            &record.drive_id,
+                            &record.wrapped_key,
+                        )
+                        .ok()
+                });
+            match unwrapped {
+                Some(unwrapped) => drives.push(NamedDrive {
                     name: unwrapped.name,
                     drive: Drive {
                         id: record.drive_id,
@@ -371,10 +474,14 @@ impl Unlocked {
                     },
                     head: record.head,
                 }),
-                Err(_) => unopened += 1,
+                None => unopened += 1,
             }
         }
-        Self { drives, unopened }
+        Self {
+            personal,
+            drives,
+            unopened,
+        }
     }
 
     fn names(&self) -> Vec<String> {
@@ -390,22 +497,59 @@ fn run_recover(why: &str) -> anyhow::Error {
     .into()
 }
 
-/// Sets slashfs up on this Mac if needed, and makes a Drive called `name`.
+/// Sets up the account of `user_id` at the Coordinator with `master`: its public key, then its
+/// personal Workspace with a new Workspace Key, at the first generation (ADR-0016).
+///
+/// The public key goes first. It claims the account for this Master Key, so a second Mac
+/// setting up the same account at once is told to recover before it makes a Workspace.
+fn set_up_account(
+    directory: &dyn DriveDirectory,
+    master: &MasterKey,
+    user_id: &str,
+) -> Result<OpenWorkspace> {
+    let public_key = master.account_key_pair().public_key();
+    if let Err(e) = directory.set_account_key(&public_key) {
+        if let Some(CoordinatorError::AccountKeyExists(_)) = e.downcast_ref() {
+            return Err(run_recover(
+                "your account was set up on another Mac, with another Master Key",
+            ));
+        }
+        return Err(e.context("setting up your account"));
+    }
+    let workspace = OpenWorkspace {
+        id: user_id.to_string(),
+        generation: FIRST_GENERATION,
+        key: WorkspaceKey::generate(),
+    };
+    let wrapped = master.wrap_workspace_key(&workspace.at(workspace.generation), &workspace.key)?;
+    directory
+        .create_personal_workspace(&wrapped)
+        .context("setting up your personal Workspace")?;
+    Ok(workspace)
+}
+
+/// Sets slashfs up on this Mac if needed, and makes a Drive called `name` in the user's
+/// personal Workspace.
+///
+/// The first time, it makes the Master Key, keeps it in the secret store, and sets the
+/// account up at the Coordinator: its public key and its personal Workspace.
 ///
 /// # Errors
 ///
-/// Returns an error if the name is not valid or already used, if the account has Drives
-/// but this Mac has no Master Key that opens them (the user should run `slashfs recover`),
-/// or if the Coordinator or the secret store fails.
+/// Returns an error if the name is not valid or already used, if the account is set up but
+/// this Mac has no Master Key that opens it (the user should run `slashfs recover`), or if
+/// the Coordinator or the secret store fails.
 pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<Initialized> {
     check_name(name)?;
-    let DriveListing { user_id, drives } = directory.list()?;
-    let first_drive = drives.is_empty();
+    let listing = directory.list()?;
+    let user_id = listing.user_id.clone();
+    let first_drive = listing.drives.is_empty();
+    let set_up = listing.personal().is_some();
     let master = match keys.load(&user_id)? {
         Some(master) => master,
-        None if first_drive => {
-            // Kept before the Drive is made, so a Drive never exists without its key. If
-            // making the Drive fails, the retry finds this key and the account still has
+        None if !set_up => {
+            // Kept before the account is set up, so a Workspace never exists without its
+            // key. If setting up fails, the retry finds this key and the account still has
             // no Drive, so it shows the phrase then.
             let master = MasterKey::generate();
             keys.save(&user_id, &master)?;
@@ -413,25 +557,39 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
         }
         None => {
             return Err(run_recover(
-                "your account already has Drives, and this Mac has no Master Key to open them",
+                "your account is already set up, and this Mac has no Master Key to open it",
             ));
         }
     };
 
-    let unlocked = Unlocked::new(&master, drives);
-    if unlocked.drives.is_empty() && unlocked.unopened > 0 {
-        return Err(run_recover(
-            "the Master Key on this Mac does not open your account's Drives",
-        ));
-    }
+    let unlocked = Unlocked::new(&master, listing);
+    let workspace = match unlocked.personal {
+        Some(ref workspace) => workspace,
+        None if set_up => {
+            return Err(run_recover(
+                "the Master Key on this Mac does not open your account's Drives",
+            ));
+        }
+        None => &set_up_account(directory, &master, &user_id)?,
+    };
     if unlocked.drives.iter().any(|d| d.name == name) {
         return Err(DriveError::NameTaken(name.to_string()).into());
     }
 
     let drive = Drive::generate();
-    let wrapped = master.wrap(&drive.id, &drive.key, name)?;
+    let wrapped = workspace.key.wrap_drive_key(
+        &workspace.at(workspace.generation),
+        &drive.id,
+        &drive.key,
+        name,
+    )?;
     directory
-        .create(&drive.id, &wrapped)
+        .create(&NewDrive {
+            workspace_id: workspace.id.clone(),
+            drive_id: drive.id,
+            generation: workspace.generation,
+            wrapped_key: wrapped,
+        })
         .with_context(|| format!("making Drive {name:?}"))?;
     Ok(Initialized {
         drive: NamedDrive {
@@ -443,27 +601,32 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
     })
 }
 
-/// Puts the Master Key the Recovery Phrase spells on this Mac, once it is shown to open
-/// at least one of the account's Drives. Returns the Drives it opens.
+/// Puts the Master Key the Recovery Phrase spells on this Mac, once it is shown to open the
+/// account's personal Workspace. Returns the Drives it opens.
 ///
 /// # Errors
 ///
 /// Returns [`slashfs_core::Error::RecoveryPhrase`] if the phrase is not a valid Recovery
-/// Phrase, [`DriveError::NothingToRecover`] if the account has no Drives, and
-/// [`DriveError::PhraseOpensNoDrives`] if the phrase opens none of them. Nothing is saved
-/// then.
+/// Phrase, [`DriveError::NothingToRecover`] if the account is not set up, and
+/// [`DriveError::PhraseOpensNoDrives`] if the phrase does not open its personal Workspace.
+/// Nothing is saved then.
 pub fn recover(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
     phrase: &str,
 ) -> Result<DriveList> {
     let master = MasterKey::from_recovery_phrase(phrase)?;
-    let DriveListing { user_id, drives } = directory.list()?;
-    if drives.is_empty() {
+    let listing = directory.list()?;
+    let user_id = listing.user_id.clone();
+    if listing.personal().is_none() {
         return Err(DriveError::NothingToRecover.into());
     }
-    let Unlocked { drives, unopened } = Unlocked::new(&master, drives);
-    if drives.is_empty() {
+    let Unlocked {
+        personal,
+        drives,
+        unopened,
+    } = Unlocked::new(&master, listing);
+    if personal.is_none() {
         return Err(DriveError::PhraseOpensNoDrives.into());
     }
     keys.save(&user_id, &master)?;
@@ -481,7 +644,7 @@ pub fn recovery_phrase(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
 ) -> Result<Option<String>> {
-    let DriveListing { user_id, .. } = directory.list()?;
+    let Listing { user_id, .. } = directory.list()?;
     Ok(keys.load(&user_id)?.map(|master| master.recovery_phrase()))
 }
 
@@ -556,27 +719,29 @@ pub struct DriveList {
 ///
 /// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
-    let DriveListing { user_id, drives } = directory.list()?;
-    let Some(master) = keys.load(&user_id)? else {
+    let listing = directory.list()?;
+    let Some(master) = keys.load(&listing.user_id)? else {
         return Ok(DriveList {
             drives: Vec::new(),
-            unopened: drives.len(),
+            unopened: listing.drives.len(),
         });
     };
-    let Unlocked { drives, unopened } = Unlocked::new(&master, drives);
+    let Unlocked {
+        drives, unopened, ..
+    } = Unlocked::new(&master, listing);
     Ok(DriveList { drives, unopened })
 }
 
 /// The account's Drives that this Mac's Master Key opens.
 fn unlock(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Unlocked> {
-    let DriveListing { user_id, drives } = directory.list()?;
-    let Some(master) = keys.load(&user_id)? else {
-        if drives.is_empty() {
+    let listing = directory.list()?;
+    let Some(master) = keys.load(&listing.user_id)? else {
+        if listing.personal().is_none() {
             bail!("slashfs is not set up yet; run `slashfs init` to make your first Drive");
         }
         return Err(run_recover(
             "this Mac has no Master Key to open your Drives",
         ));
     };
-    Ok(Unlocked::new(&master, drives))
+    Ok(Unlocked::new(&master, listing))
 }
