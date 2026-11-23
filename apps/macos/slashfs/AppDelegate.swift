@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// Whether AppKit waits for `reply(toApplicationShouldTerminate:)`.
     private var repliesLater = false
     /// Exits the app once the upload deadline and the grace after it have passed.
-    private var exitWhenOverdue: DispatchWorkItem?
+    private var overdueExit: DispatchWorkItem?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
@@ -124,9 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// so a busy main thread can't hold it up, and `_exit`, so no exit handler races the
     /// Client's threads: it must be 0.
     private func exitOnceOverdue(after budget: Duration) {
-        exitWhenOverdue?.cancel()
+        overdueExit?.cancel()
         let exit = DispatchWorkItem { _exit(0) }
-        exitWhenOverdue = exit
+        overdueExit = exit
         DispatchQueue.global().asyncAfter(
             deadline: .now() + (budget + Self.exitGrace).timeInterval, execute: exit)
     }

@@ -4,8 +4,11 @@ import Foundation
 /// A logout, restart or shutdown, as loginwindow asks for it with a Quit Apple Event
 /// (SPEC §5.7).
 public enum LogoutRequest: Equatable, Sendable {
+    /// The Mac logs out: `logo` or `rlgo`.
     case logOut
+    /// The Mac restarts: `rrst` or `rest`.
     case restart
+    /// The Mac shuts down: `rsdn` or `shut`.
     case shutDown
 
     /// The request a Quit Apple Event's reason (its `why?` attribute) stands for, or `nil`
