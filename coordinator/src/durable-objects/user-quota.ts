@@ -1,27 +1,33 @@
 /**
- * One user's upload quota (SPEC §4.2, §6): 100 GiB of Pack bytes, counted from the sectors
- * in each Pack's `nodes`. One instance per Clerk user ID, so checking and charging a
- * Commit is atomic without serializing different users.
+ * One user's uploaded bytes (SPEC §4.2, §6), counted from the sectors in each Pack's
+ * `nodes`. One instance per Clerk user ID, so checking and counting a Commit is atomic
+ * without serializing different users.
+ *
+ * Nothing is refused for size: {@link allowsCommit} allows every Commit, and is where a
+ * quota goes if one is added. The class keeps its `UserQuota` name because renaming a
+ * Durable Object class would drop the counts already stored.
  */
 
 import { DurableObject } from "cloudflare:workers";
 
-/** Bytes each user may upload (SPEC §6). */
-export const QUOTA_BYTES = 100n * 1024n ** 3n;
-
 const USED_KEY = "usedBytes";
 
-/** The outcome of a charge: whether it fit, and the user's total afterwards. */
+/** The outcome of a charge: whether it was allowed, and the user's total afterwards. */
 export type Charge = { ok: boolean; usedBytes: bigint };
 
+/**
+ * Whether a user who has uploaded `usedBytes` may upload `bytes` more. There is no quota
+ * (SPEC §6), so it allows every Commit.
+ */
+export function allowsCommit(_usedBytes: bigint, _bytes: bigint): boolean {
+  return true;
+}
+
 export class UserQuota extends DurableObject<CloudflareBindings> {
-  /**
-   * Charges `bytes` if they fit in what is left of the quota. A charge that doesn't fit
-   * changes nothing.
-   */
+  /** Adds `bytes` to the user's count if {@link allowsCommit} allows them. */
   charge(bytes: bigint): Charge {
     const used = this.#used();
-    if (used + bytes > QUOTA_BYTES) {
+    if (!allowsCommit(used, bytes)) {
       return { ok: false, usedBytes: used };
     }
     this.ctx.storage.kv.put(USED_KEY, used + bytes);

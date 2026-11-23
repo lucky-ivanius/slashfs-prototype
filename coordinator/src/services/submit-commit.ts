@@ -1,12 +1,12 @@
 /**
- * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user owns the Drive, charge their
- * quota, send every Pack in one `batchSubmit` from the sponsor wallet, and read each Pack's
+ * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user owns the Drive, count their
+ * uploaded bytes, send every Pack in one `batchSubmit` from the sponsor wallet, and read each Pack's
  * sequence number from the receipt. Moving the Head is a separate call, once the Packs are
  * finalized.
  *
- * The quota is charged before anything is sent and refunded if the node refuses the
+ * The bytes are counted before anything is sent and taken back if the node refuses the
  * transaction or it reverts. A transaction whose send reply was lost, or that was not seen
- * in time, keeps its charge, because it may still land.
+ * in time, stays counted, because it may still land.
  */
 
 import {
@@ -17,7 +17,6 @@ import {
   TransactionReceiptNotFoundError,
 } from "viem";
 
-import { QUOTA_BYTES } from "../durable-objects/user-quota.ts";
 import { flowAddress, publicClient, sponsorAccount } from "../lib/chain.ts";
 import { type CommitRequest, chargedBytes, packSectors } from "../lib/commit-request.ts";
 import { CoordinatorError, errorMessage } from "../lib/errors.ts";
@@ -41,8 +40,6 @@ export type CommitResult = {
   txSeqs: number[];
   /** The user's uploaded bytes after this Commit. */
   usedBytes: number;
-  /** The user's quota. */
-  quotaBytes: number;
 };
 
 const markets = new Map<Address, Promise<Address>>();
@@ -57,14 +54,14 @@ export async function submitCommit(
 
   const bytes = chargedBytes(request);
   const quota = env.USER_QUOTA.getByName(userId);
+  // Never refused today: the check in UserQuota allows every Commit (SPEC §4.2).
   const charge = await quota.charge(bytes);
   if (!charge.ok) {
     throw new CoordinatorError(
       403,
       "quota_exceeded",
-      `this Commit needs ${formatBytes(bytes)}, but only ${formatBytes(QUOTA_BYTES - charge.usedBytes)} ` +
-        `of your ${formatBytes(QUOTA_BYTES)} quota is left`,
-      quotaDetails(charge.usedBytes),
+      `this Commit needs ${formatBytes(bytes)}, more than your account may upload`,
+      { usedBytes: Number(charge.usedBytes) },
     );
   }
 
@@ -118,7 +115,7 @@ export async function submitCommit(
   return {
     txHash: hash,
     txSeqs: indexes.map(Number),
-    ...quotaDetails(charge.usedBytes),
+    usedBytes: Number(charge.usedBytes),
   };
 }
 
@@ -170,10 +167,6 @@ function submissionFailed(what: string, error: unknown, txHash?: Hex): Coordinat
     `${what}: ${errorMessage(error)}`,
     txHash ? { txHash } : {},
   );
-}
-
-function quotaDetails(usedBytes: bigint): { usedBytes: number; quotaBytes: number } {
-  return { usedBytes: Number(usedBytes), quotaBytes: Number(QUOTA_BYTES) };
 }
 
 function formatBytes(bytes: bigint): string {

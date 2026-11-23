@@ -26,8 +26,8 @@ export const SECTOR_BYTES = 256n;
 export const MAX_PACKS_PER_COMMIT = 256;
 
 /**
- * The tallest subtree a node may claim. 2^40 sectors is 256 TiB, far past any quota, so
- * this only keeps the arithmetic and the calldata sane.
+ * The tallest subtree a node may claim. 2^40 sectors is 256 TiB, far past any real Pack,
+ * so this only keeps the arithmetic and the calldata sane.
  */
 const MAX_NODE_HEIGHT = 40;
 
@@ -44,7 +44,7 @@ export type CommitRequest = { driveId: Hex; packs: PackSubmission[] };
  * Validates a request body.
  *
  * It checks shape and bounds only. Whether `length` agrees with `nodes` is the Flow
- * contract's call, and the quota never relies on `length` (see {@link chargedBytes}).
+ * contract's call, and the count of uploaded bytes never relies on `length` (see {@link chargedBytes}).
  *
  * @throws {CoordinatorError} 400 naming the first problem found.
  */
@@ -105,7 +105,7 @@ export function packSectors(pack: PackSubmission): bigint {
 }
 
 /**
- * The bytes a Commit counts against the uploader's quota. It comes from the sectors in
+ * The bytes a Commit adds to the uploader's count of uploaded bytes. It comes from the sectors in
  * `nodes`, which is what the Flow contract charges for, never from the client's `length`.
  */
 export function chargedBytes(request: CommitRequest): bigint {

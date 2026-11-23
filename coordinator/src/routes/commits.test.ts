@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user ID no other test has used, so each test starts with an empty quota. */
+/** A Clerk user ID no other test has used, so each test counts uploaded bytes from zero. */
 function newUser(): string {
   users += 1;
   return `user_test${users}`;
@@ -108,7 +108,7 @@ describe("POST /v1/commits ownership", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: "drive_not_found" });
     expect(chain.sent).toEqual([]);
-    // Bob's quota is untouched: his first Commit to his own Drive is charged from zero.
+    // Bob's count is untouched: his first Commit to his own Drive is charged from zero.
     const own = driveId(0x5000 + users);
     await createDrive(bob, own);
     const charged = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);
@@ -126,21 +126,18 @@ describe("POST /v1/commits ownership", () => {
   });
 });
 
-describe("POST /v1/commits quota", () => {
-  it("charges the sectors in nodes, even when length understates them", async () => {
+describe("POST /v1/commits uploaded bytes", () => {
+  it("counts the sectors in nodes, even when length understates them", async () => {
     const { user, drive } = await newOwner();
 
     // One byte of claimed length, but a node covering 2^20 sectors (256 MiB).
     const response = await commit({ driveId: drive, packs: [pack(1, [20])] }, user);
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      usedBytes: 256 * 1024 * 1024,
-      quotaBytes: 100 * GIB,
-    });
+    expect(await response.json()).toMatchObject({ usedBytes: 256 * 1024 * 1024 });
   });
 
-  it("refuses a Commit that would go over 100 GiB, and sends nothing", async () => {
+  it("lands a Commit that takes an account past 100 GiB, and keeps counting", async () => {
     const { user, drive } = await newOwner();
     // 2^28 sectors is 64 GiB.
     const first = await commit({ driveId: drive, packs: [pack(1, [28])] }, user);
@@ -149,16 +146,12 @@ describe("POST /v1/commits quota", () => {
 
     const second = await commit({ driveId: drive, packs: [pack(1, [28])] }, user);
 
-    expect(second.status).toBe(403);
-    expect(await second.json()).toMatchObject({
-      error: "quota_exceeded",
-      usedBytes: 64 * GIB,
-      quotaBytes: 100 * GIB,
-    });
-    expect(chain.sent).toEqual([]);
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ usedBytes: 128 * GIB });
+    expect(chain.sent).toHaveLength(1);
   });
 
-  it("charges each user separately", async () => {
+  it("counts each user separately", async () => {
     const alice = await newOwner();
     const bob = await newOwner();
     const big = [pack(1, [28])];
@@ -170,7 +163,7 @@ describe("POST /v1/commits quota", () => {
     expect(await response.json()).toMatchObject({ usedBytes: 64 * GIB });
   });
 
-  it("refunds the charge when 0G refuses the transaction", async () => {
+  it("doesn't count a Commit whose transaction 0G refuses", async () => {
     const { user, drive } = await newOwner();
     chain.failNextSend = "insufficient funds for gas * price + value";
 
@@ -182,7 +175,7 @@ describe("POST /v1/commits quota", () => {
     expect(await retried.json()).toMatchObject({ usedBytes: 1024 * 256 });
   });
 
-  it("keeps the charge and still answers when the node took the transaction but its reply was lost", async () => {
+  it("counts once and still answers when the node took the transaction but its reply was lost", async () => {
     const { user, drive } = await newOwner();
     chain.loseNextSendReply = true;
 
@@ -197,7 +190,7 @@ describe("POST /v1/commits quota", () => {
     expect(body.usedBytes).toBe(1024 * 256);
   });
 
-  it("refunds the charge when the transaction reverts", async () => {
+  it("doesn't count a Commit whose transaction reverts", async () => {
     const { user, drive } = await newOwner();
     chain.revert = true;
 

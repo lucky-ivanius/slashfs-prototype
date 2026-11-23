@@ -1,5 +1,5 @@
 /**
- * The Coordinator Worker (SPEC §4.2). It checks sign-in and quota and pays for 0G transactions.
+ * The Coordinator Worker (SPEC §4.2). It checks sign-in, counts uploaded bytes and pays for 0G transactions.
  * It never sees Drive content or unwrapped keys.
  *
  * Layout:
