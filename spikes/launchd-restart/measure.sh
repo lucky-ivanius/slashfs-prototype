@@ -6,11 +6,6 @@
 #   ./measure.sh signal <SIG> <age>    wait until the job has run <age> s, send <SIG>, time the restart
 #   ./measure.sh quit                  send the Quit Apple Event, check for 30 s that nothing restarts
 #   ./measure.sh finder                open the app from Finder, list every copy that runs for 8 s
-#   ./measure.sh pending on|off        set the app's Pending flag (#90)
-#   ./measure.sh fake-logout [reason]  send the app loginwindow's Quit Apple Event (default rlgo),
-#                                      without ending the session
-#   ./measure.sh system-log [minutes]  what launchd and loginwindow logged about the job (default 10)
-#   ./measure.sh wait-log              the app's log from the last stopped request on
 #
 # The app's own log is ~/Library/Logs/slashfs-launchd-spike.log.
 set -euo pipefail
@@ -85,47 +80,8 @@ finder)
 	done
 	echo "after 8 s: job pid $(job_pid), copies: $(copies)"
 	;;
-pending)
-	[[ ${2:-} == (on|off) ]] || { echo "usage: $0 pending on|off"; exit 2; }
-	notifyutil -p $label.pending-$2
-	echo "pending $2"
-	;;
-fake-logout)
-	# The Quit Apple Event as loginwindow sends it. The reason is the `why?` attribute, which
-	# AppleScript can't set, so JXA builds the event. It targets the job's pid: the bundle ID
-	# also matches the copy in build/.
-	pid=$(job_pid)
-	[[ -n $pid ]] || { echo "job not running"; exit 1; }
-	osascript -l JavaScript - ${2:-rlgo} $pid <<-'JXA'
-	ObjC.import('Foundation')
-	function code(s) { return [...s].reduce((n, c) => n * 256 + c.charCodeAt(0), 0) }
-	function run([reason, pid]) {
-	    const quit = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
-	        code('aevt'), code('quit'), $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(Number(pid)), -1, 0)
-	    quit.setAttributeDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithEnumCode(code(reason)), code('why?'))
-	    // 3 is NSAppleEventSendWaitForReply.
-	    const reply = quit.sendEventWithOptionsTimeoutError(3, 10, null)
-	    return 'quit ' + reason + (reply.isNil() ? ' failed' : ' sent')
-	}
-	JXA
-	# AppKit replies the same whether the app cancels or not, so only the process tells.
-	sleep 2
-	if kill -0 $pid 2>/dev/null; then echo "app still running: it stopped the request"; else echo "app exited"; fi
-	;;
-system-log)
-	# One line per entry: multi-line entries (TCC identities) keep only their first line.
-	/usr/bin/log show --style compact --last ${2:-10}m --predicate \
-		"(process == \"launchd\" AND eventMessage CONTAINS \"$label\") OR (process == \"loginwindow\" AND (eventMessage CONTAINS[c] \"LaunchdSpike\" OR eventMessage CONTAINS[c] \"$label\" OR eventMessage CONTAINS[c] \"cancel\" OR eventMessage CONTAINS[c] \"logout\" OR eventMessage CONTAINS[c] \"restart\" OR eventMessage CONTAINS[c] \"shutdown\"))" |
-		grep -E '^[0-9]{4}-' | cut -c1-300
-	;;
-wait-log)
-	log=~/Library/Logs/slashfs-launchd-spike.log
-	line=$(grep -n '=== wait start' $log | tail -1 | cut -d: -f1)
-	[[ -n $line ]] || { echo "no stopped request in $log"; exit 1; }
-	tail -n +$(( line - 2 )) $log
-	;;
 *)
-	sed -n '2,15p' $0
+	sed -n '2,10p' $0
 	exit 2
 	;;
 esac

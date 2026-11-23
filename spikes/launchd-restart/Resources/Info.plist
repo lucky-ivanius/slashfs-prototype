@@ -2,11 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleExecutable</key>
-	<string>LaunchdSpike</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.slashfs.spike.launchd</string>
 	<key>CFBundleName</key>
+	<string>LaunchdSpike</string>
+	<key>CFBundleExecutable</key>
 	<string>LaunchdSpike</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
@@ -18,7 +18,5 @@
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAppleEventsUsageDescription</key>
-	<string>The spike asks to log out, restart or shut down again once nothing is pending.</string>
 </dict>
 </plist>

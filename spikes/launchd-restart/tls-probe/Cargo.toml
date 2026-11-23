@@ -8,10 +8,8 @@ publish = false
 [workspace]
 
 [dependencies]
-# The release and features the Client links today (crates/client): reqwest's `rustls` feature
-# verifies with rustls-platform-verifier, which asks trustd on macOS.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-# The same verifier driven by hand, and rustls with the Mozilla roots built in, for comparison.
+# The versions the Client links today (Cargo.lock): reqwest's `rustls` feature verifies with
+# rustls-platform-verifier, which asks trustd on macOS.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 webpki-root-certs = "1"
