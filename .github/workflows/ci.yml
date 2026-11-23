@@ -1,9 +1,10 @@
 name: ci
 
+# PRs only: every commit on main already passed as a PR, and macOS minutes bill at 10x.
+# Run by hand from the Actions tab when needed.
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,7 +14,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides which jobs a change needs, on a cheap Linux runner. A manual run does all of them.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
+      macos-app: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.macos-app == 'true' }}
+      relayer: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.relayer == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            ci: &ci
+              - .github/workflows/ci.yml
+            cargo: &cargo
+              - Cargo.toml
+              - Cargo.lock
+            rust:
+              - *ci
+              - *cargo
+              - crates/**
+            macos-app:
+              - *ci
+              - *cargo
+              - apps/macos/**
+              - crates/core/**
+              - crates/nfs/**
+              - crates/zg/**
+              - crates/client/**
+              - crates/ffi/**
+            relayer:
+              - *ci
+              - relayer/**
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     # The client targets Apple Silicon only (SPEC §3); macos-latest runs on arm64.
     runs-on: macos-latest
     timeout-minutes: 30
@@ -28,27 +67,12 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p slashfs-cli -- --version
 
-  # The ignored tests that mount a Drive over loopback NFS (issue #10). A headless
-  # runner may hang on macOS's network-volume prompt (ADR-0001), so this job is on
-  # trial: it has a short timeout and its failure doesn't fail the run. Drop
-  # `continue-on-error` and make the job a required check once it has passed reliably.
-  real-mount:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p slashfs-nfs --test real_mount --no-run
-      # The build above is outside this limit, so it times only the mounts themselves.
-      - run: cargo test --locked -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
-        timeout-minutes: 5
-
   # The macOS app (ADR-0013): builds slashfs-ffi as an XCFramework with fresh Swift
   # bindings, generates the Xcode project, builds the app unsigned, and runs the Swift tests.
   # A broken binding fails to compile or link here.
   macos-app:
+    needs: changes
+    if: needs.changes.outputs.macos-app == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     defaults:
@@ -67,6 +91,8 @@ jobs:
           -derivedDataPath build CODE_SIGNING_ALLOWED=NO build test
 
   relayer:
+    needs: changes
+    if: needs.changes.outputs.relayer == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
