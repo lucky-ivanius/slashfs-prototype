@@ -61,6 +61,9 @@ public final class MenuModel {
     @ObservationIgnored let launchSetup: LaunchAtLoginSetup?
     /// The Quit that is running, which logout and a second Quit wait for too.
     @ObservationIgnored var quitTask: Task<Void, Never>?
+    /// What the running Quit leads to: the app quitting, or the Mac logging out, restarting
+    /// or shutting down once it has.
+    @ObservationIgnored var quitReason = LeaveReason.quit
     /// The Drives whose lost changes this run has asked the Client about, by Drive ID.
     @ObservationIgnored var toldLostChanges: Set<String> = []
     /// Counts reads and sign-ins, so a call that a newer one replaced, such as a cancelled

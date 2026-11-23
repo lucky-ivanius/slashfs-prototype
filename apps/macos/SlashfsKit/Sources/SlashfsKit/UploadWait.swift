@@ -1,7 +1,7 @@
 import Foundation
 
 /// Why the app unmounts every Drive and waits until each has uploaded what it had left
-/// (SPEC §5.8). The wait window words itself after it.
+/// (SPEC §5.7, §5.8). The wait window words itself after it.
 public enum LeaveReason: Equatable, Sendable {
     /// The app quits.
     case quit
@@ -9,13 +9,37 @@ public enum LeaveReason: Equatable, Sendable {
     case signOut
     /// This Mac signs out and deletes the Master Key ("Remove This Mac…").
     case removeThisMac
+    /// The app quits, and the Mac then logs out.
+    case logOut
+    /// The app quits, and the Mac then restarts.
+    case restart
+    /// The app quits, and the Mac then shuts down.
+    case shutDown
+
+    /// The reason for quitting before `request` goes on.
+    public init(_ request: LogoutRequest) {
+        self =
+            switch request {
+            case .logOut: .logOut
+            case .restart: .restart
+            case .shutDown: .shutDown
+            }
+    }
+
+    /// Whether the Mac logs out, restarts or shuts down once the app has quit.
+    var endsTheSession: Bool {
+        switch self {
+        case .logOut, .restart, .shutDown: true
+        case .quit, .signOut, .removeThisMac: false
+        }
+    }
 }
 
 /// The wait while every Drive unmounts and uploads what it had left, before the app quits,
-/// signs out or removes this Mac.
+/// signs out or removes this Mac, or before the Mac logs out, restarts or shuts down.
 public struct UploadWait: Equatable, Sendable {
     /// What the app does once the wait is over. Quitting while signing out turns it to
-    /// ``LeaveReason/quit``.
+    /// ``LeaveReason/quit``, and a logout, restart or shutdown turns any wait to itself.
     public internal(set) var reason: LeaveReason
     /// The Drives mounted when the wait began, by Drive ID.
     public let driveIDs: [String]
@@ -65,8 +89,8 @@ extension MenuModel {
 
     /// Unmounts every Drive and waits until each has uploaded what it had left, or until
     /// ``leaveAnyway()`` gives up on it. The wait window shows meanwhile if anything is
-    /// left to upload. Quit, Sign Out and Remove This Mac all wait here. No Drive can mount
-    /// from now on, until the caller says so.
+    /// left to upload. Quit, Sign Out, Remove This Mac and a stopped logout all wait here. No
+    /// Drive can mount from now on, until the caller says so.
     func waitForUploads(_ reason: LeaveReason) async {
         guard let client else { return }
         isUnmountingAll = true
@@ -135,6 +159,9 @@ extension MenuModel {
         case .quit, nil: String(localized: "Uploading before quitting")
         case .signOut: String(localized: "Uploading before signing out")
         case .removeThisMac: String(localized: "Uploading before removing this Mac")
+        case .logOut: String(localized: "Uploading before logging out")
+        case .restart: String(localized: "Uploading before restarting")
+        case .shutDown: String(localized: "Uploading before shutting down")
         }
     }
 
@@ -147,6 +174,12 @@ extension MenuModel {
             String(localized: "slashfs signs you out by itself once every Drive has uploaded its changes.")
         case .removeThisMac:
             String(localized: "slashfs removes this Mac by itself once every Drive has uploaded its changes.")
+        case .logOut:
+            String(localized: "Your Mac logs out once every Drive has uploaded its changes.")
+        case .restart:
+            String(localized: "Your Mac restarts once every Drive has uploaded its changes.")
+        case .shutDown:
+            String(localized: "Your Mac shuts down once every Drive has uploaded its changes.")
         }
     }
 
@@ -164,6 +197,9 @@ extension MenuModel {
         case .quit, nil: String(localized: "Quit Anyway…")
         case .signOut: String(localized: "Sign Out Anyway…")
         case .removeThisMac: String(localized: "Remove Anyway…")
+        case .logOut: String(localized: "Log Out Anyway…")
+        case .restart: String(localized: "Restart Anyway…")
+        case .shutDown: String(localized: "Shut Down Anyway…")
         }
     }
 
@@ -199,6 +235,18 @@ extension MenuModel {
             Warning(
                 title: String(localized: "Remove this Mac without uploading?"), message: lost,
                 confirm: String(localized: "Remove Anyway"), cancel: cancel)
+        case .logOut:
+            Warning(
+                title: String(localized: "Log out without uploading?"), message: lost,
+                confirm: String(localized: "Log Out Anyway"), cancel: cancel)
+        case .restart:
+            Warning(
+                title: String(localized: "Restart without uploading?"), message: lost,
+                confirm: String(localized: "Restart Anyway"), cancel: cancel)
+        case .shutDown:
+            Warning(
+                title: String(localized: "Shut down without uploading?"), message: lost,
+                confirm: String(localized: "Shut Down Anyway"), cancel: cancel)
         }
     }
 
@@ -210,6 +258,9 @@ extension MenuModel {
             case .quit: String(localized: "Quitting once everything is uploaded…")
             case .signOut: String(localized: "Signing out once everything is uploaded…")
             case .removeThisMac: String(localized: "Removing this Mac once everything is uploaded…")
+            case .logOut: String(localized: "Logging out once everything is uploaded…")
+            case .restart: String(localized: "Restarting once everything is uploaded…")
+            case .shutDown: String(localized: "Shutting down once everything is uploaded…")
             }
         return [.button(text, .showUploadWait)]
     }

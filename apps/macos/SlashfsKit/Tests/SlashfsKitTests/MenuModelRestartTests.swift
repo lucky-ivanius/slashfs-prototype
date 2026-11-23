@@ -3,7 +3,7 @@ import SlashfsKit
 import Testing
 
 /// The app starts at login and again after a crash, clears what a crash left behind, tells
-/// what a cut-short quit lost, and gets its Drives through logout (SPEC §5.7).
+/// what a cut-short quit lost, and gets its Drives through a SIGTERM (SPEC §5.7).
 @MainActor
 struct MenuModelRestartTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -81,16 +81,16 @@ struct MenuModelRestartTests {
         #expect(client.startCalls.contains("takeLostPending:work"))
     }
 
-    // MARK: Logout
+    // MARK: SIGTERM
 
-    @Test func loggingOutGivesTheDrivesTheirTimeThenQuitsWithoutAsking() async throws {
+    @Test func aSIGTERMGivesTheDrivesTheirTimeThenQuitsWithoutAsking() async throws {
         let model = model()
         await model.start()
         client.report("work", .writable, pendingBytes: 12_400_000, pending: true)
         try await waitUntil { model.showsBadge }
         client.holdUnmountingAll()
 
-        let quitting = Task { await model.quitForLogout(within: .seconds(45)) }
+        let quitting = Task { await model.quit(within: .seconds(45)) }
         try await waitUntil { client.isUnmountingAll }
 
         #expect(client.deadlines == [45])
@@ -101,7 +101,7 @@ struct MenuModelRestartTests {
         #expect(client.discards == 0, "what is left is kept on record, not discarded")
     }
 
-    @Test func loggingOutWhileAQuitWaitsEndsTheSameWaitByTheDeadline() async throws {
+    @Test func aSIGTERMWhileAQuitWaitsEndsTheSameWaitByTheDeadline() async throws {
         let model = model()
         await model.start()
         client.report("work", .writable, pendingBytes: 5, pending: true)
@@ -110,10 +110,10 @@ struct MenuModelRestartTests {
         let quitting = Task { await model.quit() }
         try await waitUntil { client.isUnmountingAll }
 
-        let loggingOut = Task { await model.quitForLogout(within: .seconds(40)) }
+        let terminating = Task { await model.quit(within: .seconds(40)) }
         try await waitUntil { client.deadlines == [40] }
         client.letUnmountingAllFinish()
-        await loggingOut.value
+        await terminating.value
         await quitting.value
 
         #expect(client.unmountAlls == 1)

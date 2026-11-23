@@ -17,35 +17,41 @@ public struct Notice: Equatable, Sendable, Identifiable {
     }
 }
 
-// MARK: - Starting after a crash, and logout
+// MARK: - Starting after a crash, and quitting by a deadline
 
 extension MenuModel {
-    /// How long the Drives have to upload what they have left at logout, restart or shut
-    /// down, from the moment macOS asks the app to quit (SPEC §5.7). launchd kills the app
-    /// about 52 s after that, which leaves time to let go of the Writer Leases.
-    public static let logoutUploadTime = Duration.seconds(45)
+    /// How long the Drives have to upload what they have left when the app can't wait for
+    /// them (SPEC §5.7): from a SIGTERM, which `launchctl bootout`, `sudo shutdown` and MDM
+    /// send with no Apple Event before it, or from a logout, restart or shutdown that goes on
+    /// because nothing was left to upload. launchd kills the app 50 s after a SIGTERM, which
+    /// leaves time to let go of the Writer Leases.
+    public static let quitDeadline = Duration.seconds(45)
 
-    /// Quits as the Mac logs out, restarts or shuts down (SPEC §5.7). Every Drive unmounts
-    /// and has `budget` to upload what it has left. After that the Client gives up on it
-    /// and keeps a record of it, which the next start tells the user about. Nothing asks
-    /// the user anything. A Quit, Sign Out or Remove This Mac already waiting ends the same
-    /// way, by the same deadline.
-    public func quitForLogout(within budget: Duration) async {
+    /// Quits, giving every Drive `budget` to upload what it has left. After that the Client
+    /// gives up on it and keeps a record of it, which the next start tells the user about.
+    /// A wait already running, a stopped logout's included, ends the same way, by the same
+    /// deadline, and keeps its words.
+    public func quit(within budget: Duration) async {
         client?.giveUpPendingAfter(within: budget.timeInterval)
         await quitting().value
     }
 
-    /// The Quit that is running, started if none is. Quit, logout and Sign Out all wait for
-    /// the same one.
-    func quitting() -> Task<Void, Never> {
+    /// The Quit that is running, started if none is, for `reason`. Quit, logout and Sign Out
+    /// all wait for the same one. A logout, restart or shutdown words the wait after itself,
+    /// even one that Sign Out or another request started, and a Quit after it keeps those
+    /// words, since the Mac still goes on once the app quits.
+    func quitting(_ reason: LeaveReason = .quit) -> Task<Void, Never> {
+        if quitTask == nil || reason.endsTheSession {
+            quitReason = reason
+        }
+        uploadWait?.reason = quitReason
         if let quitTask { return quitTask }
         isQuitting = true
         let task = Task {
             if let leaving = self.leaving {
-                self.uploadWait?.reason = .quit
                 await leaving.value
             } else {
-                await self.waitForUploads(.quit)
+                await self.waitForUploads(self.quitReason)
             }
         }
         quitTask = task
