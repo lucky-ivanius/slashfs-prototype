@@ -134,12 +134,19 @@ calls would hang, then mounts the toggled Drives. Each mount claims its Writer L
 the holder ID the app keeps for the Drive in its Keychain group (ADR-0012), so a restart
 after a crash gets the lease back and mounts writable.
 
-At logout, restart and shut down, loginwindow asks the app to quit, and launchd sends
-SIGTERM 2–3 s later; the app takes either as the same request. It unmounts every Drive,
-even with files open, and gives them 45 s from the first request to upload what they have
-left, without asking anything, then exits; launchd kills it 50 s after the SIGTERM. While a
-Drive uploads as it quits, `~/Library/Application Support/slashfs/` holds a record of how
-much it has left. If the upload fails, runs out of time or the app is killed, the next
-start finds the record and posts a notification such as "Changes to Work weren’t uploaded:
-12.4 MB of changes were lost when slashfs stopped before uploading them." The app writes no
-log file.
+While anything is not yet uploaded, the app shows a Dock icon, since loginwindow asks a menu
+bar-only app to quit too late to stop a logout. At logout, restart and shut down, loginwindow
+asks the app to quit. With nothing left to upload, the app unmounts every Drive and exits at
+once. Otherwise it stops the request, unmounts every Drive, even with files open, and opens
+the wait window, "Uploading before logging out", with no time limit. Once every Drive has
+uploaded its changes, the app quits and the Mac logs out by itself. "Log Out Anyway…" gives up
+on what is left after a warning. macOS shows its own "“slashfs” interrupted logout." alert
+next to the window; its Try Again joins the same wait.
+
+A SIGTERM with no request before it, from `launchctl bootout`, `sudo shutdown` or MDM, can't
+be stopped. The app unmounts every Drive and gives them 45 s from the SIGTERM to upload what
+they have left, then exits; launchd kills it 50 s after the SIGTERM. While a Drive uploads as
+it quits, `~/Library/Application Support/slashfs/` holds a record of how much it has left. If
+the upload fails, runs out of time or the app is killed, the next start finds the record and
+posts a notification such as "Changes to Work weren’t uploaded: 12.4 MB of changes were lost
+when slashfs stopped before uploading them." The app writes no log file.

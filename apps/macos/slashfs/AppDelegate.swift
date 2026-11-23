@@ -6,11 +6,19 @@ import UserNotifications
 ///
 /// - Quit from the menu, or a Quit Apple Event from another app: every Drive uploads what it
 ///   has left first, in the wait window, as ``MenuModel/quit()`` does.
-/// - Logout, restart or shut down: loginwindow sends the Quit Apple Event with that reason,
-///   then launchd sends SIGTERM 2–3 s later and SIGKILL 50 s after that. The app replies
-///   `terminateLater`, treats the SIGTERM as the same request, and gives the Drives 45 s from
-///   the first of them to upload. Nothing waits for the user: the wait window may show, but
-///   the deadline ends the wait.
+/// - Logout, restart or shutdown: loginwindow sends the Quit Apple Event with that reason,
+///   and the model answers it. While anything is not yet uploaded, the app replies
+///   `terminateCancel`, which stops the request, and waits in the wait window with no time
+///   limit. Once the model is done, the app quits, and loginwindow carries on with the
+///   request it stopped. The app never sends it again. With nothing left to upload, the app
+///   replies `terminateLater` and quits once every Drive is unmounted, by the 45 s deadline.
+/// - A SIGTERM, which `launchctl bootout`, `sudo shutdown` and MDM send with no Apple Event
+///   before it: it can't be stopped. The Drives get 45 s from it, and launchd kills the app
+///   50 s after it. What they couldn't upload is on record for the next start to tell.
+///
+/// loginwindow asks a menu bar-only app to quit only after its point of no return, too late
+/// to stop the request. So while anything is not yet uploaded, the app is a regular app,
+/// with a Dock icon (ADR-0013).
 ///
 /// Every one of these exits 0, so launchd doesn't start the app again.
 @MainActor
@@ -18,72 +26,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let model = MenuModel.forThisBuild()
 
     /// How long past the upload deadline the app waits for the Drives to let go of their
-    /// Writer Leases before it exits anyway. launchd kills it about 52 s after the Quit Apple
-    /// Event of a logout.
+    /// Writer Leases before it exits anyway. launchd kills it 50 s after a SIGTERM.
     private static let exitGrace = Duration.seconds(3)
 
     private var sigterm: DispatchSourceSignal?
     /// Whether the model is done quitting, so the app may terminate.
     private var canTerminate = false
-    /// Whether a logout, restart or shut down began, by Apple Event or SIGTERM.
+    /// Whether a logout, restart or shutdown began, by Apple Event or SIGTERM.
     private var isLoggingOut = false
     /// Whether AppKit waits for `reply(toApplicationShouldTerminate:)`.
     private var repliesLater = false
+    /// Exits the app once the upload deadline and the grace after it have passed.
+    private var overdueExit: DispatchWorkItem?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
-        // launchd's SIGTERM, at logout or when the job is stopped, starts the same quit as
-        // the Apple Event, instead of killing the Drives' NFS servers on the spot.
+        // launchd's SIGTERM, from `launchctl bootout`, `sudo shutdown` or MDM, starts a quit by
+        // the deadline, instead of killing the Drives' NFS servers on the spot.
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.logOut(replyingLater: false) }
+            MainActor.assumeIsolated { self?.quitByTheDeadline() }
         }
         source.resume()
         sigterm = source
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // `LSUIElement` starts the app as a menu bar app; from here the model decides.
+        followDockIcon()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if canTerminate { return .terminateNow }
-        if Self.isLogoutQuit(NSAppleEventManager.shared().currentAppleEvent) {
-            logOut(replyingLater: true)
-            return .terminateLater
+        if let request = Self.logoutRequest(in: NSAppleEventManager.shared().currentAppleEvent) {
+            return answer(request)
         }
-        guard !isLoggingOut else { return .terminateCancel }
         // The wait window and the menu stay usable while the Drives upload, as they are
         // outside AppKit's terminateLater wait, so the app quits by itself once the model is
-        // done. A script's Quit sees it cancelled, though the app then quits.
-        Task {
-            await model.quit()
-            finish()
-        }
+        // done. A script's Quit sees it cancelled, though the app then quits. During a
+        // logout's wait, this Quit joins it and keeps its words.
+        quitOnceDone()
         return .terminateCancel
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        // Finder opens the running copy again; the setup window is what it may be missing.
-        if model.onboarding != nil {
+        // A click on the Dock icon, or Finder opening the running copy again: the wait window
+        // or the setup window is what the user may be missing.
+        if model.uploadWait != nil {
+            model.showUploadWait()
+        } else if model.onboarding != nil {
             model.showOnboarding()
         }
         return true
     }
 
-    /// Starts quitting for a logout, restart or shut down, once.
-    private func logOut(replyingLater: Bool) {
-        repliesLater = repliesLater || replyingLater
-        guard !isLoggingOut, !canTerminate else { return }
+    /// Replies to loginwindow's logout, restart or shutdown as the model answers it. Try
+    /// Again in loginwindow's alert sends the request again, and lands here too.
+    private func answer(_ request: LogoutRequest) -> NSApplication.TerminateReply {
         isLoggingOut = true
-        let budget = MenuModel.logoutUploadTime
+        switch model.answer(request) {
+        case .stop:
+            // No deadline: launchd sends no SIGTERM while the request is stopped.
+            quitOnceDone()
+            return .terminateCancel
+        case .goOn:
+            repliesLater = true
+            exitOnceOverdue(after: MenuModel.quitDeadline)
+            quitOnceDone()
+            return .terminateLater
+        }
+    }
+
+    /// Quits by the deadline, on a SIGTERM, joining any wait already running.
+    private func quitByTheDeadline() {
+        guard !canTerminate else { return }
+        isLoggingOut = true
+        let budget = MenuModel.quitDeadline
+        exitOnceOverdue(after: budget)
         Task {
-            await model.quitForLogout(within: budget)
+            await model.quit(within: budget)
             finish()
         }
-        // Letting go of the Writer Leases waits for a Coordinator that may not answer; the
-        // leases expire by themselves. Off the main queue, so a busy main thread can't hold
-        // it up, and `_exit`, so no exit handler races the Client's threads: it must be 0.
-        DispatchQueue.global().asyncAfter(deadline: .now() + (budget + Self.exitGrace).timeInterval) {
-            _exit(0)
+    }
+
+    /// Terminates once the model's Quit is over, joining it if it runs already.
+    private func quitOnceDone() {
+        Task {
+            await model.quit()
+            finish()
         }
+    }
+
+    /// Exits 0 once `budget` and the grace after it have passed from now, replacing an earlier
+    /// exit, if the app hasn't quit by then. Letting go of the Writer Leases waits for a
+    /// Coordinator that may not answer; the leases expire by themselves. Off the main queue,
+    /// so a busy main thread can't hold it up, and `_exit`, so no exit handler races the
+    /// Client's threads: it must be 0.
+    private func exitOnceOverdue(after budget: Duration) {
+        overdueExit?.cancel()
+        let exit = DispatchWorkItem { _exit(0) }
+        overdueExit = exit
+        DispatchQueue.global().asyncAfter(
+            deadline: .now() + (budget + Self.exitGrace).timeInterval, execute: exit)
     }
 
     /// Terminates once the model is done quitting.
@@ -103,18 +148,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if repliesLater {
             NSApplication.shared.reply(toApplicationShouldTerminate: true)
         } else {
+            // After a stopped request, loginwindow carries on with it once the app has quit.
             NSApplication.shared.terminate(nil)
         }
     }
 
-    /// Whether `event` is the Quit Apple Event loginwindow sends at logout, restart or shut
-    /// down.
-    private static func isLogoutQuit(_ event: NSAppleEventDescriptor?) -> Bool {
+    /// Shows the Dock icon while the model needs it, and hides it once it doesn't. Switching
+    /// leaves the app where it is: it doesn't come to the front.
+    private func followDockIcon() {
+        let needsDockIcon = withObservationTracking {
+            model.needsDockIcon
+        } onChange: {
+            // The app delegate lives as long as the app.
+            Task { @MainActor in self.followDockIcon() }
+        }
+        let policy: NSApplication.ActivationPolicy = needsDockIcon ? .regular : .accessory
+        guard NSApplication.shared.activationPolicy() != policy else { return }
+        NSApplication.shared.setActivationPolicy(policy)
+    }
+
+    /// The logout, restart or shutdown that `event` asks for, if it is loginwindow's Quit
+    /// Apple Event for one.
+    private static func logoutRequest(in event: NSAppleEventDescriptor?) -> LogoutRequest? {
         guard let reason = event?.attributeDescriptor(forKeyword: fourCharCode("why?"))?.enumCodeValue
-        else { return false }
-        // kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog,
-        // kAEShutDown.
-        return ["logo", "rlgo", "rrst", "rest", "rsdn", "shut"].map(fourCharCode).contains(reason)
+        else { return nil }
+        return LogoutRequest(reason: reason)
     }
 
     private static func fourCharCode(_ code: String) -> OSType {

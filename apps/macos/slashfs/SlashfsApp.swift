@@ -15,9 +15,9 @@ enum Main {
 
 /// The slashfs menu bar app. It runs the Client in its own process, through slashfs-ffi
 /// (ADR-0013). Besides the menu it has its windows: setting slashfs up, which opens at a
-/// launch that needs it, "New Drive…", the wait for uploads before Quit, Sign Out or
-/// Remove This Mac, and Settings. The app delegate owns the model, and gets it through
-/// Quit and logout.
+/// launch that needs it, "New Drive…", the wait for uploads before Quit, Sign Out, Remove
+/// This Mac, logout, restart or shutdown, and Settings. The app delegate owns the model, gets
+/// it through Quit and logout, and shows a Dock icon while anything is not yet uploaded.
 struct SlashfsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
