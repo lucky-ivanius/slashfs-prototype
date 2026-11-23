@@ -437,11 +437,9 @@ struct Unlocked {
 impl Unlocked {
     fn new(master: &MasterKey, listing: Listing) -> Self {
         let personal = listing.personal().and_then(|w| {
-            let at = KeyBinding {
-                workspace_id: &w.workspace_id,
-                generation: w.generation,
-            };
-            let key = master.unwrap_workspace_key(&at, &w.wrapped_key).ok()?;
+            let key = master
+                .unwrap_workspace_key(&w.workspace_id, &w.wrapped_key)
+                .ok()?;
             Some(OpenWorkspace {
                 id: w.workspace_id.clone(),
                 generation: w.generation,
@@ -507,7 +505,7 @@ fn set_up_account(
     master: &MasterKey,
     user_id: &str,
 ) -> Result<OpenWorkspace> {
-    let public_key = master.account_key_pair().public_key();
+    let public_key = master.account_public_key();
     if let Err(e) = directory.set_account_key(&public_key) {
         if let Some(CoordinatorError::AccountKeyExists(_)) = e.downcast_ref() {
             return Err(run_recover(
@@ -521,7 +519,7 @@ fn set_up_account(
         generation: FIRST_GENERATION,
         key: WorkspaceKey::generate(),
     };
-    let wrapped = master.wrap_workspace_key(&workspace.at(workspace.generation), &workspace.key)?;
+    let wrapped = master.wrap_workspace_key(&workspace.id, &workspace.key)?;
     directory
         .create_personal_workspace(&wrapped)
         .context("setting up your personal Workspace")?;
@@ -545,15 +543,15 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
     let user_id = listing.user_id.clone();
     let first_drive = listing.drives.is_empty();
     let set_up = listing.personal().is_some();
-    let master = match keys.load(&user_id)? {
-        Some(master) => master,
+    let (master, made_here) = match keys.load(&user_id)? {
+        Some(master) => (master, false),
         None if !set_up => {
             // Kept before the account is set up, so a Workspace never exists without its
             // key. If setting up fails, the retry finds this key and the account still has
             // no Drive, so it shows the phrase then.
             let master = MasterKey::generate();
             keys.save(&user_id, &master)?;
-            master
+            (master, true)
         }
         None => {
             return Err(run_recover(
@@ -563,6 +561,7 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
     };
 
     let unlocked = Unlocked::new(&master, listing);
+    let set_up_here;
     let workspace = match unlocked.personal {
         Some(ref workspace) => workspace,
         None if set_up => {
@@ -570,7 +569,19 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
                 "the Master Key on this Mac does not open your account's Drives",
             ));
         }
-        None => &set_up_account(directory, &master, &user_id)?,
+        None => {
+            set_up_here = match set_up_account(directory, &master, &user_id) {
+                Ok(workspace) => workspace,
+                Err(e) => {
+                    if made_here && e.downcast_ref::<DriveError>().is_some() {
+                        // Another Mac's Master Key won, so the one made here opens nothing.
+                        keys.delete(&user_id)?;
+                    }
+                    return Err(e);
+                }
+            };
+            &set_up_here
+        }
     };
     if unlocked.drives.iter().any(|d| d.name == name) {
         return Err(DriveError::NameTaken(name.to_string()).into());

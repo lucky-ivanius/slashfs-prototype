@@ -7,7 +7,7 @@
  * { "publicKey": "0x<32 bytes>" }
  * ```
  *
- * A personal Workspace is set up with its Workspace Key wrapped under the owner's Master Key.
+ * A personal Workspace is set up with its Workspace Key wrapped under the account's Master Key.
  * The Coordinator can't open it and never tries:
  *
  * ```json
@@ -20,7 +20,7 @@ import type { Hex } from "viem";
 import { badRequest, isBytes32, isObject, parseWrappedKey } from "./validate.ts";
 
 /**
- * A Workspace ID: the owner's Clerk user ID for a personal Workspace, and a Clerk
+ * A Workspace ID: the account's Clerk user ID for a personal Workspace, and a Clerk
  * Organization ID for a shared one. Clerk's IDs are a prefix, `_` and base62.
  */
 const WORKSPACE_ID = /^[A-Za-z0-9_]{1,64}$/;

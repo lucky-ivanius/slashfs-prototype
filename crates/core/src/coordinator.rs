@@ -121,13 +121,13 @@ pub struct DriveListing {
 /// A Workspace as the Coordinator keeps it for its Members (ADR-0016).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
-    /// The Workspace ID: the owner's Clerk user ID for a personal Workspace.
+    /// The Workspace ID: the account's Clerk user ID for a personal Workspace.
     pub workspace_id: String,
     /// Whether it is the user's personal Workspace.
     pub personal: bool,
     /// The current Drive Key Generation, from 1.
     pub generation: u32,
-    /// The Workspace Key, wrapped under the owner's Master Key.
+    /// The Workspace Key, wrapped under the account's Master Key.
     pub wrapped_key: Vec<u8>,
 }
 

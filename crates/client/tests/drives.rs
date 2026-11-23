@@ -50,7 +50,7 @@ const PERSONAL: KeyBinding<'static> = KeyBinding {
 fn workspace_key(directory: &FakeDirectory, master: &MasterKey) -> WorkspaceKey {
     let workspaces = directory.workspaces();
     master
-        .unwrap_workspace_key(&PERSONAL, &workspaces[0].wrapped_key)
+        .unwrap_workspace_key(TEST_USER, &workspaces[0].wrapped_key)
         .expect("the Master Key opens the personal Workspace")
 }
 
@@ -61,10 +61,7 @@ fn a_new_account_gets_its_key_pair_a_personal_workspace_and_a_first_drive_in_it(
     let made = init(&directory, &keys, "Drive").unwrap();
 
     let master = MasterKey::from_bytes(stored(&keys).unwrap());
-    assert_eq!(
-        directory.account_key(),
-        Some(master.account_key_pair().public_key())
-    );
+    assert_eq!(directory.account_key(), Some(master.account_public_key()));
     let workspaces = directory.workspaces();
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].workspace_id, TEST_USER);
@@ -109,15 +106,20 @@ fn a_mac_that_sets_up_an_account_another_mac_set_up_first_is_told_to_recover() {
     // Two Macs set up a new account at once, each with a Master Key of its own. The other
     // Mac's public key reached the Coordinator first.
     let directory = FakeDirectory::default();
-    let other = MasterKey::generate().account_key_pair().public_key();
+    let other = MasterKey::generate().account_public_key();
     directory.set_account_key(&other).unwrap();
 
-    let error = drive_error(init(&directory, &new_mac(), "Drive"));
+    let keys = new_mac();
+
+    let error = drive_error(init(&directory, &keys, "Drive"));
 
     assert!(
         matches!(error, DriveError::NeedsRecoveryPhrase { .. }),
         "{error:?}"
     );
+    // The Master Key it made opens nothing, so it isn't kept, or shown as a Recovery Phrase.
+    assert_eq!(stored(&keys), None);
+    assert_eq!(recovery_phrase(&directory, &keys).unwrap(), None);
     assert_eq!(directory.account_key(), Some(other));
     assert!(directory.workspaces().is_empty());
     assert!(directory.drives().is_empty());
@@ -178,13 +180,9 @@ fn a_second_account_on_the_same_mac_gets_its_own_master_key_and_phrase() {
     assert_ne!(bobs, alices);
     let bobs_workspace = &bob.workspaces()[0];
     let alices_key = MasterKey::from_recovery_phrase(&alices).unwrap();
-    let at = KeyBinding {
-        workspace_id: "user_bob",
-        generation: 1,
-    };
     assert!(
         alices_key
-            .unwrap_workspace_key(&at, &bobs_workspace.wrapped_key)
+            .unwrap_workspace_key("user_bob", &bobs_workspace.wrapped_key)
             .is_err()
     );
     assert_eq!(

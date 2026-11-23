@@ -49,7 +49,8 @@ export async function submitCommit(
   userId: string,
   request: CommitRequest,
 ): Promise<CommitResult> {
-  // Only the Members of a Drive's Workspace may add to it, so nobody else's Packs carry its tag.
+  // Only the Members of a Drive's Workspace may add to it, so nobody else's Packs carry its
+  // tag.
   await getDrive(env, userId, request.driveId);
 
   const bytes = chargedBytes(request);

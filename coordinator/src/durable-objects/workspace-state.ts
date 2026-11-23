@@ -1,8 +1,8 @@
 /**
  * One Workspace's state (SPEC §4.2, ADR-0016): its Workspace Key, as the Coordinator can't
  * open it, its Drive Key Generation, and the IDs of its Drives. One instance per Workspace
- * ID. A personal Workspace's ID is its owner's Clerk user ID, and its Workspace Key is
- * wrapped under the owner's Master Key.
+ * ID. A personal Workspace's ID is its account's Clerk user ID, and its Workspace Key is
+ * wrapped under that account's Master Key.
  *
  * Each Drive's own state lives in its {@link DriveState}, which records the Workspace it
  * belongs to and is the one to ask. The list here only says where to look: an ID can outlive
@@ -25,7 +25,7 @@ export type WorkspaceRecord = {
   personal: boolean;
   /** The current Drive Key Generation, from 1. */
   generation: number;
-  /** The Workspace Key, wrapped under the owner's Master Key. */
+  /** The Workspace Key, wrapped under the account's Master Key. */
   wrappedKey: Hex;
 };
 
@@ -51,12 +51,12 @@ const KEY = "workspace";
 const DRIVE_PREFIX = "drive:";
 
 export class WorkspaceState extends DurableObject<CloudflareBindings> {
-  /** Sets up the personal Workspace of `owner`, whose ID this instance is named by. */
-  createPersonal(owner: string, wrappedKey: Hex): CreateWorkspaceResult {
+  /** Sets up the personal Workspace of `userId`, whose ID this instance is named by. */
+  createPersonal(userId: string, wrappedKey: Hex): CreateWorkspaceResult {
     const stored = this.get();
     if (stored === null) {
       const workspace: WorkspaceRecord = {
-        workspaceId: owner,
+        workspaceId: userId,
         personal: true,
         generation: FIRST_GENERATION,
         wrappedKey,

@@ -26,7 +26,7 @@ export async function setPublicKey(
     throw new CoordinatorError(
       409,
       "account_key_exists",
-      "your account was set up with another Master Key; enter its Recovery Phrase instead",
+      "your account was set up with another Master Key; nothing was changed",
     );
   }
   return { userId, publicKey };

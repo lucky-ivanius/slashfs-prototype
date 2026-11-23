@@ -50,6 +50,10 @@ export async function listWorkspaces(
   return workspaces.filter((workspace) => workspace !== null);
 }
 
+/**
+ * The refusal for a Workspace the caller can't reach or that isn't set up. Both read the same,
+ * so nobody learns about Workspaces that aren't theirs.
+ */
 export function workspaceNotFound(workspaceId: string): CoordinatorError {
   return new CoordinatorError(
     404,
