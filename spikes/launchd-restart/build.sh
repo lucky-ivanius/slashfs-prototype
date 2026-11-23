@@ -14,7 +14,8 @@ cargo build --release --quiet --manifest-path tls-probe/Cargo.toml
 cp tls-probe/target/release/tls-probe "$app/Contents/MacOS/tls-probe"
 codesign --force --sign - --options runtime "$app/Contents/MacOS/tls-probe"
 cp Resources/com.slashfs.spike.launchd.plist "$app/Contents/Library/LaunchAgents/"
-codesign --force --sign - --options runtime --identifier com.slashfs.spike.launchd "$app"
+codesign --force --sign - --options runtime --identifier com.slashfs.spike.launchd \
+	--entitlements Resources/LaunchdSpike.entitlements "$app"
 
 mkdir -p ~/Applications
 install=${SPIKE_APP:-$HOME/Applications/LaunchdSpike.app}

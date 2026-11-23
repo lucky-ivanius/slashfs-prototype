@@ -13,3 +13,6 @@ publish = false
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 webpki-root-certs = "1"
+# The Client's own HTTP stack: reqwest 0.13 with the `rustls` feature, which pulls in
+# rustls-platform-verifier and aws-lc-rs (crates/client/Cargo.toml on main).
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }

@@ -16,6 +16,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>The spike sends the logout, restart or shut down it stopped back to loginwindow.</string>
 	<key>LSUIElement</key>
 	<true/>
 </dict>

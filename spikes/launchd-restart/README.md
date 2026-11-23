@@ -1,4 +1,4 @@
-# Spike: launchd keeps the menu bar app running (issue #54)
+# Spike: launchd keeps the menu bar app running (issue #54), and stopping the logout (issue #90)
 
 Throwaway code. It answers the open risk in
 [ADR-0013](../../docs/adr/0013-macos-app-runs-the-client-in-process.md): can an
@@ -21,18 +21,19 @@ Quit, keep a Finder-opened copy from running twice, and get the app through logo
 
 | File | Purpose |
 | :-- | :-- |
-| `Sources/main.swift` | The app. Logs every start, signal, quit Apple Event (with its reason and sender) and workspace notification to `~/Library/Logs/slashfs-launchd-spike.log`. A copy not started by launchd, with the job enabled, runs `launchctl kickstart` and exits 0. |
-| `Resources/` | `Info.plist` and the launchd plist. |
+| `Sources/main.swift` | The app. Logs every start, signal, quit Apple Event (with its reason and sender) and workspace notification to `~/Library/Logs/slashfs-stop-logout-spike.log` (#54's runs: `slashfs-launchd-spike.log`). A copy not started by launchd, with the job enabled, runs `launchctl kickstart` and exits 0. For #90 it can stop a logout, restart or shut down; see [Stopping the logout](#stopping-the-logout-issue-90). |
+| `Resources/` | `Info.plist`, the entitlements (sending Apple Events under the hardened runtime) and the launchd plist. |
 | `build.sh` | Builds, signs ad hoc and installs at `$SPIKE_APP` (default `~/Applications/LaunchdSpike.app`). |
-| `measure.sh` | Registers the job, sends signals and times the restart, sends Quit, opens the app from Finder, and reads the menu bar icon through Accessibility. |
+| `measure.sh` | Registers the job (`reregister` after a rebuild), sends signals and times the restart, sends Quit, opens the app from Finder, reads the menu bar icon through Accessibility, and sets the #90 options (`pending`, `dock`, `mark`). |
 
 Run it: `./build.sh && ./measure.sh register`, then `./measure.sh signal KILL 15`,
 `./measure.sh quit`, `./measure.sh finder` and so on. `SIGUSR1` makes the app `exit(1)`;
 `SIGUSR2` makes it `abort()`.
 
-`tls-probe/` is a small Rust binary bundled in the app. It makes one HTTPS request with
-rustls and `rustls-platform-verifier` (what the Client's `reqwest` uses today), and one with
-rustls and the Mozilla roots built in (`webpki-root-certs`).
+`tls-probe/` is a small Rust binary bundled in the app. It makes one HTTPS request with each of:
+reqwest 0.13 with its `rustls` feature, as the Client builds it (#90); rustls with
+`rustls-platform-verifier`, which that feature uses; and rustls with the Mozilla roots built in
+(`webpki-root-certs`).
 
 ## Verdict
 
@@ -126,3 +127,56 @@ fix it, nor did a new install path on its own. Two things did: running `lsregist
 new bundle and opening it once, or registering while the new copy was running. A Sparkle
 update replaces the binary in the same way. This Mac has no Developer ID identity, so whether
 a Developer ID build, matched by team ID and not by hash, avoids this is untested.
+
+## Stopping the logout (issue #90)
+
+The question: when the app answers loginwindow's Quit Apple Event with `.terminateCancel`, does
+the session stay whole long enough to upload through `rustls-platform-verifier`? The verdict
+table is in #90.
+
+### What the app does
+
+With `Pending` on, a Quit Apple Event with any of the six reasons (`logo`, `rlgo`, `rrst`,
+`rest`, `rsdn`, `shut`) gets `.terminateCancel`, and the app opens a wait window ("Uploading
+before logging out" / "…restarting" / "…shutting down"). From the cancel on it logs, with `t+`
+counted from the cancel:
+
+- `alive` every 1 s from a background queue, and `main ok` when the main queue runs the same tick.
+- `probe` every 5 s from t+0 to t+60: URLSession, and `tls-probe` (`reqwest`, `platform`,
+  `bundled`).
+- `signal SIGTERM`, which the app ignores during the wait, so the last `alive` line bounds
+  launchd's SIGKILL.
+- `windows`: the on-screen windows of other processes at t+0.5, 2, 5 and 15 s (owner and layer;
+  titles need Screen Recording permission).
+- At t+60 (`ResendAfterSeconds`), `resend`: it sends the same Apple Event (class `aevt`, the
+  reason as event ID) to the quit's sender, loginwindow, and logs the Automation (TCC) status
+  from `AEDeterminePermissionToAutomateTarget` before and after. From then on every quit and
+  SIGTERM ends the app with exit 0. The window's "Send It Again Now" does the same at once.
+
+With `Pending` off, every quit terminates at once, as the real app does with nothing Pending.
+`DockIconWhilePending` makes the app a regular app with a Dock icon while `Pending` is on, for
+a second set of runs if loginwindow ignores a menu bar app's cancel.
+
+### Running it
+
+```sh
+cd spikes/launchd-restart
+./build.sh && ./measure.sh reregister   # after every rebuild
+./measure.sh pending on
+```
+
+Then, for each run:
+
+1. Save your work. loginwindow asks every app to quit, and the apps that quit before the spike
+   cancels stay quit.
+2. `./measure.sh mark "logout 1"` (or `restart 2`, `shut down 3`).
+3. Apple menu > Log Out / Restart / Shut Down, and confirm.
+4. Note what macOS shows, and whether a prompt asks to let LaunchdSpike control loginwindow.
+5. Wait for the wait window to send the request again at t+60 (about a minute).
+6. Log in again (power on first after a shut down). The job starts with `Pending` still on.
+
+`./measure.sh pending off` when done. The log is `~/Library/Logs/slashfs-stop-logout-spike.log`.
+
+### Results
+
+Not run yet.

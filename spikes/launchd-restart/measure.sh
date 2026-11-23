@@ -2,18 +2,24 @@
 # Measures how launchd treats LaunchdSpike.app's agent job. Run ./build.sh first.
 #
 #   ./measure.sh register | unregister | status
+#   ./measure.sh reregister            after ./build.sh: register the new build while a copy runs
 #   ./measure.sh icon                  menu bar icon of the running job, through Accessibility
 #   ./measure.sh signal <SIG> <age>    wait until the job has run <age> s, send <SIG>, time the restart
 #   ./measure.sh quit                  send the Quit Apple Event, check for 30 s that nothing restarts
 #   ./measure.sh finder                open the app from Finder, list every copy that runs for 8 s
+#   ./measure.sh pending on|off        whether the app stops a logout, restart or shut down (#90)
+#   ./measure.sh dock on|off           whether the app shows a Dock icon while Pending is on
+#   ./measure.sh mark <text>           write a marker line, such as "logout 1", into the log
+#   ./measure.sh log                   follow the log
 #
-# The app's own log is ~/Library/Logs/slashfs-launchd-spike.log.
+# The app's own log is ~/Library/Logs/slashfs-stop-logout-spike.log.
 set -euo pipefail
 cd "${0:A:h}"
 
 label=com.slashfs.spike.launchd
 target=gui/$(id -u)/$label
 app=${SPIKE_APP:-$HOME/Applications/LaunchdSpike.app}
+logfile=~/Library/Logs/slashfs-stop-logout-spike.log
 exe=$app/Contents/MacOS/LaunchdSpike
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time' }
@@ -37,6 +43,43 @@ icon() {
 
 case ${1:-} in
 register | unregister | status) $exe --$1 ;;
+reregister)
+	# A rebuilt ad hoc bundle has a new cdhash, and launchd refuses to start the job (Launch
+	# Constraint Violation, exit 78). Registering while the new copy runs fixes it, though not
+	# every time, so this tries up to 3 times. The Finder copy keeps running until the job does.
+	for attempt in 1 2 3; do
+		$exe --unregister
+		sleep 2
+		open $app
+		sleep 5
+		finder=$(copies)
+		$exe --register
+		pid=$(wait_for_pid "" 15)
+		sleep 3
+		for p in ${=finder}; do kill -TERM $p 2>/dev/null; done
+		if [[ -n $pid ]] && kill -0 $pid 2>/dev/null; then
+			echo "attempt $attempt: job running as pid $pid"
+			exit 0
+		fi
+		echo "attempt $attempt: job not running (last exit: $(last_exit))"
+		sleep 10
+	done
+	exit 1
+	;;
+pending | dock)
+	key=${${1/pending/Pending}/dock/DockIconWhilePending}
+	case ${2:-} in
+	on) defaults write $label $key -bool YES ;;
+	off) defaults write $label $key -bool NO ;;
+	*) echo "usage: $0 $1 on|off"; exit 2 ;;
+	esac
+	echo "$key = $(defaults read $label $key)"
+	;;
+mark)
+	shift
+	print -r -- "$(date +%Y-%m-%dT%H:%M:%S.000%z) MARK $*" >> $logfile
+	;;
+log) tail -n 40 -f $logfile ;;
 icon) echo "pid $(job_pid): $(icon)" ;;
 signal)
 	sig=$2 age=$3
@@ -81,7 +124,7 @@ finder)
 	echo "after 8 s: job pid $(job_pid), copies: $(copies)"
 	;;
 *)
-	sed -n '2,10p' $0
+	sed -n '2,14p' $0
 	exit 2
 	;;
 esac
