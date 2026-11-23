@@ -249,3 +249,16 @@ quit`). **The logout went on by itself.**
 
 So the real app needs no resend after a logout: once nothing is Pending, it quits, and the
 stopped logout carries on. The apps after it in loginwindow's list are asked only then.
+
+#### Restart 1: regular app, quits by itself, 2026-11-23 23:38
+
+The same as logout 3, with `rest`. **The restart stopped, and went on by itself once the app
+quit.**
+
+| t+ (cancel at 23:38:08.758) | |
+| :-- | :-- |
+| 0.0 | `rest` from loginwindow, which asked LaunchdSpike after T3 Code; `terminateCancel`. Alert: **"“LaunchdSpike” interrupted restart." / "To continue restarting, quit “LaunchdSpike”."** |
+| 0.0 to 60.0 | All 13 rounds of checks succeed: URLSession, `reqwest`, `platform`, `bundled`. |
+| 45.0 | loginwindow's 45 s timer: "Application failed to quit", ignored as the alert is open. No signal. |
+| 60.1 | The app quits by itself. 4 ms later loginwindow goes on: `AllGUIAppsQuit` at +0.1 s, `PointOfNoReturn` at +0.2 s, and the Mac restarts. |
+| after | The job started again at the next login, 23:40:15. |
