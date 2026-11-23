@@ -1,4 +1,5 @@
 /target
+/.build
 .DS_Store
 
 # Secrets stay out of git. Local Worker secrets live in relayer/.dev.vars (see
