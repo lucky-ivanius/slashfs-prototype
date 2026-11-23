@@ -18,7 +18,7 @@ import type {
   LeaseHolder,
   MoveHeadRequest,
 } from "../lib/drive-request.ts";
-import { RelayerError } from "../lib/errors.ts";
+import { CoordinatorError } from "../lib/errors.ts";
 
 /** What creating a Drive did: `created` is false when a retry found it already made. */
 export type Created = { created: boolean; drive: DriveRecord };
@@ -33,7 +33,7 @@ export async function createDrive(
   // it fails below, the stray ID is skipped when listing.
   const drives = env.USER_DRIVES.getByName(userId);
   if (!(await drives.add(request.driveId))) {
-    throw new RelayerError(
+    throw new CoordinatorError(
       403,
       "too_many_drives",
       `you already have ${MAX_DRIVES_PER_USER} Drives, the most one account may have`,
@@ -49,7 +49,7 @@ export async function createDrive(
       // Listed above for nothing: the Drive is someone else's.
       await drives.remove(request.driveId);
     }
-    throw new RelayerError(409, "drive_exists", `a Drive with ID ${request.driveId} exists`);
+    throw new CoordinatorError(409, "drive_exists", `a Drive with ID ${request.driveId} exists`);
   }
   return { created: result.outcome === "created", drive: result.drive };
 }
@@ -64,7 +64,7 @@ export async function listDrives(env: CloudflareBindings, userId: string): Promi
 /**
  * The Drive `driveId`, if `userId` owns it.
  *
- * @throws {RelayerError} 404 if it doesn't exist or another user owns it.
+ * @throws {CoordinatorError} 404 if it doesn't exist or another user owns it.
  */
 export async function getDrive(
   env: CloudflareBindings,
@@ -81,7 +81,7 @@ export async function getDrive(
 /**
  * Moves the Head of `driveId` by compare-and-swap, for the device holding its Writer Lease.
  *
- * @throws {RelayerError} 404 if `userId` owns no such Drive; 409 `not_lease_holder` if the
+ * @throws {CoordinatorError} 404 if `userId` owns no such Drive; 409 `not_lease_holder` if the
  *   request's holder does not hold the Writer Lease; 409 `head_moved`, with the current
  *   Head, if the Head is no longer the one the request expected.
  */
@@ -96,14 +96,14 @@ export async function moveHead(
     case "moved":
       return result.head;
     case "conflict":
-      throw new RelayerError(
+      throw new CoordinatorError(
         409,
         "head_moved",
         "the Drive's Head moved since this Commit started; nothing was changed",
         { head: result.head },
       );
     case "not_holder":
-      throw new RelayerError(
+      throw new CoordinatorError(
         409,
         "not_lease_holder",
         "this device does not hold the Drive's Writer Lease, so it can't move the Head; " +
@@ -132,7 +132,7 @@ export type LeaseAnswer = {
 /**
  * Claims or renews the Writer Lease of `driveId`, or asks for a take-over.
  *
- * @throws {RelayerError} 404 if `userId` owns no such Drive.
+ * @throws {CoordinatorError} 404 if `userId` owns no such Drive.
  */
 export async function claimLease(
   env: CloudflareBindings,
@@ -155,7 +155,7 @@ export async function claimLease(
 /**
  * Lets go of the Writer Lease of `driveId`, if `holder` holds it.
  *
- * @throws {RelayerError} 404 if `userId` owns no such Drive.
+ * @throws {CoordinatorError} 404 if `userId` owns no such Drive.
  */
 export async function releaseLease(
   env: CloudflareBindings,
@@ -170,6 +170,10 @@ export async function releaseLease(
   return outcome;
 }
 
-function driveNotFound(driveId: Hex): RelayerError {
-  return new RelayerError(404, "drive_not_found", `your account has no Drive with ID ${driveId}`);
+function driveNotFound(driveId: Hex): CoordinatorError {
+  return new CoordinatorError(
+    404,
+    "drive_not_found",
+    `your account has no Drive with ID ${driveId}`,
+  );
 }

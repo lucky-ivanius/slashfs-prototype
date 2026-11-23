@@ -84,13 +84,13 @@ struct MenuModelDrivesTests {
     }
 
     @Test func drivesThatCantBeListedSayWhy() async {
-        client.failListingDrives(with: .Failed(detail: "the Relayer is down"))
+        client.failListingDrives(with: .Failed(detail: "the Coordinator is down"))
 
         let model = await started()
 
         #expect(
             model.menu.contains(.label("slashfs couldn't list your Drives"))
-                && model.menu.contains(.label("the Relayer is down")))
+                && model.menu.contains(.label("the Coordinator is down")))
     }
 
     // MARK: Toggles
@@ -385,13 +385,13 @@ struct MenuModelDrivesTests {
 
         client.report(
             "work", .readOnly(reason: .heldElsewhere), headAsOf: Self.tenThirtyOne,
-            takeOverFailure: "the Relayer is down")
+            takeOverFailure: "the Coordinator is down")
         try await waitUntil { submenu("Work", in: model)?.1.first == .label("Couldn't make writable here") }
 
         #expect(submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing")
         #expect(
             submenu("Work", in: model)?.1.prefix(2) == [
-                .label("Couldn't make writable here"), .label("the Relayer is down"),
+                .label("Couldn't make writable here"), .label("the Coordinator is down"),
             ])
         #expect(
             submenu("Work", in: model)?.1.contains(.button("Make writable here", .makeWritable("work")))

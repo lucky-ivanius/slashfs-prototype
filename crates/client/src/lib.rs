@@ -2,14 +2,14 @@
 //! CLI and the macOS app are both front ends over this crate.
 //!
 //! - [`sign_in`] signs the user in with Clerk in the system browser, and hands out the
-//!   access token every Relayer call carries, refreshed when it is about to expire.
+//!   access token every Coordinator call carries, refreshed when it is about to expire.
 //! - [`drives`] creates, lists, opens and recovers the user's Drives by name, through the
-//!   Relayer, with the Master Key kept by [`keys`].
+//!   Coordinator, with the Master Key kept by [`keys`].
 //! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, takes the Writer
 //!   Lease over from another device, and reports each mount's state as a
 //!   [`mount::DriveStatus`] and [`mount::MountEvent`]s. [`holder`] keeps the lease holder
 //!   ID a restart claims with (ADR-0012), and [`records`] the lost-Pending record.
-//! - [`network`] says which Relayer and Clerk app each 0G network uses, and connects to 0G.
+//! - [`network`] says which Coordinator and Clerk app each 0G network uses, and connects to 0G.
 //!
 //! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
 //! secrets go to a [`secrets::SecretStore`], such as the macOS Keychain; Drives mount
@@ -18,7 +18,7 @@
 //! crate has no terminal output, no platform types in its API, and no English for a UI to
 //! show: front ends word the status and events themselves.
 //!
-//! [`testing`] has in-memory stand-ins for the Relayer, the stores and the mount adapter.
+//! [`testing`] has in-memory stand-ins for the Coordinator, the stores and the mount adapter.
 
 pub mod drives;
 pub mod holder;

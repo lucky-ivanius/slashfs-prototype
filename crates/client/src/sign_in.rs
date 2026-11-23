@@ -1,4 +1,4 @@
-//! Signing in with Clerk (SPEC §4.2), and the access token every Relayer call carries.
+//! Signing in with Clerk (SPEC §4.2), and the access token every Coordinator call carries.
 //!
 //! A [`SignIn`] runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
 //! OAuth application, a public client. It listens for the redirect on a one-shot listener at
@@ -67,7 +67,7 @@ impl ClerkApp {
 /// A signed-in session. Its `Debug` output leaves the tokens out.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
-    /// The bearer token the Relayer checks.
+    /// The bearer token the Coordinator checks.
     pub access_token: String,
     /// Gets a new access token without signing in again.
     pub refresh_token: Option<String>,
@@ -398,7 +398,7 @@ pub fn access_token(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<String>
     Ok(session.access_token)
 }
 
-/// The access token for one Clerk app, taken from a [`SecretStore`] before every Relayer
+/// The access token for one Clerk app, taken from a [`SecretStore`] before every Coordinator
 /// call and refreshed when it is about to expire. A mount lives longer than a token.
 pub struct SessionToken {
     app: ClerkApp,
@@ -421,7 +421,7 @@ impl std::fmt::Debug for SessionToken {
     }
 }
 
-impl slashfs_core::relayer::AccessToken for SessionToken {
+impl slashfs_core::coordinator::AccessToken for SessionToken {
     fn access_token(&self) -> std::result::Result<String, String> {
         access_token(&self.app, self.secrets.as_ref()).map_err(|e| format!("{e:#}"))
     }

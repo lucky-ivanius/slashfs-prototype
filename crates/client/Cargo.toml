@@ -21,7 +21,7 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
-# The Relayer client is async; the Drive calls are not. A runtime runs its calls. A mount's
+# The Coordinator client is async; the Drive calls are not. A runtime runs its calls. A mount's
 # status socket answers on a runtime of its own, and the NFS server runs on another.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util"] }
 # Warnings a front end need not show, such as a memory-pressure watcher that could not
@@ -36,6 +36,6 @@ nfsserve = "0.11"
 libc = "0.2"
 
 [dev-dependencies]
-# A local fake Clerk and Relayer.
+# A local fake Clerk and Coordinator.
 mockito = "1.7"
 tempfile = "3"

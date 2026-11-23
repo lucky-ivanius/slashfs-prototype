@@ -1,4 +1,4 @@
-//! Making, opening and recovering Drives by name, against the in-memory Relayer and secret
+//! Making, opening and recovering Drives by name, against the in-memory Coordinator and secret
 //! store.
 
 use std::sync::Arc;
@@ -106,7 +106,7 @@ fn a_later_init_makes_another_drive_under_the_same_master_key_without_the_phrase
 }
 
 #[test]
-fn the_relayer_gets_the_drive_key_and_name_only_wrapped_under_the_master_key() {
+fn the_coordinator_gets_the_drive_key_and_name_only_wrapped_under_the_master_key() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
 
     let made = init(&directory, &keys, "Tax returns").unwrap();
@@ -312,7 +312,7 @@ fn a_recovery_phrase_for_another_master_key_is_refused_and_nothing_is_saved() {
 }
 
 #[test]
-fn a_mistyped_recovery_phrase_is_refused_before_asking_the_relayer() {
+fn a_mistyped_recovery_phrase_is_refused_before_asking_the_coordinator() {
     let new_mac = new_mac();
 
     let err = message(recover(

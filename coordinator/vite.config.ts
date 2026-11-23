@@ -16,7 +16,7 @@ const generated = ["worker-configuration.d.ts"];
 function testBindings(): Record<string, string> {
   const clerk = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const sponsorKey = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-  const clerkSecretKey = "sk_test_slashfs-relayer-test";
+  const clerkSecretKey = "sk_test_slashfs-coordinator-test";
   // Wrangler checks required secrets against process.env; this keeps it from warning.
   process.env.SPONSOR_PRIVATE_KEY ??= sponsorKey;
   process.env.CLERK_SECRET_KEY ??= clerkSecretKey;

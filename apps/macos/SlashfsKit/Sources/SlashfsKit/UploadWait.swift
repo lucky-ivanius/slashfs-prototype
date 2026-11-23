@@ -83,7 +83,7 @@ public struct UploadWaitRow: Equatable, Sendable, Identifiable {
 
 extension MenuModel {
     /// How long "… Anyway" lets the Client let go of the Writer Leases before the wait ends
-    /// without it. Offline, letting go waits for a Relayer it can't reach; the leases then
+    /// without it. Offline, letting go waits for a Coordinator it can't reach; the leases then
     /// expire by themselves.
     public static let discardGrace = Duration.seconds(2)
 

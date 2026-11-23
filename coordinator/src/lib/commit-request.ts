@@ -1,6 +1,6 @@
 /**
  * The body of `POST /v1/commits` (SPEC §4.2): the Drive ID and, for each Pack, its `length`
- * and the `nodes` of its 0G Merkle tree. The client computes `nodes` because the Relayer
+ * and the `nodes` of its 0G Merkle tree. The client computes `nodes` because the Coordinator
  * never sees Pack bytes.
  *
  * ```json
@@ -46,7 +46,7 @@ export type CommitRequest = { driveId: Hex; packs: PackSubmission[] };
  * It checks shape and bounds only. Whether `length` agrees with `nodes` is the Flow
  * contract's call, and the quota never relies on `length` (see {@link chargedBytes}).
  *
- * @throws {RelayerError} 400 naming the first problem found.
+ * @throws {CoordinatorError} 400 naming the first problem found.
  */
 export function parseCommitRequest(body: unknown): CommitRequest {
   if (!isObject(body)) {

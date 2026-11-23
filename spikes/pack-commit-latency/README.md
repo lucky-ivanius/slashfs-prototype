@@ -15,8 +15,8 @@ SPEC §4.1) so it can be deleted once Phase 0 is signed off. See ADR-0004 and SP
 Each step of SPEC §5.5's Commit pipeline, measured separately:
 
 1. Build the Pack and compute its Merkle root locally.
-2. Submit the Flow transaction. (In production the Relayer signs this from the sponsor
-   wallet, SPEC §4.2; the spike has no Relayer, so it signs directly with `--key`.)
+2. Submit the Flow transaction. (In production the Coordinator signs this from the sponsor
+   wallet, SPEC §4.2; the spike has no Coordinator, so it signs directly with `--key`.)
 3. Wait for the transaction receipt.
 4. Wait for the storage nodes to see the log entry (the SDK polls at 1 s).
 5. Upload the Pack's 256 KiB segments.
@@ -25,7 +25,7 @@ Each step of SPEC §5.5's Commit pipeline, measured separately:
 The total of steps 1–6 is compared against the SPEC §9 target of **≤ 10 s**. Note that
 this total is a *lower bound* on the §9 metric ("Commit, start to Head moved"): it omits
 the 2 s Pending-idle trigger that starts a Commit (SPEC §5.5 step 3) and the Head
-compare-and-swap (step 4.6, the Relayer's job). The tool prints this caveat, a ~1 s
+compare-and-swap (step 4.6, the Coordinator's job). The tool prints this caveat, a ~1 s
 per-wait poll-floor note, and a transfer-only estimate for step 5 (the raw upload step
 includes one redundant Merkle rebuild the SDK does internally). See `FINDINGS.md`.
 

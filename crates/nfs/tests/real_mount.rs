@@ -1,5 +1,5 @@
 //! Tests through a real loopback NFS mount (issue #10): the macOS NFS client, Finder's
-//! metadata files and `git` against a Drive kept in the in-RAM fake 0G, with no Relayer.
+//! metadata files and `git` against a Drive kept in the in-RAM fake 0G, with no Coordinator.
 //!
 //! They are ignored by default. Mounting can set off macOS's network-volume prompt
 //! (ADR-0001), and `git clone` needs `git` on the `PATH`. Run them by hand, one at a time:

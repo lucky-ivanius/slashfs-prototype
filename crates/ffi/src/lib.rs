@@ -348,7 +348,7 @@ impl Client {
         }
     }
 
-    /// Signs this Mac out: cancels any sign-in, forgets the Relayer and 0G connections, and
+    /// Signs this Mac out: cancels any sign-in, forgets the Coordinator and 0G connections, and
     /// deletes the Writer Lease holder IDs and the session from the Keychain. The Master
     /// Key stays, so signing back in needs no Recovery Phrase. Drives still mounted can't
     /// upload after this, so unmount them first ([`Client::unmount_all`]).

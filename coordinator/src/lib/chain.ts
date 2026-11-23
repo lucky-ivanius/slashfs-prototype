@@ -10,7 +10,7 @@ import {
 } from "viem";
 import { type PrivateKeyAccount, privateKeyToAccount } from "viem/accounts";
 
-import { RelayerError } from "./errors.ts";
+import { CoordinatorError } from "./errors.ts";
 
 export function chainOf(env: CloudflareBindings) {
   return defineChain({
@@ -33,7 +33,7 @@ export function flowAddress(env: CloudflareBindings): Address {
  * The sponsor wallet that pays for every 0G transaction (SPEC §4.2). Its key only ever
  * exists as the SPONSOR_PRIVATE_KEY Cloudflare secret.
  *
- * @throws {RelayerError} 500 if the secret is missing or is not a private key. The cause is
+ * @throws {CoordinatorError} 500 if the secret is missing or is not a private key. The cause is
  *   not attached, because it could echo part of the key.
  */
 export function sponsorAccount(env: CloudflareBindings): PrivateKeyAccount {
@@ -41,6 +41,10 @@ export function sponsorAccount(env: CloudflareBindings): PrivateKeyAccount {
     return privateKeyToAccount(env.SPONSOR_PRIVATE_KEY as `0x${string}`);
   } catch {
     console.error("SPONSOR_PRIVATE_KEY is missing or is not a hex private key");
-    throw new RelayerError(500, "misconfigured", "the Relayer's sponsor wallet is not configured");
+    throw new CoordinatorError(
+      500,
+      "misconfigured",
+      "the Coordinator's sponsor wallet is not configured",
+    );
   }
 }

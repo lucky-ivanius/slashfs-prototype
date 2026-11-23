@@ -1,4 +1,4 @@
-//! In-memory stand-ins for the Relayer, the secret store, the record store, the mount
+//! In-memory stand-ins for the Coordinator, the secret store, the record store, the mount
 //! adapter and memory pressure, for tests. They let a front end, or this crate's own
 //! tests, exercise sign-in, Drives and mounts with no Keychain, no network and no real
 //! mount.
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use slashfs_core::coordinator::{CoordinatorError, DriveListing, DriveRecord};
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
-use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerError};
 use slashfs_core::view::{DriveView, ROOT};
 use slashfs_core::{Head, Storage};
 
@@ -92,7 +92,7 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// A Drive's Writer Lease, as the Relayer keeps it.
+/// A Drive's Writer Lease, as the Coordinator keeps it.
 #[derive(Clone, Copy, Debug)]
 struct FakeLease {
     holder: LeaseHolder,
@@ -100,7 +100,7 @@ struct FakeLease {
     take_over: Option<LeaseHolder>,
 }
 
-/// One account's Drives, kept the way the Relayer keeps them. Writer Leases never
+/// One account's Drives, kept the way the Coordinator keeps them. Writer Leases never
 /// expire here.
 #[derive(Debug)]
 pub struct FakeDirectory {
@@ -109,7 +109,7 @@ pub struct FakeDirectory {
     leases: Mutex<HashMap<[u8; 32], FakeLease>>,
     /// How many claims of a Writer Lease there have been, renewals included.
     claims: AtomicUsize,
-    /// How many of the next `create` calls fail as if the Relayer were down.
+    /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
 }
 
@@ -132,7 +132,7 @@ impl FakeDirectory {
         }
     }
 
-    /// Every Drive the account has, as the Relayer keeps it.
+    /// Every Drive the account has, as the Coordinator keeps it.
     #[must_use]
     pub fn drives(&self) -> Vec<DriveRecord> {
         lock(&self.drives).clone()
@@ -188,12 +188,12 @@ impl DriveDirectory for FakeDirectory {
             let mut failing = lock(&self.failing_creates);
             if *failing > 0 {
                 *failing -= 1;
-                return Err(anyhow!("the Relayer is unreachable"));
+                return Err(anyhow!("the Coordinator is unreachable"));
             }
         }
         let mut drives = lock(&self.drives);
         if drives.iter().any(|d| d.drive_id == *drive_id) {
-            return Err(RelayerError::DriveExists("taken".into()).into());
+            return Err(CoordinatorError::DriveExists("taken".into()).into());
         }
         drives.push(DriveRecord {
             drive_id: *drive_id,
@@ -214,12 +214,14 @@ impl DriveDirectory for FakeDirectory {
         let drive = drives
             .iter_mut()
             .find(|d| d.drive_id == *drive_id)
-            .ok_or_else(|| RelayerError::DriveNotFound("no such Drive".into()))?;
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
         if self.lease_holder(drive_id) != Some(*holder) {
-            return Err(RelayerError::NotLeaseHolder("not the Writer Lease holder".into()).into());
+            return Err(
+                CoordinatorError::NotLeaseHolder("not the Writer Lease holder".into()).into(),
+            );
         }
         if drive.head != expected {
-            return Err(RelayerError::HeadMoved {
+            return Err(CoordinatorError::HeadMoved {
                 current: drive.head,
             }
             .into());
@@ -238,7 +240,7 @@ impl DriveDirectory for FakeDirectory {
             .drives()
             .into_iter()
             .find(|d| d.drive_id == *drive_id)
-            .ok_or_else(|| RelayerError::DriveNotFound("no such Drive".into()))?
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?
             .head;
         self.claims.fetch_add(1, Ordering::SeqCst);
         // Leases never expire here, so the holder always has the full time left.

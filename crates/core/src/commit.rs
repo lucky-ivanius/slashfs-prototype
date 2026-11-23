@@ -343,7 +343,7 @@ fn commit<S: Storage + Send + Sync + 'static>(
     })
 }
 
-/// Moves the Head, trying again a few times if the Relayer cannot be reached. A Head that
+/// Moves the Head, trying again a few times if the Coordinator cannot be reached. A Head that
 /// already points at `head` counts as moved: an earlier try landed and its answer was
 /// lost.
 fn move_head(

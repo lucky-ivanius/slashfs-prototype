@@ -59,7 +59,7 @@ function commit(body: unknown, authorization?: string): Promise<Response> {
   if (authorization !== undefined) {
     headers.authorization = authorization;
   }
-  return exports.default.fetch("https://relayer.test/v1/commits", {
+  return exports.default.fetch("https://coordinator.test/v1/commits", {
     method: "POST",
     headers,
     body: JSON.stringify(body),
@@ -235,7 +235,7 @@ describe("POST /v1/commits concurrency", () => {
 
   it("recovers when something else used the sponsor wallet's next nonce", async () => {
     const { user, drive } = await newOwner();
-    // Make sure the Relayer has a nonce in hand, then spend it behind its back.
+    // Make sure the Coordinator has a nonce in hand, then spend it behind its back.
     expect((await commit({ driveId: drive, packs: [pack(1, [3])] }, user)).status).toBe(200);
     chain.useNonceElsewhere(SPONSOR);
     chain.sent.length = 0;
@@ -281,7 +281,7 @@ describe("POST /v1/commits for a signed-in user", () => {
     expect(body.txSeqs).toHaveLength(2);
     expect(body.txSeqs[1]).toBe(body.txSeqs[0]! + 1);
 
-    // The Relayer, not the client, sets the tag and the submitter.
+    // The Coordinator, not the client, sets the tag and the submitter.
     expect(sent!.from).toBe(SPONSOR);
     expect(sent!.submissions.map((s) => s.data.tags)).toEqual([drive, drive]);
     expect(sent!.submissions.map((s) => s.submitter)).toEqual([SPONSOR, SPONSOR]);

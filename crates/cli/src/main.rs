@@ -5,7 +5,7 @@
 //! - `slashfs init [name]` sets slashfs up on this Mac and makes a Drive. The first time,
 //!   it creates the Master Key, keeps it in the Keychain, and shows it once as a 24-word
 //!   Recovery Phrase. The Drive's Key, wrapped under the Master Key, goes to the Drive's
-//!   Durable Object on the Relayer.
+//!   Durable Object on the Coordinator.
 //! - `slashfs recover` puts the Master Key back on a Mac from the Recovery Phrase.
 //! - `slashfs seed <drive> <dir>` commits a local folder as the whole content of a Drive,
 //!   reads every file back to prove the round-trip, and moves the Drive's Head.
@@ -17,7 +17,7 @@
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
 //!
-//! Drives are named: the Head comes from the Relayer and the keys from the Keychain
+//! Drives are named: the Head comes from the Coordinator and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
 //! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
 //!
@@ -46,8 +46,8 @@ use slashfs_client::Network;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::network::{Access, Services};
 use slashfs_client::sign_in;
+use slashfs_core::coordinator::CoordinatorError;
 use slashfs_core::lease::{LeaseConfig, LeaseHolder, LeaseStatus};
-use slashfs_core::relayer::RelayerError;
 use slashfs_core::{Head, SourceDir, Storage};
 
 use drives::DriveDirectory;
@@ -64,12 +64,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with your invited account, so the Relayer pays for your Commits.
+    /// Sign in with your invited account, so the Coordinator pays for your Commits.
     ///
     /// Opens the sign-in page in your browser and waits for you to finish. The session is
     /// kept in the macOS Keychain.
     Login {
-        /// The network to sign in for. Each 0G network has its own Relayer.
+        /// The network to sign in for. Each 0G network has its own Coordinator.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
         network: NetworkArg,
     },
@@ -107,7 +107,7 @@ enum Command {
         /// The folder to seed. It is only read, never written.
         dir: PathBuf,
 
-        /// The network the Drive is on. The Relayer pays.
+        /// The network the Drive is on. The Coordinator pays.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
         network: NetworkArg,
     },
@@ -416,12 +416,12 @@ fn seed_holding_lease<S: Storage>(
 
     directory
         .move_head(&target.drive.id, holder, start, head)
-        .map_err(|e| match e.downcast_ref::<RelayerError>() {
-            Some(RelayerError::HeadMoved { .. }) => anyhow!(
+        .map_err(|e| match e.downcast_ref::<CoordinatorError>() {
+            Some(CoordinatorError::HeadMoved { .. }) => anyhow!(
                 "Drive {name:?} changed while this seed ran: another Commit moved its Head \
                  first, so this one is not part of the Drive. Run `slashfs seed` again."
             ),
-            Some(RelayerError::NotLeaseHolder(_)) => anyhow!(
+            Some(CoordinatorError::NotLeaseHolder(_)) => anyhow!(
                 "Drive {name:?} was mounted for writing somewhere else while this seed ran, so \
                  this seed is not part of the Drive"
             ),
@@ -482,7 +482,7 @@ mod tests {
         )
         .unwrap();
 
-        // What `mount` and `cat` do: the Head from the Relayer, the keys from the Keychain.
+        // What `mount` and `cat` do: the Head from the Coordinator, the keys from the Keychain.
         let opened = drives::open(&directory, &keys, "Drive").unwrap();
         assert_eq!(opened.head, Some(head));
         let read = slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap();
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(directory.lease_holder(&made.drive.drive.id), None);
     }
 
-    /// The Relayer as a seed sees it when another Commit moves the Head to `winner` right
+    /// The Coordinator as a seed sees it when another Commit moves the Head to `winner` right
     /// after the seed claims the Writer Lease.
     struct RacedDirectory<'a> {
         inner: &'a FakeDirectory,
@@ -636,7 +636,7 @@ mod tests {
     }
 
     impl DriveDirectory for RacedDirectory<'_> {
-        fn list(&self) -> anyhow::Result<slashfs_core::relayer::DriveListing> {
+        fn list(&self) -> anyhow::Result<slashfs_core::coordinator::DriveListing> {
             self.inner.list()
         }
 

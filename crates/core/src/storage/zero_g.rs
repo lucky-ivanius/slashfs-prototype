@@ -4,7 +4,7 @@
 //! storage-node segment RPC, so a Drive seeded in one process can be read in another.
 //!
 //! - **Commit** (SPEC §5.5 step 4): each Pack's 0G Merkle tree is computed here, and the
-//!   [Relayer](crate::relayer) gets each Pack's `length` and submission `nodes`. It sends
+//!   [Coordinator](crate::coordinator) gets each Pack's `length` and submission `nodes`. It sends
 //!   all of the Commit's Packs in one Flow `batchSubmit` (ADR-0004), tagged with the Drive
 //!   ID, pays for it, and returns each Pack's sequence number. This client then uploads
 //!   the segments with their proofs to storage nodes, which is unsigned RPC, and returns
@@ -35,9 +35,9 @@ use slashfs_zg::{
     check_replica, data_segments, segment_range,
 };
 
+use crate::coordinator::{CoordinatorClient, PackSubmission};
 use crate::error::{Error, Result};
 use crate::pack::Pack;
-use crate::relayer::{PackSubmission, RelayerClient};
 
 use super::{SECTOR_SIZE, SECTORS_PER_SEGMENT, SegmentRequest, Storage, TxSeq, plan_segments};
 
@@ -69,7 +69,7 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(300);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How calls that may wait are retried: node discovery and every call of a Commit after
-/// the Relayer has paid. These are the 0G SDK's defaults (5 attempts, 5 s apart), so a
+/// the Coordinator has paid. These are the 0G SDK's defaults (5 attempts, 5 s apart), so a
 /// brief outage does not waste a paid-for Commit. Reads are not retried; they try the
 /// next node instead, within [`READ_TIMEOUT`].
 const RPC_RETRY: Retry = Retry {
@@ -106,7 +106,7 @@ impl ZeroGConfig {
 pub struct ZeroGStorage {
     runtime: tokio::runtime::Runtime,
     /// Pays for Commits. `None` for a read-only backend.
-    relayer: Option<RelayerClient>,
+    coordinator: Option<CoordinatorClient>,
     indexer: IndexerClient,
     /// The indexer's trusted storage nodes, the fallback for every read.
     trusted: Vec<StorageNodeClient>,
@@ -124,7 +124,7 @@ struct PackRoute {
     nodes: Vec<StorageNodeClient>,
 }
 
-/// A Pack ready to Commit: its bytes, its 0G Merkle tree, and what the Relayer needs to
+/// A Pack ready to Commit: its bytes, its 0G Merkle tree, and what the Coordinator needs to
 /// submit it.
 struct PreparedPack<'a> {
     bytes: &'a [u8],
@@ -134,7 +134,7 @@ struct PreparedPack<'a> {
 
 impl<'a> PreparedPack<'a> {
     /// Computes a Pack's 0G Merkle tree and submission `nodes`. Only the client can,
-    /// because the Relayer never sees Pack bytes (SPEC §4.2). The Relayer sets the tags
+    /// because the Coordinator never sees Pack bytes (SPEC §4.2). The Coordinator sets the tags
     /// and the submitter.
     fn new(bytes: &'a [u8]) -> anyhow::Result<Self> {
         let tree = MerkleTree::new(bytes).context("computing a Pack's Merkle tree")?;
@@ -153,14 +153,14 @@ impl<'a> PreparedPack<'a> {
 impl ZeroGStorage {
     /// Connects to the 0G network in `config` and discovers its storage nodes.
     ///
-    /// `relayer` pays for Commits on behalf of the signed-in user. Pass `None` for a
+    /// `coordinator` pays for Commits on behalf of the signed-in user. Pass `None` for a
     /// read-only backend; [`commit`](Storage::commit) then fails.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Storage`] if the runtime cannot start, the indexer cannot be
     /// reached, or it lists no usable storage nodes.
-    pub fn connect(config: ZeroGConfig, relayer: Option<RelayerClient>) -> Result<Self> {
+    pub fn connect(config: ZeroGConfig, coordinator: Option<CoordinatorClient>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -170,7 +170,7 @@ impl ZeroGStorage {
             .map_err(storage_error)?;
         Ok(Self {
             runtime,
-            relayer,
+            coordinator,
             indexer,
             trusted,
             routes: Mutex::new(HashMap::new()),
@@ -182,10 +182,10 @@ impl ZeroGStorage {
         drive_id: &[u8; 32],
         packs: &[Pack],
     ) -> anyhow::Result<Vec<TxSeq>> {
-        let relayer = self
-            .relayer
+        let coordinator = self
+            .coordinator
             .as_ref()
-            .context("committing to 0G needs a Relayer sign-in")?;
+            .context("committing to 0G needs a Coordinator sign-in")?;
         ensure!(!packs.is_empty(), "a Commit needs at least one Pack");
 
         let prepared = packs
@@ -193,7 +193,7 @@ impl ZeroGStorage {
             .map(|p| PreparedPack::new(p.bytes()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         // One node per shard, so every segment has somewhere to go. They are picked before
-        // the Relayer pays, as the 0G SDK does, so an unreachable indexer costs nothing.
+        // the Coordinator pays, as the 0G SDK does, so an unreachable indexer costs nothing.
         let clients = with_retries(RPC_RETRY, || self.indexer.select_nodes(1, &[]))
             .await
             .context("selecting storage nodes for upload")?;
@@ -210,10 +210,10 @@ impl ZeroGStorage {
 
         let submissions: Vec<PackSubmission> =
             prepared.iter().map(|p| p.submission.clone()).collect();
-        let landed = relayer.submit_commit(drive_id, &submissions).await?;
+        let landed = coordinator.submit_commit(drive_id, &submissions).await?;
         ensure!(
             landed.tx_seqs.len() == packs.len(),
-            "the Relayer returned {} sequence numbers for {} Packs",
+            "the Coordinator returned {} sequence numbers for {} Packs",
             landed.tx_seqs.len(),
             packs.len()
         );
@@ -631,7 +631,7 @@ fn is_transient(err: &slashfs_zg::Error) -> bool {
 
 /// Turns a backend error into the engine's, keeping the whole cause chain as text.
 ///
-/// `slashfs-zg` and the Relayer client return their own error types; this module wraps
+/// `slashfs-zg` and the Coordinator client return their own error types; this module wraps
 /// them in `anyhow` to add context, and the public API still only exposes [`Error`].
 fn storage_error(err: anyhow::Error) -> Error {
     Error::Storage(format!("{err:#}"))

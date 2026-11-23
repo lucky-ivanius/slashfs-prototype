@@ -1,12 +1,12 @@
 //! CLI tests for `slashfs init`, `recover`, `seed` and `cat`. They run without the network:
 //! each one stops at a check that fails before any call. The flows themselves are tested
-//! in the binary's unit tests against a fake Relayer and Keychain, and for real on Galileo
+//! in the binary's unit tests against a fake Coordinator and Keychain, and for real on Galileo
 //! by the smoke test script `scripts/galileo-smoke.sh`.
 
 use std::process::{Command, Output};
 
 /// Runs `slashfs` signed in to nothing: the Clerk app is one nobody has signed in to, so no
-/// Keychain session exists for it, and the Relayer URL is unroutable. A command that needs
+/// Keychain session exists for it, and the Coordinator URL is unroutable. A command that needs
 /// a sign-in must stop before calling anything.
 fn not_signed_in(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slashfs"))
@@ -16,7 +16,7 @@ fn not_signed_in(args: &[&str]) -> Output {
             "https://clerk.never-signed-in.invalid",
         )
         .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
-        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
+        .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
         .output()
         .expect("run slashfs")
 }
@@ -26,7 +26,7 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
-fn every_command_that_needs_the_relayer_says_to_log_in_first() {
+fn every_command_that_needs_the_coordinator_says_to_log_in_first() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().to_str().unwrap();
     for args in [
@@ -84,7 +84,7 @@ fn signing_in_to_a_network_that_is_not_set_up_names_the_overrides() {
         .args(["login", "--network", "mainnet"])
         .env_remove("SLASHFS_CLERK_ISSUER")
         .env_remove("SLASHFS_CLERK_CLIENT_ID")
-        .env_remove("SLASHFS_RELAYER_URL")
+        .env_remove("SLASHFS_COORDINATOR_URL")
         .output()
         .expect("run slashfs login");
 

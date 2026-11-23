@@ -1,6 +1,6 @@
 //! slashfs's own minimal 0G Storage client (ADR-0007).
 //!
-//! It deals only in 0G concepts, and knows nothing about Packs, Drives or the Relayer.
+//! It deals only in 0G concepts, and knows nothing about Packs, Drives or the Coordinator.
 //!
 //! - [`MerkleTree`] takes a file's bytes and returns its 0G Merkle root, the submission
 //!   `nodes` the Flow contract expects, and the proof of any segment.

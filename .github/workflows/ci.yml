@@ -25,7 +25,7 @@ jobs:
     outputs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       macos-app: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.macos-app == 'true' }}
-      relayer: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.relayer == 'true' }}
+      coordinator: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.coordinator == 'true' }}
     steps:
       - uses: dorny/paths-filter@v3
         id: filter
@@ -50,9 +50,9 @@ jobs:
               - crates/zg/**
               - crates/client/**
               - crates/ffi/**
-            relayer:
+            coordinator:
               - *ci
-              - relayer/**
+              - coordinator/**
 
   rust:
     needs: changes
@@ -94,19 +94,19 @@ jobs:
           xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64'
           -derivedDataPath build CODE_SIGNING_ALLOWED=NO build test
 
-  relayer:
+  coordinator:
     needs: changes
-    if: needs.changes.outputs.relayer == 'true'
+    if: needs.changes.outputs.coordinator == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: relayer
+        working-directory: coordinator
     steps:
       - uses: actions/checkout@v7
       - uses: voidzero-dev/setup-vp@v1.22.0
         with:
-          working-directory: relayer
+          working-directory: coordinator
           node-version-file: .node-version
           cache: true
       # worker-configuration.d.ts is committed; fail if wrangler.jsonc changed without it.

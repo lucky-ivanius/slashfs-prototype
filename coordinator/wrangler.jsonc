@@ -9,11 +9,11 @@
 //   - CLERK_PUBLISHABLE_KEY: Configure > API keys. Public, so it lives here.
 //   - CLERK_SECRET_KEY: same page. A secret: see .dev.vars.example.
 //   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `slashfs` CLI app >
-//     Client ID. The CLI signs in through that app; the Relayer refuses tokens from others.
+//     Client ID. The CLI signs in through that app; the Coordinator refuses tokens from others.
 // Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "slashfs-relayer-dev",
+  "name": "slashfs-coordinator-dev",
   "main": "./src/index.ts",
   "compatibility_date": "2026-11-01",
   "upload_source_maps": true,
@@ -31,7 +31,7 @@
   },
   "secrets": {
     // SPONSOR_PRIVATE_KEY: the sponsor wallet that pays for every 0G transaction.
-    // CLERK_SECRET_KEY: lets the Relayer fetch the Clerk instance's token-signing keys.
+    // CLERK_SECRET_KEY: lets the Coordinator fetch the Clerk instance's token-signing keys.
     "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY"],
   },
   "durable_objects": {
@@ -56,7 +56,7 @@
   },
   "env": {
     "production": {
-      "name": "slashfs-relayer",
+      "name": "slashfs-coordinator",
       "workers_dev": true,
       "preview_urls": false,
       "vars": {

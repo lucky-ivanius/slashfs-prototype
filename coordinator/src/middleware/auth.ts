@@ -15,7 +15,7 @@
 import { clerkMiddleware, getAuth } from "@clerk/hono";
 import { createMiddleware } from "hono/factory";
 
-import { RelayerError } from "../lib/errors.ts";
+import { CoordinatorError } from "../lib/errors.ts";
 import type { AppEnv } from "../types.ts";
 
 /** Reads CLERK_SECRET_KEY and CLERK_PUBLISHABLE_KEY from the bindings on each request. */
@@ -25,13 +25,13 @@ const clerk = clerkMiddleware();
  * Lets the request through only with a valid sign-in token, and sets `userId` to the Clerk
  * user it was issued to.
  *
- * @throws {RelayerError} 401 if the token is missing, invalid, expired or issued to another
+ * @throws {CoordinatorError} 401 if the token is missing, invalid, expired or issued to another
  *   application; 500 if the Clerk keys are not configured.
  */
 export const requireSignIn = createMiddleware<AppEnv>(async (c, next) => {
   if (!c.env.CLERK_SECRET_KEY || !c.env.CLERK_PUBLISHABLE_KEY.startsWith("pk_")) {
     console.error("CLERK_SECRET_KEY or CLERK_PUBLISHABLE_KEY is not set");
-    throw new RelayerError(500, "misconfigured", "the Relayer's sign-in is not configured");
+    throw new CoordinatorError(500, "misconfigured", "the Coordinator's sign-in is not configured");
   }
   if (!/^Bearer \S+$/i.test(c.req.header("authorization") ?? "")) {
     throw notSignedIn("this call needs a sign-in token");
@@ -53,6 +53,6 @@ export const requireSignIn = createMiddleware<AppEnv>(async (c, next) => {
   });
 });
 
-function notSignedIn(reason: string): RelayerError {
-  return new RelayerError(401, "not_signed_in", `${reason}; run \`slashfs login\``);
+function notSignedIn(reason: string): CoordinatorError {
+  return new CoordinatorError(401, "not_signed_in", `${reason}; run \`slashfs login\``);
 }

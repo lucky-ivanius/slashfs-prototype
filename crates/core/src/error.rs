@@ -123,14 +123,14 @@ pub enum Error {
     #[error("this device no longer holds the Drive's Writer Lease: another device took it over")]
     LeaseLost,
 
-    /// The Relayer could not claim, renew or release the Drive's Writer Lease.
-    #[error("could not reach the Relayer about the Drive's Writer Lease")]
+    /// The Coordinator could not claim, renew or release the Drive's Writer Lease.
+    #[error("could not reach the Coordinator about the Drive's Writer Lease")]
     Lease(#[source] Box<dyn std::error::Error + Send + Sync>),
 
-    /// The Relayer could not move the Head, for a reason other than [`Error::HeadMoved`] or
+    /// The Coordinator could not move the Head, for a reason other than [`Error::HeadMoved`] or
     /// [`Error::LeaseLost`].
     #[error("could not move the Drive's Head")]
-    Relayer(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Coordinator(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// Something that should be impossible happened inside the engine.
     #[error("internal error: {0}")]

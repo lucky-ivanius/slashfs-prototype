@@ -34,7 +34,7 @@ final class FakeClient: SlashfsClient, Sendable {
         /// Whether `discardPending()` gave up on what the Drives being unmounted had left.
         var discarded = false
         /// Whether `unmountAll()` keeps waiting after `discardPending()`, as when letting go
-        /// of the Writer Leases waits for a Relayer that can't be reached.
+        /// of the Writer Leases waits for a Coordinator that can't be reached.
         var holdsAfterDiscarding = false
         var listener: (any MountListener)?
         /// Every mount the Client keeps, as the listener last heard.

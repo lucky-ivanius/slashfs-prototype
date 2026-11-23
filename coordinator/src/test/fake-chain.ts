@@ -1,6 +1,6 @@
 /**
  * A fake 0G chain behind the EVM JSON-RPC endpoint, for tests. Install it in place of
- * `fetch`; it answers the calls the Relayer makes and behaves like a node where it matters:
+ * `fetch`; it answers the calls the Coordinator makes and behaves like a node where it matters:
  *
  * - It recovers the signer of every raw transaction and enforces nonces strictly: a reused
  *   nonce fails with "nonce too low", and a gap fails too (a real node would queue it and
@@ -80,7 +80,7 @@ export class FakeChain {
     this.flow = options.flow;
   }
 
-  /** Mines a transaction from `address` that the Relayer didn't send, using up a nonce. */
+  /** Mines a transaction from `address` that the Coordinator didn't send, using up a nonce. */
   useNonceElsewhere(address: Address): void {
     const key = address.toLowerCase();
     this.#nonces.set(key, (this.#nonces.get(key) ?? 0) + 1);

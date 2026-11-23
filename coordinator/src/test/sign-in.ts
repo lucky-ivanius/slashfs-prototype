@@ -11,7 +11,7 @@ type TokenOptions = {
   clientId?: string;
   /** Seconds from now until the token expires; negative for an expired token. */
   expiresIn?: number;
-  /** Sign with a different PKCS#8 key than the one the Relayer trusts. */
+  /** Sign with a different PKCS#8 key than the one the Coordinator trusts. */
   signingKey?: string;
 };
 
@@ -59,7 +59,7 @@ export async function signInToken(userId: string, options: TokenOptions = {}): P
     .sign(key);
 }
 
-/** A fresh PKCS#8 RS256 private key that the Relayer has never seen. */
+/** A fresh PKCS#8 RS256 private key that the Coordinator has never seen. */
 export async function foreignSigningKey(): Promise<string> {
   const pair = (await crypto.subtle.generateKey(
     {

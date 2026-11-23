@@ -25,7 +25,7 @@ public enum OnboardingStep: Equatable, Sendable {
     /// Mounting the Drives and opening them in Finder.
     case opening
     /// Setup can't go on until ``MenuModel/retryOnboarding()`` works, as when 0G or the
-    /// Relayer can't be reached. ``MenuModel/onboardingProblem`` says why.
+    /// Coordinator can't be reached. ``MenuModel/onboardingProblem`` says why.
     case cantContinue
 }
 

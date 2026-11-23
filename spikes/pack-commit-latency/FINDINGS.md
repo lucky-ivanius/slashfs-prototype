@@ -103,7 +103,7 @@ so the comparison is apples-to-apples (two-vs-two).
 - **The TOTAL is a lower bound on the SPEC §9 metric.** SPEC §9's target is "Commit,
   start to Head moved ≤ 10 s." The tool measures "first local build to finalized": it
   omits the 2 s Pending-idle trigger that *starts* a Commit (SPEC §5.5 step 3) and the
-  Head compare-and-swap (step 4.6, the Relayer's job). A printed PASS can still coexist
+  Head compare-and-swap (step 4.6, the Coordinator's job). A printed PASS can still coexist
   with a full Commit that misses 10 s once those are added — budget for them.
 - **~1 s per wait is poll granularity, not 0G latency.** The SDK's log-entry wait sleeps
   1 s before its first check, so steps 4 and 6 each have a ~1 s floor even against an
