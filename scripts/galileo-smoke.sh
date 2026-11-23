@@ -6,8 +6,8 @@
 # It signs in with your own `slashfs login` session and uses your own Master Key from the
 # macOS Keychain, so run `slashfs login` first. The first time, it makes the Drive
 # `galileo-smoke` in your account; if this is your first Drive, `slashfs init` prints your
-# Recovery Phrase. Each run commits about 2.5 MiB, charged to your quota and paid with the dev
-# Coordinator's gas. Run it from anywhere:
+# Recovery Phrase. Each run commits about 2.5 MiB, counted as your uploaded bytes and paid
+# with the dev Coordinator's gas. Run it from anywhere:
 #
 #   scripts/galileo-smoke.sh
 #

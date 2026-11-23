@@ -170,8 +170,7 @@ unwrapped keys. It provides:
   last a day and name at most one Organization.
 - **Usage:** counts uploaded Pack bytes per account, by the sectors in each Pack's `nodes`,
   which is what the Flow contract charges for, and never trusts the `length` the client sends.
-  It refuses nothing for size. The check is one function that allows every Commit, so a quota
-  can be added there later.
+  It refuses nothing for size.
 - **Pack submission:** one call per Commit.
   - *Request:* the Drive ID, plus a list of Packs, each with its `length` and `nodes` (the
     subtree roots and heights of the 0G Merkle tree). The client computes `nodes`, because the

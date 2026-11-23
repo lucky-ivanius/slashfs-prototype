@@ -104,10 +104,6 @@ pub enum CoordinatorError {
     #[error("the Coordinator did not accept your sign-in: {0}")]
     NotSignedIn(String),
 
-    /// The Commit would take the user past their quota. Nothing was sent.
-    #[error("over quota: {0}")]
-    QuotaExceeded(String),
-
     /// The user's account has no Drive with this ID. A Drive another account owns looks
     /// the same.
     #[error("{0}")]
@@ -217,8 +213,8 @@ impl CoordinatorClient {
     ///
     /// # Errors
     ///
-    /// Returns a [`CoordinatorError`] if the user is not signed in, does not own the Drive, is
-    /// over quota, the Coordinator cannot be reached, or the submission fails.
+    /// Returns a [`CoordinatorError`] if the user is not signed in, does not own the Drive, the
+    /// Coordinator cannot be reached, or the submission fails.
     pub async fn submit_commit(
         &self,
         drive_id: &[u8; 32],
@@ -420,7 +416,6 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
     });
     match refusal.error.as_str() {
         "not_signed_in" => CoordinatorError::NotSignedIn(refusal.message),
-        "quota_exceeded" => CoordinatorError::QuotaExceeded(refusal.message),
         "drive_not_found" => CoordinatorError::DriveNotFound(refusal.message),
         "drive_exists" => CoordinatorError::DriveExists(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
@@ -666,8 +661,7 @@ mod tests {
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(expected_body))
             .with_body(
-                json!({ "txHash": "0xfeed", "txSeqs": [41, 42], "usedBytes": 1, "quotaBytes": 2 })
-                    .to_string(),
+                json!({ "txHash": "0xfeed", "txSeqs": [41, 42], "usedBytes": 1 }).to_string(),
             )
             .create_async()
             .await;
@@ -753,25 +747,6 @@ mod tests {
 
         assert!(matches!(err, CoordinatorError::NotSignedIn(_)), "{err:?}");
         assert!(err.to_string().contains("slashfs login"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn an_over_quota_refusal_carries_the_coordinators_explanation() {
-        let mut coordinator = mockito::Server::new_async().await;
-        let explanation =
-            "this Commit needs 64.00 GiB, but only 36.00 GiB of your 100.00 GiB quota is left";
-        coordinator
-            .mock("POST", "/v1/commits")
-            .with_status(403)
-            .with_body(json!({ "error": "quota_exceeded", "message": explanation }).to_string())
-            .create_async()
-            .await;
-
-        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
-
-        assert!(matches!(err, CoordinatorError::QuotaExceeded(_)), "{err:?}");
-        assert!(err.to_string().contains(explanation), "{err}");
     }
 
     fn head(tx_seq: u64) -> Head {
