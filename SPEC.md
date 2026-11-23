@@ -402,18 +402,35 @@ files only.
 - Only one copy runs. While the job runs, opening the app from Finder reaches the running
   copy. While it doesn't, the copy Finder starts runs `launchctl kickstart` on the job and
   exits 0, before it touches the Keychain or a mount.
-- At logout and shutdown, loginwindow sends the Quit Apple Event with a logout, restart or
-  shutdown reason, and launchd sends SIGTERM about 2–3 s later. The app starts on the Apple
-  Event: it replies `terminateLater` and treats the SIGTERM as the same request. It unmounts
-  every Drive, even with files open, and has 45 s from the Apple Event to Commit what is
-  Pending. launchd kills it 50 s after the SIGTERM. While it Commits, a record of the Pending
-  byte count sits in `~/Library/Application Support/slashfs/`. If the Commit fails, runs out
-  of time or is killed, the next start finds the record and tells the user, in a
-  notification, how much was lost on which Drive.
-- At logout the app can no longer reach the macOS certificate service (`trustd`) or rely on
-  the Keychain. So the Client checks TLS certificates against roots built into the binary
-  (`webpki-root-certs`), and holds everything a Commit needs, the session included, in memory
-  before the quit arrives.
+- At a logout, restart or shutdown, loginwindow sends the Quit Apple Event with one of six
+  reasons: `logo`, `rlgo`, `rrst`, `rest`, `rsdn` or `shut`. With nothing Pending, the app
+  unmounts every Drive and exits 0 at once. While anything is Pending, it replies
+  `terminateCancel`, which stops the request. It then unmounts every Drive, even with files
+  open, and opens the wait window (§5.8). Once nothing is Pending, the app exits 0, and
+  loginwindow carries on with the request it stopped. The app doesn't send the request again:
+  loginwindow rejects a new request while the stopped one is in flight.
+- Only a regular app can stop the request. loginwindow asks menu bar-only (`LSUIElement`) apps
+  to quit only after its point of no return, and doesn't wait for their answer. So while
+  anything is Pending, the app switches to `NSApp.setActivationPolicy(.regular)`, with a Dock
+  icon. Once nothing is Pending, it switches back to `.accessory`.
+- While the request is stopped, launchd sends no SIGTERM, and certificate checks through macOS
+  (`trustd`) keep working. So the Client checks TLS certificates through
+  `rustls-platform-verifier`, and certificates the user added to macOS keep working. This rests
+  on 3 logouts and 1 restart. Shutdown was not run, and is assumed to behave like logout
+  ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
+- macOS shows its own alert next to the wait window: "“slashfs” interrupted logout." and "To
+  continue logging out, quit “slashfs”.", or the same for restart and shutdown, with a Try
+  Again button. Try Again sends the Quit Apple Event again, and the app cancels it again while
+  anything is Pending. loginwindow's 45 s "failed to quit" timer changes nothing while that
+  alert is open. Apps after slashfs in loginwindow's list stay open until the app exits.
+- Paths that send only SIGTERM, with no Apple Event, can't be stopped: `launchctl bootout`,
+  `sudo shutdown` and MDM. On a SIGTERM the app unmounts every Drive and has 45 s from the
+  SIGTERM to Commit what is Pending. launchd kills it 50 s after the SIGTERM. While it Commits,
+  a record of the Pending byte count sits in `~/Library/Application Support/slashfs/`. If the
+  Commit fails, runs out of time or is killed, the next start finds the record and tells the
+  user, in a notification, how much was lost on which Drive.
+- The app holds everything a Commit needs, the session included, in memory before any quit
+  arrives, and reads nothing from the Keychain once it starts quitting.
 - The next login of the same user waits until the app has exited, so the app exits as soon as
   nothing is Pending.
 - The app writes no log file, since messages name Drives. What the user must see goes to a
@@ -423,7 +440,8 @@ files only.
 
 A SwiftUI menu bar app (`MenuBarExtra`, native menu style) for macOS 14 and later, signed
 with a Developer ID and notarized. It runs the Client, NFS server included, in its own
-process, through `slashfs-ffi` (§4.1).
+process, through `slashfs-ffi` (§4.1). While anything is Pending, it also shows a Dock icon,
+so that it can stop a logout, restart or shutdown (§5.7).
 
 - **Builds and networks.** The network is fixed per build: Debug talks to Galileo as
   `com.slashfs.app.dev`, Release to mainnet as `com.slashfs.app`. The UI has no network
@@ -465,6 +483,14 @@ process, through `slashfs-ffi` (§4.1).
   window shows what each Drive has left to upload. "Quit Anyway" discards it after a
   warning. Sign Out then deletes the session but keeps the Master Key, so signing back in on
   this Mac needs no Recovery Key.
+- **Logout, restart and shutdown** wait in the same window while anything is Pending (§5.7).
+  Its heading is "Uploading before logging out", "Uploading before restarting" or "Uploading
+  before shutting down". The wait has no time limit and no Cancel button, because loginwindow
+  keeps the stopped request in flight until the app quits. The only button is "Log Out
+  Anyway…", "Restart Anyway…" or "Shut Down Anyway…". It opens a warning, such as "Log out
+  without uploading?" with Log Out Anyway and Keep Waiting. A request that arrives during a
+  wait, such as the one Try Again sends, joins it, and the window words itself after the latest
+  request. Once nothing is Pending, the app quits, and the Mac logs out, restarts or shuts down.
 - **Settings:** Launch at login, check for updates automatically, "Show Recovery Key", and
   About. "Show Recovery Key" shows the 24 words and the code on one screen, each with Copy.
   The app reminds the user to copy it while their account has opened Drives on only one Mac
@@ -487,7 +513,8 @@ process, through `slashfs-ffi` (§4.1).
 | Read cache | RAM/8, clamped to 256 MiB–2 GiB |
 | Read-ahead | 4 Chunks when reads are sequential |
 | Chunk fetch timeout | 4 s, then `EIO` |
-| Quitting at logout or shutdown | 45 s to Commit, from the Quit Apple Event; launchd `ExitTimeOut` 50 s |
+| Logout, restart or shutdown while anything is Pending | stopped until nothing is Pending; no time limit |
+| Quitting on SIGTERM alone (§5.7) | 45 s to Commit, from the SIGTERM; launchd `ExitTimeOut` 50 s |
 | Quota | none; uploaded bytes counted per account |
 | Membership cache | 5 minutes, dropped at once by Clerk's removal webhook |
 | Agent API key cache | 5 minutes, dropped at once when the Agent is removed |
@@ -530,9 +557,10 @@ Checked against 0G source and mainnet in November 2026:
   (`tar --sparse`, `rsync -S`) still see a normal file.
 - **"Saved"** means encrypted in RAM. A crash or power loss before the next Commit loses that
   data, up to the Pending buffer cap. The app's menu shows how much is at risk.
-  Logging out or shutting down gives the app at most 45 s to Commit; what it can't Commit in
-  that time is lost, and the next login says so. Logging back in at once waits for that
-  Commit to finish.
+  Logging out, restarting or shutting down waits until everything is uploaded, unless the user
+  chooses to go on without uploading. A shutdown with no Quit Apple Event, such as
+  `sudo shutdown`, gives the app at most 45 s to Commit; what it can't Commit in that time is
+  lost, and the next login says so.
 - **"Open without downloading first"** is bounded by the user's connection and by 0G storage
   node latency. Phase 0 sets the bar.
 - **"Private"** holds for content and names. 0G observers can still see Pack sizes, timing, and
