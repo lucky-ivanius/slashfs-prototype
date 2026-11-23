@@ -63,6 +63,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # At logout the app can't reach macOS `trustd`, so no crate may check certificates
+      # through it (ADR-0013). reqwest 0.13's rustls features would bring it back.
+      - name: No crate depends on rustls-platform-verifier
+        run: |
+          if grep -q '^name = "rustls-platform-verifier"$' Cargo.lock; then
+            cargo tree --workspace --locked --target all -i rustls-platform-verifier
+            exit 1
+          fi
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked

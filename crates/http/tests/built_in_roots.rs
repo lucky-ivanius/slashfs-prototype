@@ -67,15 +67,10 @@ fn certificate_error(err: &(dyn Error + 'static)) -> Option<CertificateError> {
     err.source().and_then(certificate_error)
 }
 
-#[tokio::test]
-async fn async_client_refuses_a_certificate_from_a_root_outside_the_built_in_list() {
-    let (url, handshake) = server_with_own_root();
-    let client = slashfs_http::client_builder().build().unwrap();
-
-    let err = client.get(&url).send().await.unwrap_err();
-
+/// The client refused the server's certificate as unknown, and told the server so.
+fn assert_refused(err: &reqwest::Error, handshake: JoinHandle<Option<rustls::Error>>) {
     assert_eq!(
-        certificate_error(&err),
+        certificate_error(err),
         Some(CertificateError::UnknownIssuer),
         "{err:?}"
     );
@@ -83,6 +78,16 @@ async fn async_client_refuses_a_certificate_from_a_root_outside_the_built_in_lis
         handshake.join().unwrap(),
         Some(rustls::Error::AlertReceived(AlertDescription::UnknownCA))
     );
+}
+
+#[tokio::test]
+async fn async_client_refuses_a_certificate_from_a_root_outside_the_built_in_list() {
+    let (url, handshake) = server_with_own_root();
+    let client = slashfs_http::client_builder().build().unwrap();
+
+    let err = client.get(&url).send().await.unwrap_err();
+
+    assert_refused(&err, handshake);
 }
 
 #[test]
@@ -92,19 +97,13 @@ fn blocking_client_refuses_a_certificate_from_a_root_outside_the_built_in_list()
 
     let err = client.get(&url).send().unwrap_err();
 
-    assert_eq!(
-        certificate_error(&err),
-        Some(CertificateError::UnknownIssuer),
-        "{err:?}"
-    );
-    assert_eq!(
-        handshake.join().unwrap(),
-        Some(rustls::Error::AlertReceived(AlertDescription::UnknownCA))
-    );
+    assert_refused(&err, handshake);
 }
 
-/// The hosts the Client calls over TLS by default, on Galileo and mainnet. Storage nodes
-/// are reached at the URLs the indexer lists, which are plain HTTP today.
+/// The hosts the Client calls over TLS by default: the Galileo Relayer and Clerk app from
+/// `slashfs-client`'s network list, and the Galileo and mainnet indexers from
+/// `slashfs-core`. The mainnet Relayer and Clerk app aren't set up yet. Storage nodes are
+/// reached at the URLs the indexer lists, which are plain HTTP today.
 const CLIENT_HOSTS: &[&str] = &[
     "https://slashfs-relayer-dev.luckzivanius.workers.dev/",
     "https://ultimate-lacewing-7485.clerk.accounts.dev/.well-known/openid-configuration",
