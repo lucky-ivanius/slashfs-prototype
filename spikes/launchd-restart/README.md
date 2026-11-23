@@ -177,6 +177,35 @@ Then, for each run:
 
 `./measure.sh pending off` when done. The log is `~/Library/Logs/slashfs-stop-logout-spike.log`.
 
+### Verdict (#90)
+
+**B for logout and restart: keep `rustls-platform-verifier`, and stop the request while
+something is Pending.** While the app holds the request, trustd answers (URLSession, reqwest
+0.13 and the platform verifier passed every check for 60 s), and launchd sends no signal. Shut
+down was not run; it is assumed to behave like logout and restart, which share loginwindow's
+code path (`rsdn`/`shut` use the same `INTERRUPT_USER_CANCELED_*_SHUTDOWN_STANDARD` alert).
+
+Two changes to the design agreed in #90:
+
+- **The app must be a regular app while something is Pending.** loginwindow asks `LSUIElement`
+  apps only after the point of no return and doesn't wait for their answer (logout 1). With
+  `.regular` activation policy (Dock icon) it asks the app with the other regular apps and
+  waits (logouts 2 and 3, restart 1).
+- **Once nothing is Pending, the app quits; it doesn't send the request again.** The stopped
+  request stays in flight in loginwindow, which carries on 4 to 25 ms after the app exits
+  (logout 3, restart 1). Sending the request again is rejected while it is in flight ("already
+  in flight … still waiting on: LaunchdSpike", logout 2). No Automation prompt appeared; the
+  status stayed -1744.
+
+What macOS shows: loginwindow's own alert, "“LaunchdSpike” interrupted logout." / "To continue
+logging out, quit “LaunchdSpike”." (or "…restart." / "To continue restarting…"), with Try
+Again. Try Again asks the app to quit again; while Pending, it cancels again. loginwindow's
+45 s "failed to quit" timer fires but changes nothing while the alert is open. Apps after the
+app in loginwindow's list are asked only once it quits, so they may stay open during the wait.
+
+Unexplained: at 00:30:21, 50 min after restart 1, the job got a SIGTERM not sent by launchd and
+with no Apple Event before it, and exited 0. Not reproduced.
+
 ### Results
 
 #### Logout 1: menu bar app (`LSUIElement`), 2026-11-23 22:53
