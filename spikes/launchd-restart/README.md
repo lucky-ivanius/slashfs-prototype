@@ -179,4 +179,32 @@ Then, for each run:
 
 ### Results
 
-Not run yet.
+#### Logout 1: menu bar app (`LSUIElement`), 2026-11-23 22:53
+
+loginwindow ignored the cancel. Its own log (`log show`, `com.apple.loginwindow.logging`)
+shows why. loginwindow quits apps in phases, and it asks UI element apps only after the
+logout's point of no return:
+
+| loginwindow, 22:53:30 | |
+| :-- | :-- |
+| .343 | `AllGUIAppsQuit` (regular apps asked and gone) |
+| .427 | `FinderQuit`, then `PointOfNoReturn` |
+| .433 | `StartUIElementsQuit`: "Could not kill LaunchdSpike, sending a quit event" at .455 |
+| .460 | `StartDockQuit`, 5 ms later, without waiting for a reply |
+| .974 | `LogoutComplete` |
+
+The app (t+ from its `terminateCancel` at 22:53:30.560):
+
+- t+0.0: Quit Apple Event `rlgo` from loginwindow; `terminateCancel`.
+- t+0.3 to t+0.5: URLSession, `reqwest`, `platform` and `bundled` all succeed (trustd still up).
+- t+0.5 and t+2.0: only loginwindow's own window on screen. Nothing asked the user.
+- t+2.1: WindowServer session gone (SkyLight "Detaching application from window server");
+  launchd sends SIGTERM in the same millisecond (`removing active service`).
+- t+3.0: AppKit logs "detected session port death, waiting for session termination..." and
+  the process exits 0 ("exited due to exit(0) during logout"). The app's SIGTERM handler, on
+  the main queue, never ran, and the resend never happened.
+- The next session's job started 9 s after the cancel.
+
+So a menu bar app cannot stop a logout. The next runs use `./measure.sh dock on`: with
+`Pending` on, the app switches to `.regular`, and LaunchServices then lists it as
+`type="Foreground"` (`lsappinfo`), the kind loginwindow asks before the point of no return.
