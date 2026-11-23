@@ -2,7 +2,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vite-plus/test";
 
 function fetchWorker(path: string, init?: RequestInit): Promise<Response> {
-  return exports.default.fetch(`https://relayer.test${path}`, init);
+  return exports.default.fetch(`https://coordinator.test${path}`, init);
 }
 
 describe("GET /health", () => {

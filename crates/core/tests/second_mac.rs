@@ -1,5 +1,5 @@
 //! Tests for one Drive on two Macs (issue #12, SPEC §5.6). Each Mac mounts the Drive
-//! through its own view and Committer, against one in-RAM fake 0G and a fake Relayer that
+//! through its own view and Committer, against one in-RAM fake 0G and a fake Coordinator that
 //! keeps the Head and the Writer Lease the way the Drive's Durable Object does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,16 +14,16 @@ use slashfs_core::view::{DriveView, ROOT, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Result};
 
 /// The Drive's Durable Object: its Head, and its Writer Lease.
-struct Relayer {
+struct Coordinator {
     /// How long a lease lasts without renewal. SPEC's is 2 minutes.
     ttl: Duration,
-    state: Mutex<RelayerState>,
-    /// While set, moving the Head fails as if the Relayer could not be reached.
+    state: Mutex<CoordinatorState>,
+    /// While set, moving the Head fails as if the Coordinator could not be reached.
     heads_unreachable: AtomicBool,
 }
 
 #[derive(Default)]
-struct RelayerState {
+struct CoordinatorState {
     head: Option<Head>,
     lease: Option<Lease>,
 }
@@ -34,7 +34,7 @@ struct Lease {
     take_over: Option<(LeaseHolder, Instant)>,
 }
 
-impl Relayer {
+impl Coordinator {
     fn new(ttl: Duration) -> Arc<Self> {
         Arc::new(Self {
             ttl,
@@ -113,7 +113,7 @@ impl Relayer {
 
     fn move_head(&self, holder: LeaseHolder, expected: Option<Head>, head: Head) -> Result<()> {
         if self.heads_unreachable.load(Ordering::SeqCst) {
-            return Err(Error::Storage("the Relayer is unreachable".to_string()));
+            return Err(Error::Storage("the Coordinator is unreachable".to_string()));
         }
         let mut state = self.state.lock().unwrap();
         if state.lease.as_ref().is_none_or(|l| l.holder != holder) {
@@ -129,25 +129,25 @@ impl Relayer {
     }
 }
 
-/// The Relayer as one Mac's mount talks to it.
+/// The Coordinator as one Mac's mount talks to it.
 struct Device {
-    relayer: Arc<Relayer>,
+    coordinator: Arc<Coordinator>,
     holder: LeaseHolder,
 }
 
 impl HeadStore for Device {
     fn move_head(&self, _drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        self.relayer.move_head(self.holder, expected, head)
+        self.coordinator.move_head(self.holder, expected, head)
     }
 }
 
 impl LeaseStore for Device {
     fn claim(&self, take_over: bool) -> Result<LeaseClaim> {
-        Ok(self.relayer.claim(self.holder, take_over))
+        Ok(self.coordinator.claim(self.holder, take_over))
     }
 
     fn release(&self) -> Result<()> {
-        self.relayer.release(self.holder);
+        self.coordinator.release(self.holder);
         Ok(())
     }
 }
@@ -173,9 +173,14 @@ struct Mac {
 /// Mounts `drive` on a new Mac, as `slashfs mount` does: claims the Writer Lease (asking
 /// for a take-over if `take_over`), then mounts read-write if it got it, and read-only at
 /// the Head the claim saw if not.
-fn mount(store: &Arc<FakeStorage>, relayer: &Arc<Relayer>, drive: &Drive, take_over: bool) -> Mac {
+fn mount(
+    store: &Arc<FakeStorage>,
+    coordinator: &Arc<Coordinator>,
+    drive: &Drive,
+    take_over: bool,
+) -> Mac {
     let device = Arc::new(Device {
-        relayer: Arc::clone(relayer),
+        coordinator: Arc::clone(coordinator),
         holder: LeaseHolder::generate(),
     });
     let claim = lease::acquire(device.as_ref(), take_over, &lease_config(), |_| {}).unwrap();
@@ -263,22 +268,22 @@ fn eventually(within: Duration, cond: impl Fn() -> bool) -> bool {
     cond()
 }
 
-fn drive() -> (Arc<FakeStorage>, Arc<Relayer>, Drive) {
+fn drive() -> (Arc<FakeStorage>, Arc<Coordinator>, Drive) {
     (
         Arc::new(FakeStorage::new()),
-        Relayer::new(Duration::from_secs(120)),
+        Coordinator::new(Duration::from_secs(120)),
         Drive::generate(),
     )
 }
 
 #[test]
 fn files_saved_on_one_mac_are_there_when_another_mounts_the_drive() {
-    let (store, relayer, drive) = drive();
-    let a = mount(&store, &relayer, &drive, false);
+    let (store, coordinator, drive) = drive();
+    let a = mount(&store, &coordinator, &drive, false);
     a.save("report.txt", b"written on Mac A").unwrap();
     a.unmount();
 
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
 
     assert!(!b.view.is_read_only());
     assert_eq!(b.read("report.txt"), b"written on Mac A");
@@ -286,12 +291,12 @@ fn files_saved_on_one_mac_are_there_when_another_mounts_the_drive() {
 
 #[test]
 fn while_one_mac_holds_the_lease_another_mounts_read_only_and_its_writes_fail() {
-    let (store, relayer, drive) = drive();
-    let a = mount(&store, &relayer, &drive, false);
+    let (store, coordinator, drive) = drive();
+    let a = mount(&store, &coordinator, &drive, false);
     a.save("a.txt", b"from A").unwrap();
     assert!(a.view.wait_until_committed(Duration::from_secs(10)));
 
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
 
     assert!(b.view.is_read_only());
     assert!(b.view.status().read_only);
@@ -317,25 +322,25 @@ fn while_one_mac_holds_the_lease_another_mounts_read_only_and_its_writes_fail() 
 
 #[test]
 fn a_mount_in_a_drive_nobody_holds_writes_once_the_holder_unmounts() {
-    let (store, relayer, drive) = drive();
-    let a = mount(&store, &relayer, &drive, false);
+    let (store, coordinator, drive) = drive();
+    let a = mount(&store, &coordinator, &drive, false);
     a.save("a.txt", b"one").unwrap();
     a.unmount();
 
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
     b.save("b.txt", b"two").unwrap();
 
     assert!(b.view.wait_until_committed(Duration::from_secs(10)));
-    assert_eq!(relayer.head(), b.view.head());
+    assert_eq!(coordinator.head(), b.view.head());
 }
 
 #[test]
 fn a_take_over_commits_what_the_old_holder_had_pending_before_the_new_one_writes() {
-    let (store, relayer, drive) = drive();
+    let (store, coordinator, drive) = drive();
     // A's changes wait for a minute of quiet, so they are still Pending when B asks.
     let a = {
         let device = Arc::new(Device {
-            relayer: Arc::clone(&relayer),
+            coordinator: Arc::clone(&coordinator),
             holder: LeaseHolder::generate(),
         });
         assert!(matches!(
@@ -379,7 +384,7 @@ fn a_take_over_commits_what_the_old_holder_had_pending_before_the_new_one_writes
         .unwrap();
     assert!(a.view.status().pending);
 
-    let b = mount(&store, &relayer, &drive, true);
+    let b = mount(&store, &coordinator, &drive, true);
 
     assert!(!b.view.is_read_only());
     assert_eq!(b.read("draft.txt"), b"saved on A, not yet Committed");
@@ -392,15 +397,15 @@ fn a_take_over_commits_what_the_old_holder_had_pending_before_the_new_one_writes
     assert_eq!(a.events()[0], LeaseEvent::HandingOver);
     b.save("draft.txt", b"edited on B").unwrap();
     assert!(b.view.wait_until_committed(Duration::from_secs(10)));
-    assert_eq!(relayer.head(), b.view.head());
+    assert_eq!(coordinator.head(), b.view.head());
     a.unmount();
 }
 
 #[test]
 fn a_take_over_of_a_drive_nobody_holds_gets_the_lease_at_once() {
-    let (store, relayer, drive) = drive();
+    let (store, coordinator, drive) = drive();
 
-    let b = mount(&store, &relayer, &drive, true);
+    let b = mount(&store, &coordinator, &drive, true);
 
     assert!(!b.view.is_read_only());
 }
@@ -408,17 +413,17 @@ fn a_take_over_of_a_drive_nobody_holds_gets_the_lease_at_once() {
 #[test]
 fn if_the_holder_crashes_another_mac_can_write_once_its_lease_expires() {
     let (store, _, drive) = drive();
-    let relayer = Relayer::new(Duration::from_millis(400));
-    let a = mount(&store, &relayer, &drive, false);
+    let coordinator = Coordinator::new(Duration::from_millis(400));
+    let a = mount(&store, &coordinator, &drive, false);
     a.save("a.txt", b"committed before the crash").unwrap();
     assert!(a.view.wait_until_committed(Duration::from_secs(10)));
     a.crash();
     // Timed from A's last renewal, not from the crash, so a renewal that ran late on a busy
     // machine doesn't shorten the wait.
-    let expires = relayer.lease_expires().unwrap();
+    let expires = coordinator.lease_expires().unwrap();
     assert!(expires > Instant::now());
 
-    let b = mount(&store, &relayer, &drive, true);
+    let b = mount(&store, &coordinator, &drive, true);
 
     assert!(Instant::now() >= expires);
     assert!(!b.view.is_read_only());
@@ -430,11 +435,11 @@ fn if_the_holder_crashes_another_mac_can_write_once_its_lease_expires() {
 #[test]
 fn a_holder_that_renews_keeps_its_lease_past_the_expiry() {
     let (store, _, drive) = drive();
-    let relayer = Relayer::new(Duration::from_millis(400));
-    let a = mount(&store, &relayer, &drive, false);
+    let coordinator = Coordinator::new(Duration::from_millis(400));
+    let a = mount(&store, &coordinator, &drive, false);
 
     std::thread::sleep(Duration::from_secs(1));
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
 
     assert!(b.view.is_read_only());
     a.save("a.txt", b"still writing").unwrap();
@@ -444,12 +449,12 @@ fn a_holder_that_renews_keeps_its_lease_past_the_expiry() {
 #[test]
 fn a_holder_that_lost_its_lease_turns_read_only_and_stops_committing() {
     let (store, _, drive) = drive();
-    let relayer = Relayer::new(Duration::from_millis(400));
-    let mut a = mount(&store, &relayer, &drive, false);
+    let coordinator = Coordinator::new(Duration::from_millis(400));
+    let mut a = mount(&store, &coordinator, &drive, false);
     // A stops renewing, as a Mac that went offline does, and B takes the Drive.
     drop(a.keeper.take());
     std::thread::sleep(Duration::from_millis(450));
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
     assert!(!b.view.is_read_only());
     b.save("b.txt", b"B's").unwrap();
     assert!(b.view.wait_until_committed(Duration::from_secs(10)));
@@ -464,16 +469,16 @@ fn a_holder_that_lost_its_lease_turns_read_only_and_stops_committing() {
     let status = a.view.status();
     assert!(status.pending);
     assert!(status.last_error.unwrap().contains("Writer Lease"));
-    assert_eq!(relayer.head(), b.view.head());
+    assert_eq!(coordinator.head(), b.view.head());
     assert!(a.events().is_empty());
 }
 
 #[test]
 fn a_keeper_that_finds_another_mac_holds_the_lease_turns_its_mount_read_only() {
     let (store, _, drive) = drive();
-    let relayer = Relayer::new(Duration::from_millis(400));
+    let coordinator = Coordinator::new(Duration::from_millis(400));
     let device = Arc::new(Device {
-        relayer: Arc::clone(&relayer),
+        coordinator: Arc::clone(&coordinator),
         holder: LeaseHolder::generate(),
     });
     device.claim(false).unwrap();
@@ -485,7 +490,7 @@ fn a_keeper_that_finds_another_mac_holds_the_lease_turns_its_mount_read_only() {
     ));
     // Another Mac takes the lease once A's has expired, before A's keeper renews it.
     std::thread::sleep(Duration::from_millis(450));
-    let b = mount(&store, &relayer, &drive, false);
+    let b = mount(&store, &coordinator, &drive, false);
     let events = Arc::new(Mutex::new(Vec::new()));
 
     let keeper = {
@@ -508,12 +513,12 @@ fn a_keeper_that_finds_another_mac_holds_the_lease_turns_its_mount_read_only() {
 
 #[test]
 fn unmounting_lets_go_of_the_lease_so_another_mac_writes_at_once() {
-    let (store, relayer, drive) = drive();
-    let a = mount(&store, &relayer, &drive, false);
+    let (store, coordinator, drive) = drive();
+    let a = mount(&store, &coordinator, &drive, false);
     a.unmount();
 
     let started = Instant::now();
-    let b = mount(&store, &relayer, &drive, true);
+    let b = mount(&store, &coordinator, &drive, true);
 
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(!b.view.is_read_only());
@@ -521,9 +526,9 @@ fn unmounting_lets_go_of_the_lease_so_another_mac_writes_at_once() {
 
 #[test]
 fn quitting_during_a_hand_over_does_not_wait_out_a_renewal_for_commits_that_cannot_land() {
-    let (store, relayer, drive) = drive();
+    let (store, coordinator, drive) = drive();
     let device = Arc::new(Device {
-        relayer: Arc::clone(&relayer),
+        coordinator: Arc::clone(&coordinator),
         holder: LeaseHolder::generate(),
     });
     device.claim(false).unwrap();
@@ -558,10 +563,10 @@ fn quitting_during_a_hand_over_does_not_wait_out_a_renewal_for_commits_that_cann
         .unwrap()
     };
     let id = view.create_file(ROOT, "stuck.txt", false).unwrap().id;
-    view.write(id, 0, b"can't reach the Relayer").unwrap();
-    relayer.heads_unreachable.store(true, Ordering::SeqCst);
+    view.write(id, 0, b"can't reach the Coordinator").unwrap();
+    coordinator.heads_unreachable.store(true, Ordering::SeqCst);
     let other = LeaseHolder::generate();
-    relayer.claim(other, true);
+    coordinator.claim(other, true);
     assert!(eventually(Duration::from_secs(5), || events
         .lock()
         .unwrap()
@@ -578,7 +583,7 @@ fn quitting_during_a_hand_over_does_not_wait_out_a_renewal_for_commits_that_cann
     assert!(view.status().pending);
 }
 
-/// A Mac's Relayer connection that drops the next few lease claims, as a flaky network does.
+/// A Mac's Coordinator connection that drops the next few lease claims, as a flaky network does.
 struct Flaky {
     device: Device,
     dropped: Mutex<usize>,
@@ -602,11 +607,11 @@ impl LeaseStore for Flaky {
 
 #[test]
 fn a_take_over_keeps_waiting_through_a_few_failed_calls() {
-    let (store, relayer, drive) = drive();
-    let _a = mount(&store, &relayer, &drive, false);
+    let (store, coordinator, drive) = drive();
+    let _a = mount(&store, &coordinator, &drive, false);
     let b = Flaky {
         device: Device {
-            relayer: Arc::clone(&relayer),
+            coordinator: Arc::clone(&coordinator),
             holder: LeaseHolder::generate(),
         },
         dropped: Mutex::new(0),
@@ -626,15 +631,15 @@ fn a_take_over_keeps_waiting_through_a_few_failed_calls() {
 
 #[test]
 fn a_cancelled_take_over_stops_waiting_and_leaves_the_lease_with_its_holder() {
-    let (_, relayer, _) = drive();
+    let (_, coordinator, _) = drive();
     // A Mac that holds the lease and never renews, so it never hands over.
     let a = Device {
-        relayer: Arc::clone(&relayer),
+        coordinator: Arc::clone(&coordinator),
         holder: LeaseHolder::generate(),
     };
     a.claim(false).unwrap();
     let b = Device {
-        relayer: Arc::clone(&relayer),
+        coordinator: Arc::clone(&coordinator),
         holder: LeaseHolder::generate(),
     };
     let asked = AtomicBool::new(false);
@@ -656,11 +661,11 @@ fn a_cancelled_take_over_stops_waiting_and_leaves_the_lease_with_its_holder() {
 }
 
 #[test]
-fn a_mount_that_cannot_reach_the_relayer_at_all_says_so_at_once() {
-    let (_, relayer, _) = drive();
+fn a_mount_that_cannot_reach_the_coordinator_at_all_says_so_at_once() {
+    let (_, coordinator, _) = drive();
     let b = Flaky {
         device: Device {
-            relayer,
+            coordinator,
             holder: LeaseHolder::generate(),
         },
         dropped: Mutex::new(1),

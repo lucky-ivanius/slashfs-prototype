@@ -10,14 +10,14 @@
 //!
 //! The Commit steps, as the SPEC describes them:
 //!   1. Build the Pack and compute its Merkle root locally.
-//!   2. Submit the Flow transaction (the Relayer's job in production; here we sign
-//!      directly with `--key` because the spike has no Relayer).
+//!   2. Submit the Flow transaction (the Coordinator's job in production; here we sign
+//!      directly with `--key` because the spike has no Coordinator).
 //!   3. Wait for the transaction receipt.
 //!   4. Wait for the storage nodes to see the log entry.
 //!   5. Upload the Pack's 256 KiB segments.
 //!   6. Wait until the Pack is finalized.
 //!
-//! The Head compare-and-swap (step 4.6 of the SPEC pipeline) belongs to the Relayer, so
+//! The Head compare-and-swap (step 4.6 of the SPEC pipeline) belongs to the Coordinator, so
 //! it is out of scope for this spike.
 
 use std::sync::Arc;
@@ -77,7 +77,7 @@ struct Args {
     network: Network,
 
     /// Sponsor wallet private key (hex, 0x-optional). Needs 0G for gas + storage fee.
-    /// In production the Relayer holds this (SPEC §4.2); the spike signs directly.
+    /// In production the Coordinator holds this (SPEC §4.2); the spike signs directly.
     #[arg(long, env = "PROOFS_SPIKE_KEY")]
     key: String,
 
@@ -143,7 +143,7 @@ impl StepTimings {
         //  - SPEC §9's metric is "Commit, start to Head moved \u{2264} 10 s". This TOTAL is a
         //    *lower bound* on that metric: it omits the 2 s Pending-idle trigger that
         //    starts a Commit (SPEC §5.5 step 3) and the Head compare-and-swap (step 4.6,
-        //    the Relayer's job). A PASS here does not guarantee the full Commit passes.
+        //    the Coordinator's job). A PASS here does not guarantee the full Commit passes.
         //  - Steps 4 and 6 each inherit a ~1 s floor from the SDK's poll-before-check
         //    loop (sleep 1 s, then query); that is polling granularity, not 0G latency.
         //  - Step 5 includes one redundant full-Pack Merkle rebuild and a log-existence

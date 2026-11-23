@@ -2,12 +2,12 @@
 
 import { type Hex, isHex } from "viem";
 
-import { RelayerError } from "./errors.ts";
+import { CoordinatorError } from "./errors.ts";
 
 /**
  * Reads a request body as JSON.
  *
- * @throws {RelayerError} 400 if the body is not JSON.
+ * @throws {CoordinatorError} 400 if the body is not JSON.
  */
 export async function readJson(request: { json(): Promise<unknown> }): Promise<unknown> {
   try {
@@ -17,8 +17,8 @@ export async function readJson(request: { json(): Promise<unknown> }): Promise<u
   }
 }
 
-export function badRequest(message: string): RelayerError {
-  return new RelayerError(400, "bad_request", message);
+export function badRequest(message: string): CoordinatorError {
+  return new CoordinatorError(400, "bad_request", message);
 }
 
 export function isObject(value: unknown): value is Record<string, unknown> {

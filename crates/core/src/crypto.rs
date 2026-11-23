@@ -60,7 +60,7 @@ impl std::fmt::Debug for MasterKey {
 }
 
 /// What a wrapped Drive Key holds: the Drive Key, and the Drive's name, which is sealed
-/// with it so it never reaches the Relayer in plaintext (SPEC §10, ADR-0009).
+/// with it so it never reaches the Coordinator in plaintext (SPEC §10, ADR-0009).
 pub struct UnwrappedDriveKey {
     /// The Drive Key.
     pub key: DriveKey,
@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_wrapped_drive_key_only_unwraps_for_its_own_drive() {
-        // So the Relayer can't hand one Drive's key out as another's.
+        // So the Coordinator can't hand one Drive's key out as another's.
         let master = MasterKey::generate();
         let wrapped = master
             .wrap(&[7; 32], &DriveKey::generate(), "Drive")

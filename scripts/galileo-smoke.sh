@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # The Galileo smoke test (ADR-0007, issue #8): a real `slashfs seed` into a named Drive, then
-# `slashfs cat` of every file in separate runs, against 0G Galileo through the dev Relayer. It
+# `slashfs cat` of every file in separate runs, against 0G Galileo through the dev Coordinator. It
 # then seeds again, so the Drive's Head moves on by compare-and-swap from the first Commit.
 #
 # It signs in with your own `slashfs login` session and uses your own Master Key from the
 # macOS Keychain, so run `slashfs login` first. The first time, it makes the Drive
 # `galileo-smoke` in your account; if this is your first Drive, `slashfs init` prints your
 # Recovery Phrase. Each run commits about 2.5 MiB, charged to your quota and paid with the dev
-# Relayer's gas. Run it from anywhere:
+# Coordinator's gas. Run it from anywhere:
 #
 #   scripts/galileo-smoke.sh
 #
-# SLASHFS_SMOKE_DRIVE names another Drive to use. SLASHFS_RELAYER_URL, SLASHFS_CLERK_ISSUER and
-# SLASHFS_CLERK_CLIENT_ID override the built-in Galileo Relayer and Clerk app, as they do for
+# SLASHFS_SMOKE_DRIVE names another Drive to use. SLASHFS_COORDINATOR_URL, SLASHFS_CLERK_ISSUER and
+# SLASHFS_CLERK_CLIENT_ID override the built-in Galileo Coordinator and Clerk app, as they do for
 # `slashfs` itself.
 
 set -euo pipefail

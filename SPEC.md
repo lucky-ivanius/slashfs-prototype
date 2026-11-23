@@ -5,8 +5,8 @@
 >
 > v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
-> Until #75 lands, the code still has the Writer Lease (ADR-0011) and calls the Coordinator
-> the Relayer (`relayer/`).
+> Until #75 lands, the code still has the Writer Lease (ADR-0011). The Coordinator was called
+> the Relayer (`relayer/`) until #76 renamed it.
 
 ---
 
@@ -147,10 +147,10 @@ outside the workspace, by `tools/zg-golden`, to write `crates/zg`'s golden-vecto
 
 ### 4.2 Coordinator (TypeScript on Cloudflare)
 
-A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `coordinator/`
-(`relayer/` until #75 renames it), deployed as `slashfs-coordinator-dev` and
-`slashfs-coordinator` ([ADR-0015](docs/adr/0015-relayer-renamed-coordinator.md)). It never
-sees plaintext or unwrapped keys. It provides:
+A Vite+ project (`vp`) using `@cloudflare/vite-plugin` and Wrangler, under `coordinator/`,
+deployed as `slashfs-coordinator-dev` and `slashfs-coordinator`
+([ADR-0015](docs/adr/0015-relayer-renamed-coordinator.md)). It never sees plaintext or
+unwrapped keys. It provides:
 
 - **Sign-in check:** verifies the Clerk access token on every call; only invited accounts
   pass. The Client signs in through Clerk's OAuth (authorization code with PKCE, the system

@@ -15,7 +15,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 ## Repo layout
 
 - `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `client`, `cli`, `ffi`, `zg`). It uses `cargo`, not `vp`.
-  - `crates/client` (`slashfs-client`) is what every Client does beyond the engine, shared by the CLI and the macOS app (ADR-0013): sign-in, Drives, the network services, and mounting, with take-over, waiting for Pending, the kept lease holder and the lost-Pending record. Its API carries no `clap`, no terminal output, no wording for a UI and no macOS types; it reports mounts as structured status and events. Platform pieces sit behind traits: `SecretStore`, which the CLI implements with the legacy Keychain, `RecordStore`, `MountAdapter`, `MemoryPressureSignal` and `LoginItem`. Its `macos` module has the macOS adapter (loopback NFS) and memory-pressure signal, and `testing` has fakes of the Relayer, the stores, the mount adapter and memory pressure. Nothing in Rust starts the app at login, so the macOS app has its own `LoginItem` protocol in SlashfsKit, implemented with `SMAppService`. Front-end code goes in the front end, and anything both front ends need goes here.
+  - `crates/client` (`slashfs-client`) is what every Client does beyond the engine, shared by the CLI and the macOS app (ADR-0013): sign-in, Drives, the network services, and mounting, with take-over, waiting for Pending, the kept lease holder and the lost-Pending record. Its API carries no `clap`, no terminal output, no wording for a UI and no macOS types; it reports mounts as structured status and events. Platform pieces sit behind traits: `SecretStore`, which the CLI implements with the legacy Keychain, `RecordStore`, `MountAdapter`, `MemoryPressureSignal` and `LoginItem`. Its `macos` module has the macOS adapter (loopback NFS) and memory-pressure signal, and `testing` has fakes of the Coordinator, the stores, the mount adapter and memory pressure. Nothing in Rust starts the app at login, so the macOS app has its own `LoginItem` protocol in SlashfsKit, implemented with `SMAppService`. Front-end code goes in the front end, and anything both front ends need goes here.
   - `crates/zg` (`slashfs-zg`) is the client's own minimal 0G client (ADR-0007). It knows only 0G concepts, and must not depend on the 0G SDK, `ethers` or another EVM library.
   - `crates/ffi` (`slashfs-ffi`) exposes `slashfs-client` to Swift through UniFFI, as a static library the app links. Its API has async calls and a `ClientError` whose cases a UI can tell apart, and no macOS types or English for the menu. It also holds the app's `SecretStore`, the data protection keychain. It has no tests of its own. The `uniffi-bindgen` binary needs `--features bindgen`.
 - `apps/macos/` is the macOS menu bar app (ADR-0013), outside the Cargo workspace. See `apps/macos/README.md`.
@@ -25,7 +25,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
   - Menu wording says "uploaded" and "another Mac", never "saved", "Commit" or "Pending".
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
 - `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session.
-- `relayer/` is the Relayer, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `relayer/`. The repo root has no `package.json`.
+- `coordinator/` is the Coordinator, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `coordinator/`. The repo root has no `package.json`.
 - `spikes/` holds throwaway Phase 0 experiments, outside the Cargo workspace. Don't build on them.
 
 ## Rust client checks
@@ -50,14 +50,14 @@ xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64' -derivedData
 
 `scripts/build-rust.sh` rebuilds the XCFramework and the Swift bindings; run it after every Rust change. Debug builds are signed ad hoc and keep their session in the login keychain, so running the app needs no Apple Developer team. `Config/Local.xcconfig` (see `Local.xcconfig.example`) signs it with a team, for the data protection keychain that Release builds require.
 
-## Relayer conventions
+## Coordinator conventions
 
 - Routing uses Hono. Type the app as `new Hono<{ Bindings: CloudflareBindings }>()`.
 - `CloudflareBindings` and the Workers runtime types come from `worker-configuration.d.ts`, which `vp run cf-typegen` generates from `wrangler.jsonc`. Rerun it after every change to `wrangler.jsonc` and commit the result. Never edit the file by hand, and don't add `@cloudflare/workers-types`. CI fails when the file is stale. `vp check` skips the file on purpose.
 - Tests run inside workerd through `@cloudflare/vitest-plugin`, with the top-level (Galileo) bindings. Import test APIs from `vite-plus/test`, and reach the Worker through `exports.default.fetch` from `cloudflare:workers`.
 - Don't add `vitest` as a dependency, because `vite-plus` bundles it. `pnpm-workspace.yaml` pins it through the catalog and a `vitest@*` override, so the plugin and `vp test` share one copy. After you upgrade `vite-plus`, set that pin to the version `vp toolchain vitest` reports.
 - The top-level `wrangler.jsonc` config is the dev Worker on Galileo. `env.production` is the mainnet Worker. Keep the two networks' settings apart. Deploy only through `vp run deploy:dev` or `vp run deploy:production`. The environment is fixed at build time, so a bare `wrangler deploy` ships whatever was built last.
-- Never commit secrets. Local secrets go in `relayer/.dev.vars`, which git ignores; see `.dev.vars.example`. Deployed secrets go through `vp exec wrangler secret put <NAME> [--env production]`.
+- Never commit secrets. Local secrets go in `coordinator/.dev.vars`, which git ignores; see `.dev.vars.example`. Deployed secrets go through `vp exec wrangler secret put <NAME> [--env production]`.
 
 <!--VITE PLUS START-->
 

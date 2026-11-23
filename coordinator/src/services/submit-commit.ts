@@ -20,7 +20,7 @@ import {
 import { QUOTA_BYTES } from "../durable-objects/user-quota.ts";
 import { flowAddress, publicClient, sponsorAccount } from "../lib/chain.ts";
 import { type CommitRequest, chargedBytes, packSectors } from "../lib/commit-request.ts";
-import { RelayerError, errorMessage } from "../lib/errors.ts";
+import { CoordinatorError, errorMessage } from "../lib/errors.ts";
 import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "../lib/flow.ts";
 import { getDrive } from "./drives.ts";
 
@@ -59,7 +59,7 @@ export async function submitCommit(
   const quota = env.USER_QUOTA.getByName(userId);
   const charge = await quota.charge(bytes);
   if (!charge.ok) {
-    throw new RelayerError(
+    throw new CoordinatorError(
       403,
       "quota_exceeded",
       `this Commit needs ${formatBytes(bytes)}, but only ${formatBytes(QUOTA_BYTES - charge.usedBytes)} ` +
@@ -104,7 +104,7 @@ export async function submitCommit(
   }
   if (receipt.status !== "success") {
     await quota.refund(bytes);
-    throw new RelayerError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
+    throw new CoordinatorError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
       txHash: hash,
     });
   }
@@ -148,7 +148,7 @@ async function waitForReceipt(client: PublicClient, hash: Hex): Promise<Transact
       }
     }
     if (Date.now() >= deadline) {
-      throw new RelayerError(
+      throw new CoordinatorError(
         504,
         "not_confirmed",
         `the Commit's transaction ${hash} was sent but not confirmed within ${RECEIPT_TIMEOUT_MS / 1000} s`,
@@ -159,12 +159,12 @@ async function waitForReceipt(client: PublicClient, hash: Hex): Promise<Transact
   }
 }
 
-function submissionFailed(what: string, error: unknown, txHash?: Hex): RelayerError {
-  if (error instanceof RelayerError) {
+function submissionFailed(what: string, error: unknown, txHash?: Hex): CoordinatorError {
+  if (error instanceof CoordinatorError) {
     return error;
   }
   console.error(what, error);
-  return new RelayerError(
+  return new CoordinatorError(
     502,
     "submission_failed",
     `${what}: ${errorMessage(error)}`,

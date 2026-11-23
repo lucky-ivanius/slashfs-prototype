@@ -165,7 +165,7 @@ struct MenuModelLogoutTests {
     @Test func logOutAnywayGivesUpOnWhatIsLeftWithinMomentsEvenOffline() async throws {
         let model = try await uploading()
         client.holdUnmountingAll()
-        // Offline, letting go of the Writer Leases waits for a Relayer it can't reach.
+        // Offline, letting go of the Writer Leases waits for a Coordinator it can't reach.
         client.holdUnmountingAllAfterDiscarding()
         #expect(model.answer(.logOut) == .stop)
         try await waitUntil { client.isUnmountingAll }

@@ -25,14 +25,14 @@
 //! the next start. At logout, [`Client::give_up_pending_after`] sets how long the Drives
 //! have left to upload.
 //!
-//! The Relayer and 0G are connected at the first call that needs them, once the user is
+//! The Coordinator and 0G are connected at the first call that needs them, once the user is
 //! signed in, and kept until Sign Out.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
-use slashfs_client::drives::{self, DriveDirectory, NamedDrive, RelayerDirectory};
+use slashfs_client::drives::{self, CoordinatorDirectory, DriveDirectory, NamedDrive};
 use slashfs_client::holder::kept_holder;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{
@@ -263,9 +263,9 @@ pub trait MountListener: Send + Sync {
     fn mounts_changed(&self, mounts: Vec<MountReport>);
 }
 
-/// The Relayer and 0G, signed in.
+/// The Coordinator and 0G, signed in.
 struct Connection {
-    directory: Arc<RelayerDirectory>,
+    directory: Arc<CoordinatorDirectory>,
     keys: MasterKeys,
     /// Made at the first mount: connecting asks 0G's indexer for its storage nodes.
     storage: Option<Arc<ZeroGStorage>>,
@@ -293,12 +293,12 @@ impl DriveState {
         })
     }
 
-    /// Forgets the Relayer and 0G connections, as at Sign Out.
+    /// Forgets the Coordinator and 0G connections, as at Sign Out.
     pub(crate) fn disconnect(&self) {
         *lock(&self.connection) = None;
     }
 
-    /// The Relayer and the Master Keys in `slot`, connecting first if need be.
+    /// The Coordinator and the Master Keys in `slot`, connecting first if need be.
     fn connected<'a>(
         &self,
         slot: &'a mut Option<Connection>,
@@ -317,7 +317,7 @@ impl DriveState {
         Ok(slot.insert(connection))
     }
 
-    /// Runs `work` with the Relayer and the Master Keys, connecting first if need be.
+    /// Runs `work` with the Coordinator and the Master Keys, connecting first if need be.
     fn with_connection<T>(
         &self,
         work: impl FnOnce(&Connection) -> anyhow::Result<T>,
@@ -348,7 +348,7 @@ impl DriveState {
         self.with_connection(|c| drives::recovery_phrase(c.directory.as_ref(), &c.keys))
     }
 
-    /// Drive `drive_id`, the Relayer and 0G, for mounting it, connecting first if need be.
+    /// Drive `drive_id`, the Coordinator and 0G, for mounting it, connecting first if need be.
     fn mount_parts(
         &self,
         drive_id: &[u8; 32],
@@ -400,11 +400,11 @@ impl DriveState {
 #[uniffi::export]
 impl Client {
     /// Every Drive on the account, as this Mac sees them. The first call after sign-in
-    /// connects to the Relayer.
+    /// connects to the Coordinator.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Relayer or the
+    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator or the
     /// Keychain fails.
     pub async fn drives(&self) -> Result<DriveList, ClientError> {
         let state = Arc::clone(&self.drives);
@@ -420,7 +420,7 @@ impl Client {
     /// Returns [`ClientError::DriveNameInvalid`] or [`ClientError::DriveNameTaken`] for a
     /// name it can't have, [`ClientError::NeedsRecoveryPhrase`] if the account has Drives
     /// this Mac can't open yet, and [`ClientError::Failed`] if nobody is signed in or the
-    /// Relayer or the Keychain fails.
+    /// Coordinator or the Keychain fails.
     pub async fn create_drive(&self, name: String) -> Result<CreatedDrive, ClientError> {
         let state = Arc::clone(&self.drives);
         Ok(on_thread(move || state.create(&name)).await??)
@@ -434,7 +434,7 @@ impl Client {
     /// Returns [`ClientError::RecoveryPhraseInvalid`] if `phrase` is not a Recovery Phrase,
     /// [`ClientError::NothingToRecover`] if the account has no Drives, and
     /// [`ClientError::RecoveryPhraseOpensNoDrives`] if it opens none of them; nothing is kept
-    /// then. Returns [`ClientError::Failed`] if nobody is signed in or the Relayer or the
+    /// then. Returns [`ClientError::Failed`] if nobody is signed in or the Coordinator or the
     /// Keychain fails.
     pub async fn recover(&self, phrase: String) -> Result<DriveList, ClientError> {
         let state = Arc::clone(&self.drives);
@@ -447,7 +447,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Relayer or the
+    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator or the
     /// Keychain fails.
     pub async fn recovery_phrase(&self) -> Result<Option<String>, ClientError> {
         let state = Arc::clone(&self.drives);
@@ -461,7 +461,7 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if the ID is not a Drive this Mac opens, the Drive
-    /// is still mounted here, or the Relayer, 0G or the Keychain fails.
+    /// is still mounted here, or the Coordinator, 0G or the Keychain fails.
     pub async fn mount(&self, drive_id: String) -> Result<(), ClientError> {
         let id = parse_drive_id(&drive_id)?;
         let state = Arc::clone(&self.drives);
@@ -494,7 +494,7 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if the ID is not a Drive this Mac opens, the Drive
-    /// is not mounted read-only here with nothing Pending, or the Relayer, 0G or the
+    /// is not mounted read-only here with nothing Pending, or the Coordinator, 0G or the
     /// Keychain fails.
     pub async fn take_over(&self, drive_id: String) -> Result<(), ClientError> {
         let id = parse_drive_id(&drive_id)?;

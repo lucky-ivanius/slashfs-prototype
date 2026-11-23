@@ -1,18 +1,18 @@
-//! The Relayer client (SPEC §4.2).
+//! The Coordinator client (SPEC §4.2).
 //!
-//! The Relayer pays for every 0G transaction, so the client holds no wallet. For each
+//! The Coordinator pays for every 0G transaction, so the client holds no wallet. For each
 //! Commit the client sends the Drive ID and each Pack's `length` and Merkle `nodes`, which
-//! only the client can compute because the Relayer never sees Pack bytes. The Relayer
+//! only the client can compute because the Coordinator never sees Pack bytes. The Coordinator
 //! builds the Flow submissions, sends them in one `batchSubmit` from the sponsor wallet,
 //! and answers with the transaction hash and each Pack's sequence number, read from the
 //! transaction's `Submit` events. The client never parses a receipt.
 //!
-//! The Relayer also keeps each Drive's state in its Durable Object (SPEC §4.2): the Drive
+//! The Coordinator also keeps each Drive's state in its Durable Object (SPEC §4.2): the Drive
 //! Key wrapped under the owner's Master Key, the Head, and the Writer Lease (SPEC §5.6).
-//! [`RelayerClient::list_drives`] reads the user's Drives, [`RelayerClient::create_drive`]
-//! makes one, and [`RelayerClient::move_head`] moves a Head by compare-and-swap, for the
-//! device holding the Writer Lease. [`RelayerClient::claim_lease`] claims, renews or asks
-//! to take over the lease, and [`RelayerClient::release_lease`] lets it go. Only the
+//! [`CoordinatorClient::list_drives`] reads the user's Drives, [`CoordinatorClient::create_drive`]
+//! makes one, and [`CoordinatorClient::move_head`] moves a Head by compare-and-swap, for the
+//! device holding the Writer Lease. [`CoordinatorClient::claim_lease`] claims, renews or asks
+//! to take over the lease, and [`CoordinatorClient::release_lease`] lets it go. Only the
 //! owner's account can see or change a Drive.
 //!
 //! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
@@ -32,7 +32,7 @@ use crate::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
 use crate::manifest::Location;
 use crate::storage::TxSeq;
 
-/// How long one Commit call may take. The Relayer waits up to 60 s for the receipt.
+/// How long one Commit call may take. The Coordinator waits up to 60 s for the receipt.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long a call about a Drive's state may take. Each is a few Durable Object reads.
@@ -48,7 +48,7 @@ pub struct SubmissionNode {
 }
 
 impl From<&slashfs_zg::SubmissionNode> for SubmissionNode {
-    /// A node of the Pack's tree as `slashfs-zg` computes it, in the Relayer's terms.
+    /// A node of the Pack's tree as `slashfs-zg` computes it, in the Coordinator's terms.
     fn from(node: &slashfs_zg::SubmissionNode) -> Self {
         Self {
             root: node.root,
@@ -57,7 +57,7 @@ impl From<&slashfs_zg::SubmissionNode> for SubmissionNode {
     }
 }
 
-/// What the Relayer needs to know about one Pack: its size and its Merkle `nodes`.
+/// What the Coordinator needs to know about one Pack: its size and its Merkle `nodes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackSubmission {
     /// The Pack's size in bytes.
@@ -75,7 +75,7 @@ pub struct CommitReceipt {
     pub tx_seqs: Vec<TxSeq>,
 }
 
-/// A Drive as the Relayer keeps it for its owner.
+/// A Drive as the Coordinator keeps it for its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveRecord {
     /// The Drive ID.
@@ -86,7 +86,7 @@ pub struct DriveRecord {
     pub head: Option<Head>,
 }
 
-/// The signed-in user's Drives, as the Relayer lists them.
+/// The signed-in user's Drives, as the Coordinator lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveListing {
     /// The user's Clerk user ID, which names their account.
@@ -95,13 +95,13 @@ pub struct DriveListing {
     pub drives: Vec<DriveRecord>,
 }
 
-/// Why the Relayer refused or failed a call.
+/// Why the Coordinator refused or failed a call.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum RelayerError {
+pub enum CoordinatorError {
     /// The sign-in token is missing, expired or not accepted. The message says to run
     /// `slashfs login`.
-    #[error("the Relayer did not accept your sign-in: {0}")]
+    #[error("the Coordinator did not accept your sign-in: {0}")]
     NotSignedIn(String),
 
     /// The Commit would take the user past their quota. Nothing was sent.
@@ -129,17 +129,17 @@ pub enum RelayerError {
     #[error("{0}")]
     NotLeaseHolder(String),
 
-    /// The Relayer refused or failed the call for another reason.
-    #[error("the Relayer refused the call (HTTP {status}): {message}")]
+    /// The Coordinator refused or failed the call for another reason.
+    #[error("the Coordinator refused the call (HTTP {status}): {message}")]
     Refused {
         /// The HTTP status.
         status: u16,
-        /// The Relayer's explanation.
+        /// The Coordinator's explanation.
         message: String,
     },
 
-    /// The Relayer could not be reached, or did not answer in time.
-    #[error("could not reach the Relayer at {url}")]
+    /// The Coordinator could not be reached, or did not answer in time.
+    #[error("could not reach the Coordinator at {url}")]
     Unreachable {
         /// The URL that was called.
         url: String,
@@ -148,12 +148,12 @@ pub enum RelayerError {
         source: reqwest::Error,
     },
 
-    /// The Relayer answered with something this client cannot read.
-    #[error("the Relayer sent an answer slashfs cannot read: {0}")]
+    /// The Coordinator answered with something this client cannot read.
+    #[error("the Coordinator sent an answer slashfs cannot read: {0}")]
     BadResponse(String),
 }
 
-/// Where a [`RelayerClient`] gets the user's sign-in token, once per call.
+/// Where a [`CoordinatorClient`] gets the user's sign-in token, once per call.
 ///
 /// It is called on a thread that may block, so it may read the Keychain or refresh the
 /// token over the network.
@@ -176,32 +176,32 @@ impl AccessToken for FixedToken {
     }
 }
 
-/// Talks to the Relayer on behalf of one signed-in user.
+/// Talks to the Coordinator on behalf of one signed-in user.
 #[derive(Clone)]
-pub struct RelayerClient {
+pub struct CoordinatorClient {
     http: reqwest::Client,
     base_url: String,
     token: Arc<dyn AccessToken>,
 }
 
-impl std::fmt::Debug for RelayerClient {
+impl std::fmt::Debug for CoordinatorClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the token.
-        f.debug_struct("RelayerClient")
+        f.debug_struct("CoordinatorClient")
             .field("base_url", &self.base_url)
             .finish_non_exhaustive()
     }
 }
 
-impl RelayerClient {
-    /// A client for the Relayer at `base_url`, signed in with `access_token` for as long
+impl CoordinatorClient {
+    /// A client for the Coordinator at `base_url`, signed in with `access_token` for as long
     /// as it lasts.
     #[must_use]
     pub fn new(base_url: &str, access_token: String) -> Self {
         Self::with_token(base_url, Arc::new(FixedToken(access_token)))
     }
 
-    /// A client for the Relayer at `base_url` that asks `token` for the sign-in token
+    /// A client for the Coordinator at `base_url` that asks `token` for the sign-in token
     /// before each call.
     #[must_use]
     pub fn with_token(base_url: &str, token: Arc<dyn AccessToken>) -> Self {
@@ -212,18 +212,18 @@ impl RelayerClient {
         }
     }
 
-    /// Asks the Relayer to submit one Commit's Packs, and returns the transaction hash and
+    /// Asks the Coordinator to submit one Commit's Packs, and returns the transaction hash and
     /// each Pack's sequence number.
     ///
     /// # Errors
     ///
-    /// Returns a [`RelayerError`] if the user is not signed in, does not own the Drive, is
-    /// over quota, the Relayer cannot be reached, or the submission fails.
+    /// Returns a [`CoordinatorError`] if the user is not signed in, does not own the Drive, is
+    /// over quota, the Coordinator cannot be reached, or the submission fails.
     pub async fn submit_commit(
         &self,
         drive_id: &[u8; 32],
         packs: &[PackSubmission],
-    ) -> Result<CommitReceipt, RelayerError> {
+    ) -> Result<CommitReceipt, CoordinatorError> {
         let body = CommitRequest {
             drive_id: hex_bytes(drive_id),
             packs: packs
@@ -254,9 +254,9 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns a [`RelayerError`] if the user is not signed in, the Relayer cannot be
+    /// Returns a [`CoordinatorError`] if the user is not signed in, the Coordinator cannot be
     /// reached, or its answer is malformed.
-    pub async fn list_drives(&self) -> Result<DriveListing, RelayerError> {
+    pub async fn list_drives(&self) -> Result<DriveListing, CoordinatorError> {
         let listed: DriveList = self
             .call(Method::GET, "/v1/drives", None::<&()>, DRIVE_TIMEOUT)
             .await?;
@@ -275,13 +275,13 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayerError::DriveExists`] if the ID is taken, or another
-    /// [`RelayerError`] if the call fails.
+    /// Returns [`CoordinatorError::DriveExists`] if the ID is taken, or another
+    /// [`CoordinatorError`] if the call fails.
     pub async fn create_drive(
         &self,
         drive_id: &[u8; 32],
         wrapped_key: &[u8],
-    ) -> Result<DriveRecord, RelayerError> {
+    ) -> Result<DriveRecord, CoordinatorError> {
         let body = NewDrive {
             drive_id: hex_bytes(drive_id),
             wrapped_key: hex_bytes(wrapped_key),
@@ -298,17 +298,17 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayerError::HeadMoved`], with the current Head, if the Head moved in
-    /// the meantime; [`RelayerError::NotLeaseHolder`] if `holder` does not hold the Writer
-    /// Lease; [`RelayerError::DriveNotFound`] if the user owns no such Drive; or another
-    /// [`RelayerError`] if the call fails.
+    /// Returns [`CoordinatorError::HeadMoved`], with the current Head, if the Head moved in
+    /// the meantime; [`CoordinatorError::NotLeaseHolder`] if `holder` does not hold the Writer
+    /// Lease; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or another
+    /// [`CoordinatorError`] if the call fails.
     pub async fn move_head(
         &self,
         drive_id: &[u8; 32],
         holder: &LeaseHolder,
         expected: Option<Head>,
         head: Head,
-    ) -> Result<(), RelayerError> {
+    ) -> Result<(), CoordinatorError> {
         let body = MoveHead {
             holder: hex_bytes(holder.as_bytes()),
             expected: expected.map(HeadBody::from),
@@ -327,14 +327,14 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayerError::DriveNotFound`] if the user owns no such Drive, or another
-    /// [`RelayerError`] if the call fails.
+    /// Returns [`CoordinatorError::DriveNotFound`] if the user owns no such Drive, or another
+    /// [`CoordinatorError`] if the call fails.
     pub async fn claim_lease(
         &self,
         drive_id: &[u8; 32],
         holder: &LeaseHolder,
         take_over: bool,
-    ) -> Result<LeaseClaim, RelayerError> {
+    ) -> Result<LeaseClaim, CoordinatorError> {
         let body = ClaimLease {
             holder: hex_bytes(holder.as_bytes()),
             take_over,
@@ -351,13 +351,13 @@ impl RelayerClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayerError::DriveNotFound`] if the user owns no such Drive, or another
-    /// [`RelayerError`] if the call fails.
+    /// Returns [`CoordinatorError::DriveNotFound`] if the user owns no such Drive, or another
+    /// [`CoordinatorError`] if the call fails.
     pub async fn release_lease(
         &self,
         drive_id: &[u8; 32],
         holder: &LeaseHolder,
-    ) -> Result<(), RelayerError> {
+    ) -> Result<(), CoordinatorError> {
         let path = format!(
             "/v1/drives/{}/lease/{}",
             hex_bytes(drive_id),
@@ -369,17 +369,17 @@ impl RelayerClient {
         Ok(())
     }
 
-    /// Calls the Relayer and reads its JSON answer, turning a refusal into a
-    /// [`RelayerError`].
+    /// Calls the Coordinator and reads its JSON answer, turning a refusal into a
+    /// [`CoordinatorError`].
     async fn call<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: Option<&B>,
         timeout: Duration,
-    ) -> Result<T, RelayerError> {
+    ) -> Result<T, CoordinatorError> {
         let url = format!("{}{path}", self.base_url);
-        let unreachable = |source| RelayerError::Unreachable {
+        let unreachable = |source| CoordinatorError::Unreachable {
             url: url.clone(),
             source,
         };
@@ -387,8 +387,10 @@ impl RelayerClient {
         let token = Arc::clone(&self.token);
         let access_token = tokio::task::spawn_blocking(move || token.access_token())
             .await
-            .map_err(|_| RelayerError::NotSignedIn("reading the sign-in session failed".into()))?
-            .map_err(RelayerError::NotSignedIn)?;
+            .map_err(|_| {
+                CoordinatorError::NotSignedIn("reading the sign-in session failed".into())
+            })?
+            .map_err(CoordinatorError::NotSignedIn)?;
         let mut request = self
             .http
             .request(method, &url)
@@ -402,30 +404,30 @@ impl RelayerClient {
         let text = response.text().await.map_err(unreachable)?;
         if status.is_success() {
             return serde_json::from_str(&text)
-                .map_err(|e| RelayerError::BadResponse(e.to_string()));
+                .map_err(|e| CoordinatorError::BadResponse(e.to_string()));
         }
         Err(refusal(status, &text))
     }
 }
 
-/// The error for a Relayer answer that is not a success.
-fn refusal(status: reqwest::StatusCode, text: &str) -> RelayerError {
-    // The Relayer names each refusal with a stable code; the status alone is ambiguous.
+/// The error for a Coordinator answer that is not a success.
+fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
+    // The Coordinator names each refusal with a stable code; the status alone is ambiguous.
     let refusal = serde_json::from_str::<ErrorResponse>(text).unwrap_or(ErrorResponse {
         error: String::new(),
         message: status.to_string(),
         head: None,
     });
     match refusal.error.as_str() {
-        "not_signed_in" => RelayerError::NotSignedIn(refusal.message),
-        "quota_exceeded" => RelayerError::QuotaExceeded(refusal.message),
-        "drive_not_found" => RelayerError::DriveNotFound(refusal.message),
-        "drive_exists" => RelayerError::DriveExists(refusal.message),
-        "head_moved" => RelayerError::HeadMoved {
+        "not_signed_in" => CoordinatorError::NotSignedIn(refusal.message),
+        "quota_exceeded" => CoordinatorError::QuotaExceeded(refusal.message),
+        "drive_not_found" => CoordinatorError::DriveNotFound(refusal.message),
+        "drive_exists" => CoordinatorError::DriveExists(refusal.message),
+        "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },
-        "not_lease_holder" => RelayerError::NotLeaseHolder(refusal.message),
-        _ => RelayerError::Refused {
+        "not_lease_holder" => CoordinatorError::NotLeaseHolder(refusal.message),
+        _ => CoordinatorError::Refused {
             status: status.as_u16(),
             message: refusal.message,
         },
@@ -490,9 +492,9 @@ struct DriveBody {
 }
 
 impl DriveBody {
-    fn parse(self) -> Result<DriveRecord, RelayerError> {
+    fn parse(self) -> Result<DriveRecord, CoordinatorError> {
         let drive_id = from_hex(&self.drive_id)?.try_into().map_err(|_| {
-            RelayerError::BadResponse(format!("{} is not a Drive ID", self.drive_id))
+            CoordinatorError::BadResponse(format!("{} is not a Drive ID", self.drive_id))
         })?;
         Ok(DriveRecord {
             drive_id,
@@ -600,10 +602,10 @@ fn hex_bytes(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
-fn from_hex(text: &str) -> Result<Vec<u8>, RelayerError> {
+fn from_hex(text: &str) -> Result<Vec<u8>, CoordinatorError> {
     text.strip_prefix("0x")
         .and_then(|digits| hex::decode(digits).ok())
-        .ok_or_else(|| RelayerError::BadResponse(format!("{text} is not 0x-prefixed hex")))
+        .ok_or_else(|| CoordinatorError::BadResponse(format!("{text} is not 0x-prefixed hex")))
 }
 
 #[cfg(test)]
@@ -648,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn sends_the_drive_id_and_each_packs_length_and_nodes_and_returns_the_sequence_numbers() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let expected_body = json!({
             "driveId": format!("0xab{}01", "00".repeat(30)),
             "packs": [
@@ -659,7 +661,7 @@ mod tests {
                 ] },
             ],
         });
-        let call = relayer
+        let call = coordinator
             .mock("POST", "/v1/commits")
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(expected_body))
@@ -670,7 +672,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let receipt = client.submit_commit(&drive(), &packs()).await.unwrap();
 
         call.assert_async().await;
@@ -685,8 +687,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_sign_in_says_to_log_in_again() {
-        let mut relayer = mockito::Server::new_async().await;
-        relayer
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
             .mock("POST", "/v1/commits")
             .with_status(401)
             .with_body(
@@ -696,10 +698,10 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
 
-        assert!(matches!(err, RelayerError::NotSignedIn(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::NotSignedIn(_)), "{err:?}");
         assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 
@@ -717,9 +719,9 @@ mod tests {
 
     #[tokio::test]
     async fn each_call_carries_the_token_its_source_gives_at_that_moment() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let mut listed = |token: &str| {
-            relayer
+            coordinator
                 .mock("GET", "/v1/drives")
                 .match_header("authorization", format!("Bearer {token}").as_str())
                 .with_body(json!({ "userId": "user_1", "drives": [] }).to_string())
@@ -728,7 +730,8 @@ mod tests {
         let first = listed("token-1").create_async().await;
         let second = listed("token-2").create_async().await;
 
-        let client = RelayerClient::with_token(&relayer.url(), Arc::new(Rotating::default()));
+        let client =
+            CoordinatorClient::with_token(&coordinator.url(), Arc::new(Rotating::default()));
         client.list_drives().await.unwrap();
         client.list_drives().await.unwrap();
 
@@ -745,29 +748,29 @@ mod tests {
             }
         }
 
-        let client = RelayerClient::with_token("http://127.0.0.1:9", Arc::new(SignedOut));
+        let client = CoordinatorClient::with_token("http://127.0.0.1:9", Arc::new(SignedOut));
         let err = client.list_drives().await.unwrap_err();
 
-        assert!(matches!(err, RelayerError::NotSignedIn(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::NotSignedIn(_)), "{err:?}");
         assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 
     #[tokio::test]
-    async fn an_over_quota_refusal_carries_the_relayers_explanation() {
-        let mut relayer = mockito::Server::new_async().await;
+    async fn an_over_quota_refusal_carries_the_coordinators_explanation() {
+        let mut coordinator = mockito::Server::new_async().await;
         let explanation =
             "this Commit needs 64.00 GiB, but only 36.00 GiB of your 100.00 GiB quota is left";
-        relayer
+        coordinator
             .mock("POST", "/v1/commits")
             .with_status(403)
             .with_body(json!({ "error": "quota_exceeded", "message": explanation }).to_string())
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
 
-        assert!(matches!(err, RelayerError::QuotaExceeded(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::QuotaExceeded(_)), "{err:?}");
         assert!(err.to_string().contains(explanation), "{err}");
     }
 
@@ -783,9 +786,9 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_drive_sends_its_id_and_wrapped_key() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let drive_id = format!("0xab{}01", "00".repeat(30));
-        let call = relayer
+        let call = coordinator
             .mock("POST", "/v1/drives")
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(
@@ -798,7 +801,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         client.create_drive(&drive(), &[1, 2, 255]).await.unwrap();
 
         call.assert_async().await;
@@ -806,8 +809,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_taken_drive_id_is_its_own_error() {
-        let mut relayer = mockito::Server::new_async().await;
-        relayer
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
             .mock("POST", "/v1/drives")
             .with_status(409)
             .with_body(
@@ -817,16 +820,16 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client.create_drive(&drive(), &[1]).await.unwrap_err();
 
-        assert!(matches!(err, RelayerError::DriveExists(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::DriveExists(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn listing_drives_reads_each_wrapped_key_and_head() {
-        let mut relayer = mockito::Server::new_async().await;
-        relayer
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
             .mock("GET", "/v1/drives")
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .with_body(
@@ -840,7 +843,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let listed = client.list_drives().await.unwrap();
 
         assert_eq!(listed.user_id, "user_alice");
@@ -863,8 +866,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_drive_with_a_malformed_id_is_a_bad_response() {
-        let mut relayer = mockito::Server::new_async().await;
-        relayer
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
             .mock("GET", "/v1/drives")
             .with_body(
                 json!({ "userId": "user_alice", "drives": [{ "driveId": "0x1234", "wrappedKey": "0x01", "head": null }] })
@@ -873,13 +876,13 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client.list_drives().await.unwrap_err();
 
-        assert!(matches!(err, RelayerError::BadResponse(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::BadResponse(_)), "{err:?}");
     }
 
-    /// The holder the lease tests use, and its hex as the Relayer sees it.
+    /// The holder the lease tests use, and its hex as the Coordinator sees it.
     fn holder() -> (LeaseHolder, String) {
         let bytes = [0x5a; 32];
         (
@@ -890,10 +893,10 @@ mod tests {
 
     #[tokio::test]
     async fn moving_the_head_names_the_lease_holder_the_head_it_expects_and_the_new_one() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
         let (holder, holder_hex) = holder();
-        let call = relayer
+        let call = coordinator
             .mock("PUT", path.as_str())
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(json!({
@@ -907,7 +910,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         client
             .move_head(&drive(), &holder, None, head(42))
             .await
@@ -918,9 +921,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_head_move_from_a_device_without_the_lease_is_its_own_error() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
-        relayer
+        coordinator
             .mock("PUT", path.as_str())
             .with_status(409)
             .with_body(
@@ -930,18 +933,21 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
             .move_head(&drive(), &holder().0, None, head(1))
             .await
             .unwrap_err();
 
-        assert!(matches!(err, RelayerError::NotLeaseHolder(_)), "{err:?}");
+        assert!(
+            matches!(err, CoordinatorError::NotLeaseHolder(_)),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
     async fn claiming_the_lease_names_the_holder_and_reads_who_holds_it_and_the_head() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/lease", "00".repeat(30));
         let (holder, holder_hex) = holder();
         let answers = [
@@ -976,7 +982,7 @@ mod tests {
             ),
         ];
         for (take_over, answer, expected) in answers {
-            let call = relayer
+            let call = coordinator
                 .mock("PUT", path.as_str())
                 .match_header("authorization", format!("Bearer {TOKEN}").as_str())
                 .match_body(Matcher::Json(
@@ -986,7 +992,7 @@ mod tests {
                 .create_async()
                 .await;
 
-            let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+            let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
             let claim = client
                 .claim_lease(&drive(), &holder, take_over)
                 .await
@@ -1000,9 +1006,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_lease_status_is_a_bad_response() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/lease", "00".repeat(30));
-        relayer
+        coordinator
             .mock("PUT", path.as_str())
             .with_body(
                 json!({ "status": "borrowed", "handOver": false, "expiresInMs": 1, "head": null })
@@ -1011,28 +1017,28 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
             .claim_lease(&drive(), &holder().0, false)
             .await
             .unwrap_err();
 
-        assert!(matches!(err, RelayerError::BadResponse(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::BadResponse(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn releasing_the_lease_names_the_holder() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let (holder, holder_hex) = holder();
         let path = format!("/v1/drives/0xab{}01/lease/{holder_hex}", "00".repeat(30));
-        let call = relayer
+        let call = coordinator
             .mock("DELETE", path.as_str())
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .with_body(json!({ "status": "handed_over" }).to_string())
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         client.release_lease(&drive(), &holder).await.unwrap();
 
         call.assert_async().await;
@@ -1040,9 +1046,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_head_that_moved_on_comes_back_with_the_current_head() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
-        relayer
+        coordinator
             .mock("PUT", path.as_str())
             .match_body(Matcher::PartialJson(json!({
                 "expected": { "txSeq": 41, "offset": 4096, "length": 120 },
@@ -1059,23 +1065,23 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
             .move_head(&drive(), &holder().0, Some(head(41)), head(42))
             .await
             .unwrap_err();
 
         assert!(
-            matches!(err, RelayerError::HeadMoved { current: Some(h) } if h == head(43)),
+            matches!(err, CoordinatorError::HeadMoved { current: Some(h) } if h == head(43)),
             "{err:?}"
         );
     }
 
     #[tokio::test]
     async fn a_drive_the_account_does_not_own_is_not_found() {
-        let mut relayer = mockito::Server::new_async().await;
+        let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
-        relayer
+        coordinator
             .mock("PUT", path.as_str())
             .with_status(404)
             .with_body(
@@ -1085,19 +1091,19 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
             .move_head(&drive(), &holder().0, None, head(1))
             .await
             .unwrap_err();
 
-        assert!(matches!(err, RelayerError::DriveNotFound(_)), "{err:?}");
+        assert!(matches!(err, CoordinatorError::DriveNotFound(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_failed_submission_reports_the_status_and_message() {
-        let mut relayer = mockito::Server::new_async().await;
-        relayer
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
             .mock("POST", "/v1/commits")
             .with_status(502)
             .with_body(
@@ -1107,7 +1113,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = RelayerClient::new(&relayer.url(), TOKEN.to_string());
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client.submit_commit(&drive(), &packs()).await.unwrap_err();
 
         let text = err.to_string();

@@ -12,17 +12,17 @@ use crate::keychain::Keychain;
 use crate::status::human_duration;
 
 pub use slashfs_client::drives::{
-    DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, RelayerDirectory, check_name, init, open,
+    CoordinatorDirectory, DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, check_name, init, open,
     recover,
 };
 
-/// The user's Drives on `network`'s Relayer, signed in with the Keychain session, and the
+/// The user's Drives on `network`'s Coordinator, signed in with the Keychain session, and the
 /// Keychain's Master Keys for that network's accounts.
 ///
 /// # Errors
 ///
 /// Returns an error telling the user to run `slashfs login` if they are not signed in.
-pub fn signed_in(network: Network) -> Result<(RelayerDirectory, MasterKeys)> {
+pub fn signed_in(network: Network) -> Result<(CoordinatorDirectory, MasterKeys)> {
     slashfs_client::drives::signed_in(network, Keychain::shared())
 }
 

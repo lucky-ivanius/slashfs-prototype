@@ -48,7 +48,7 @@ pub struct DriveStatus {
     pub last_commit: Option<LastCommit>,
     /// On a read-only mount, since when the Head it shows is known to have been the
     /// Drive's latest: when the mount read it, or when its own last Commit landed. The
-    /// Relayer keeps no time for a Head, so this is not when the Head was made.
+    /// Coordinator keeps no time for a Head, so this is not when the Head was made.
     pub head_as_of: Option<SystemTime>,
     /// Why the latest Commit failed, if it did: the engine's own words, for diagnostics.
     pub last_error: Option<String>,

@@ -529,7 +529,7 @@ impl MountHandle {
 }
 
 /// Mounts `drive` on a thread of its own, as the module docs describe. `storage` is where
-/// its content lives, and `directory` the Relayer that keeps its Head and Writer Lease.
+/// its content lives, and `directory` the Coordinator that keeps its Head and Writer Lease.
 /// `events` hears what happens to the mount, on the mount's own threads.
 ///
 /// # Errors

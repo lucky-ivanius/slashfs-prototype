@@ -7,7 +7,7 @@
  * { "driveId": "0x<32 bytes>", "wrappedKey": "0x<72 to 512 bytes>" }
  * ```
  *
- * The Relayer can't open `wrappedKey` and never tries. Its Head moves by compare-and-swap:
+ * The Coordinator can't open `wrappedKey` and never tries. Its Head moves by compare-and-swap:
  * the client names the Head its Commit started from (`null` before the first Commit) and the
  * Head to move to. Only the device holding the Writer Lease may move it, so the client names
  * itself as `holder` too.
@@ -56,7 +56,7 @@ export type ClaimLeaseRequest = { holder: LeaseHolder; takeOver: boolean };
 /**
  * Validates a Drive ID from a path or a body, and returns it in lowercase.
  *
- * @throws {RelayerError} 400 if it is not 32 bytes of hex.
+ * @throws {CoordinatorError} 400 if it is not 32 bytes of hex.
  */
 export function parseDriveId(value: unknown): Hex {
   if (!isBytes32(value)) {
@@ -65,7 +65,7 @@ export function parseDriveId(value: unknown): Hex {
   return value.toLowerCase() as Hex;
 }
 
-/** @throws {RelayerError} 400 naming the first problem found. */
+/** @throws {CoordinatorError} 400 naming the first problem found. */
 export function parseCreateDrive(body: unknown): CreateDriveRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
@@ -83,7 +83,7 @@ export function parseCreateDrive(body: unknown): CreateDriveRequest {
 /**
  * Validates a Writer Lease holder ID from a path or a body, and returns it in lowercase.
  *
- * @throws {RelayerError} 400 if it is not 32 bytes of hex.
+ * @throws {CoordinatorError} 400 if it is not 32 bytes of hex.
  */
 export function parseHolder(value: unknown): LeaseHolder {
   const holder = typeof value === "string" ? value.toLowerCase() : value;
@@ -97,7 +97,7 @@ function isLeaseHolder(value: unknown): value is LeaseHolder {
   return isBytes32(value) && value === value.toLowerCase();
 }
 
-/** @throws {RelayerError} 400 naming the first problem found. */
+/** @throws {CoordinatorError} 400 naming the first problem found. */
 export function parseMoveHead(body: unknown): MoveHeadRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
@@ -112,7 +112,7 @@ export function parseMoveHead(body: unknown): MoveHeadRequest {
   };
 }
 
-/** @throws {RelayerError} 400 naming the first problem found. */
+/** @throws {CoordinatorError} 400 naming the first problem found. */
 export function parseClaimLease(body: unknown): ClaimLeaseRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");

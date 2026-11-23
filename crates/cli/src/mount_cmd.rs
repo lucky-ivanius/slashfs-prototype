@@ -8,7 +8,7 @@
 //! mount's events into messages on stderr, and its errors into ones that name `slashfs`
 //! commands.
 //!
-//! The Drive is named: its Head comes from the Relayer and its Drive Key from the
+//! The Drive is named: its Head comes from the Coordinator and its Drive Key from the
 //! Keychain's Master Key (issue #8). One Mac at a time writes to a Drive: the one holding
 //! its Writer Lease (issue #12, SPEC §5.6). With `--take-over`, `mount` asks the Mac
 //! holding it to hand it over, and waits; Ctrl-C stops waiting.
@@ -32,7 +32,7 @@ use crate::keychain::Keychain;
 use crate::status::{self, human_bytes, human_duration};
 
 /// Mounts the Drive called `name` as of its Head and serves it until it is unmounted,
-/// then Commits whatever is still Pending. The Head comes from the Relayer and the Drive
+/// then Commits whatever is still Pending. The Head comes from the Coordinator and the Drive
 /// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty.
 ///
 /// The mount is read-write if this Mac gets the Drive's Writer Lease, and read-only if
@@ -42,7 +42,7 @@ use crate::status::{self, human_bytes, human_duration};
 ///
 /// Returns an error if the name is not valid, the mountpoint is not an empty folder or
 /// already has something mounted on it, the Drive is already mounted on this Mac, the
-/// user is not signed in or has no such Drive, the Relayer or 0G cannot be reached, the
+/// user is not signed in or has no such Drive, the Coordinator or 0G cannot be reached, the
 /// mount fails, the server stops while mounted, or changes could not be Committed before
 /// quitting.
 pub fn mount(

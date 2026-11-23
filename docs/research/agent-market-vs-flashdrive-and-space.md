@@ -165,9 +165,9 @@ is a decision the alpha has to make.
 
 - **Keys for recipients.** Each account and each agent needs a key pair, for example X25519
   derived from the Master Key. Sharing a Drive wraps its Drive Key to the recipient's public key.
-  The Relayer stores the wrapped copies and never sees the key itself.
-- **Read access is cryptographic only.** Packs on 0G can be fetched by anyone, so the Relayer
-  can't stop a reader who holds the key. The Relayer can enforce only *write* access, by
+  The Coordinator stores the wrapped copies and never sees the key itself.
+- **Read access is cryptographic only.** Packs on 0G can be fetched by anyone, so the Coordinator
+  can't stop a reader who holds the key. The Coordinator can enforce only *write* access, by
   refusing to move the Head (as ADR-0011 already does).
 - **Revocation is partial.** Whoever has held a Drive Key can read every Pack encrypted under it
   for as long as 0G keeps that Pack. Revoking a member means rotating to a new key for future
@@ -187,7 +187,7 @@ is a decision the alpha has to make.
 | Option | What users get | Cost to build | Trade-offs |
 |---|---|---|---|
 | **A. Live readers, one writer, many Drives** | Each agent writes its own Drive and mounts teammates' Drives read-only, following their Head live through the Durable Object push SPEC §11 already plans. Lease handover stays for humans. | Smallest. The Durable Object already holds the Head and lease. | No shared writable folder, so agents use a mailbox pattern. Easy to explain, and conflict-free. |
-| **B. Several writers with compare-and-swap and client merge** | Several agents write one Drive. A Commit that loses the Head compare-and-swap fetches the new Head, merges the Manifest trees on the client, and Commits again. Different paths merge, and a clash on the same file leaves a conflict copy. | Large. The tree merge runs on the client, because the Relayer can't read Manifests. Every retry is another 0G transaction. | Matches FlashDrive. Conflicts cost gas and seconds, and contention between many agents gets expensive. |
+| **B. Several writers with compare-and-swap and client merge** | Several agents write one Drive. A Commit that loses the Head compare-and-swap fetches the new Head, merges the Manifest trees on the client, and Commits again. Different paths merge, and a clash on the same file leaves a conflict copy. | Large. The tree merge runs on the client, because the Coordinator can't read Manifests. Every retry is another 0G transaction. | Matches FlashDrive. Conflicts cost gas and seconds, and contention between many agents gets expensive. |
 | **C. Encrypted change log in the Durable Object, checkpointed to 0G** | Changes reach other mounts in under a second. Chunks still go to 0G, and the Manifest is checkpointed to 0G every N seconds or N changes. | Large; it changes ADR-0003 and ADR-0005. | Removes the per-Commit gas and latency problem from §2, and makes B cheaper to run. Recent changes live only in the Durable Object (encrypted) until the checkpoint, so the history is verifiable only up to the last checkpoint. |
 
 Recommended alpha cut: **A plus sharing**, built so that B or C can follow:

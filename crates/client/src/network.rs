@@ -2,17 +2,17 @@
 //! uses.
 //!
 //! Drives live on 0G, and their state (the wrapped Drive Key and the Head) lives in the
-//! network's Relayer, so a Drive seeded in one run can be read or mounted in another.
-//! Commits are paid for by the Relayer (SPEC §4.2): they need a sign-in session for the
+//! network's Coordinator, so a Drive seeded in one run can be read or mounted in another.
+//! Commits are paid for by the Coordinator (SPEC §4.2): they need a sign-in session for the
 //! network, and no wallet. Reading 0G itself needs no sign-in.
 //!
-//! Each 0G network has its own Relayer and Clerk app, built in. Galileo's are live; mainnet's
-//! are placeholders until the production Relayer and Clerk instance exist.
-//! [`RELAYER_URL_ENV`], [`CLERK_ISSUER_ENV`] and [`CLERK_CLIENT_ID_ENV`] override them.
+//! Each 0G network has its own Coordinator and Clerk app, built in. Galileo's are live; mainnet's
+//! are placeholders until the production Coordinator and Clerk instance exist.
+//! [`COORDINATOR_URL_ENV`], [`CLERK_ISSUER_ENV`] and [`CLERK_CLIENT_ID_ENV`] override them.
 
 use anyhow::{Context, Result, bail};
 
-use slashfs_core::relayer::RelayerClient;
+use slashfs_core::coordinator::CoordinatorClient;
 use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
 use std::sync::Arc;
@@ -20,8 +20,8 @@ use std::sync::Arc;
 use crate::secrets::SecretStore;
 use crate::sign_in::{self, ClerkApp};
 
-/// Overrides the network's Relayer URL.
-pub const RELAYER_URL_ENV: &str = "SLASHFS_RELAYER_URL";
+/// Overrides the network's Coordinator URL.
+pub const COORDINATOR_URL_ENV: &str = "SLASHFS_COORDINATOR_URL";
 /// Overrides the network's Clerk issuer (the instance's Frontend API URL).
 pub const CLERK_ISSUER_ENV: &str = "SLASHFS_CLERK_ISSUER";
 /// Overrides the network's Clerk OAuth client ID.
@@ -53,8 +53,8 @@ impl Network {
 /// The slashfs services for one 0G network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Services {
-    /// The Relayer that pays for Commits and keeps each Drive's state.
-    pub relayer_url: String,
+    /// The Coordinator that pays for Commits and keeps each Drive's state.
+    pub coordinator_url: String,
     /// The Clerk app users sign in through.
     pub clerk: ClerkApp,
 }
@@ -66,14 +66,14 @@ impl Services {
     ///
     /// Returns an error for a network whose services are still placeholders.
     pub fn for_network(network: Network) -> Result<Self> {
-        let (relayer, issuer, client_id) = match network {
+        let (coordinator, issuer, client_id) = match network {
             Network::Galileo => (
-                "https://slashfs-relayer-dev.luckzivanius.workers.dev",
+                "https://slashfs-coordinator-dev.luckzivanius.workers.dev",
                 "https://ultimate-lacewing-7485.clerk.accounts.dev",
                 "uUuvXGTAvTQrknxs",
             ),
             Network::Mainnet => (
-                "https://slashfs-relayer.REPLACE-ME.workers.dev",
+                "https://slashfs-coordinator.REPLACE-ME.workers.dev",
                 "https://clerk.REPLACE-ME.example",
                 "REPLACE_ME",
             ),
@@ -82,7 +82,7 @@ impl Services {
             let value = std::env::var(env).unwrap_or_else(|_| built_in.to_string());
             if value.contains(PLACEHOLDER) {
                 bail!(
-                    "sign-in for {} is not set up in this build yet; set {RELAYER_URL_ENV}, \
+                    "sign-in for {} is not set up in this build yet; set {COORDINATOR_URL_ENV}, \
                      {CLERK_ISSUER_ENV} and {CLERK_CLIENT_ID_ENV}",
                     network.label()
                 );
@@ -90,7 +90,7 @@ impl Services {
             Ok(value)
         };
         Ok(Self {
-            relayer_url: setting(RELAYER_URL_ENV, relayer)?,
+            coordinator_url: setting(COORDINATOR_URL_ENV, coordinator)?,
             clerk: ClerkApp {
                 issuer: setting(CLERK_ISSUER_ENV, issuer)?,
                 client_id: setting(CLERK_CLIENT_ID_ENV, client_id)?,
@@ -99,12 +99,12 @@ impl Services {
     }
 }
 
-/// Whether the connection will commit, and so needs the Relayer to pay.
+/// Whether the connection will commit, and so needs the Coordinator to pay.
 #[derive(Clone)]
 pub enum Access {
     /// Reads only. No session is looked at.
     Read,
-    /// Commits, paid for by the Relayer, signed in with the session kept in this store.
+    /// Commits, paid for by the Coordinator, signed in with the session kept in this store.
     /// Each Commit takes the session's token afresh, so a mount keeps committing after its
     /// first token expires.
     Write(Arc<dyn SecretStore>),
@@ -130,7 +130,7 @@ pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
         Network::Galileo => ZeroGConfig::galileo(),
         Network::Mainnet => ZeroGConfig::mainnet(),
     };
-    let relayer = match access {
+    let coordinator = match access {
         Access::Read => None,
         Access::Write(secrets) => {
             let services = Services::for_network(network)?;
@@ -138,12 +138,12 @@ pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
             sign_in::access_token(&services.clerk, secrets.as_ref())
                 .with_context(|| format!("committing to {}", network.label()))?;
             let token = sign_in::SessionToken::new(services.clerk.clone(), secrets);
-            Some(RelayerClient::with_token(
-                &services.relayer_url,
+            Some(CoordinatorClient::with_token(
+                &services.coordinator_url,
                 Arc::new(token),
             ))
         }
     };
-    ZeroGStorage::connect(config, relayer)
+    ZeroGStorage::connect(config, coordinator)
         .with_context(|| format!("connecting to {}", network.label()))
 }

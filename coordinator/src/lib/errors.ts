@@ -5,7 +5,7 @@ import { BaseError } from "viem";
  * A refusal the client should see as-is: an HTTP status, a stable machine-readable code and
  * a sentence a user can act on. Anything else that escapes a route is a 500.
  */
-export class RelayerError extends Error {
+export class CoordinatorError extends Error {
   readonly status: ContentfulStatusCode;
   readonly code: string;
   readonly details: Record<string, unknown>;
@@ -17,7 +17,7 @@ export class RelayerError extends Error {
     details: Record<string, unknown> = {},
   ) {
     super(message);
-    this.name = "RelayerError";
+    this.name = "CoordinatorError";
     this.status = status;
     this.code = code;
     this.details = details;

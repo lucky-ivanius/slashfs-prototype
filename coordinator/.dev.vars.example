@@ -11,5 +11,5 @@
 SPONSOR_PRIVATE_KEY=
 
 # The Clerk development instance's secret key (Clerk Dashboard > Configure > API keys),
-# which lets the Relayer fetch the keys that sign sign-in tokens. Starts with sk_test_.
+# which lets the Coordinator fetch the keys that sign sign-in tokens. Starts with sk_test_.
 CLERK_SECRET_KEY=

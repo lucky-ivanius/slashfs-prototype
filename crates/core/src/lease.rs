@@ -1,12 +1,12 @@
 //! The Writer Lease: one device at a time may Commit to a Drive (SPEC §5.6).
 //!
-//! The lease lives in the Drive's Durable Object on the Relayer, reached through a
+//! The lease lives in the Drive's Durable Object on the Coordinator, reached through a
 //! [`LeaseStore`]. A mount names itself with a random [`LeaseHolder`] and claims the lease
 //! when it starts:
 //!
 //! - If nobody holds it, or the holder let it expire and nobody took it since, the mount
 //!   gets it and mounts read-write. A [`LeaseKeeper`] then renews it every
-//!   [`LeaseConfig::renew_every`] (30 s). The Relayer lets a lease expire 2 minutes after
+//!   [`LeaseConfig::renew_every`] (30 s). The Coordinator lets a lease expire 2 minutes after
 //!   its last renewal, so a crashed Mac does not lock the Drive forever.
 //! - If another device holds it, the mount is read-only, as of the Head the claim saw.
 //! - A take-over (`slashfs mount --take-over`) asks the holder to hand the lease over, and
@@ -15,7 +15,7 @@
 //!   straight to the device that asked. If the holder has crashed, the lease expires and
 //!   the waiting device gets it then. [`acquire`] does the claiming and the waiting.
 //!
-//! The Relayer moves a Drive's Head only for the lease's holder, so a device that lost the
+//! The Coordinator moves a Drive's Head only for the lease's holder, so a device that lost the
 //! lease while offline can't Commit over the new holder's work: its Commits fail with
 //! [`Error::LeaseLost`].
 
@@ -51,7 +51,7 @@ impl LeaseHolder {
         Self(bytes)
     }
 
-    /// The ID's bytes, as the Relayer sees them.
+    /// The ID's bytes, as the Coordinator sees them.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -90,14 +90,14 @@ pub struct LeaseClaim {
     pub head: Option<Head>,
 }
 
-/// The Relayer's side of one Drive's Writer Lease, for one holder.
+/// The Coordinator's side of one Drive's Writer Lease, for one holder.
 pub trait LeaseStore: Send + Sync {
     /// Claims the lease, or renews it if this holder already holds it. With `take_over`,
     /// asks another device that holds it to hand it over.
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if the Relayer could not be asked.
+    /// Returns an [`Error`] if the Coordinator could not be asked.
     fn claim(&self, take_over: bool) -> Result<LeaseClaim>;
 
     /// Lets go of the lease, if this holder holds it. A device waiting to take it over gets
@@ -105,12 +105,12 @@ pub trait LeaseStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if the Relayer could not be asked.
+    /// Returns an [`Error`] if the Coordinator could not be asked.
     fn release(&self) -> Result<()>;
 }
 
-/// How long the Relayer lets a lease go without renewal before another device may claim
-/// it (SPEC §6). The Relayer keeps the time; this is for telling the user.
+/// How long the Coordinator lets a lease go without renewal before another device may claim
+/// it (SPEC §6). The Coordinator keeps the time; this is for telling the user.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(120);
 
 /// How many calls in a row may fail while a take-over waits before [`acquire`] gives up.
@@ -124,7 +124,7 @@ const STOP_POLL: Duration = Duration::from_millis(250);
 /// are SPEC §6's.
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseConfig {
-    /// How often the holder renews the lease. The Relayer lets it expire after 2 minutes
+    /// How often the holder renews the lease. The Coordinator lets it expire after 2 minutes
     /// without a renewal.
     pub renew_every: Duration,
     /// How often a device waiting to take the lease over asks again.
@@ -149,7 +149,7 @@ impl Default for LeaseConfig {
 ///
 /// # Errors
 ///
-/// Returns the [`LeaseStore`]'s error if the Relayer could not be asked: at once for the
+/// Returns the [`LeaseStore`]'s error if the Coordinator could not be asked: at once for the
 /// first call, and after a few failed calls in a row while waiting.
 pub fn acquire(
     leases: &dyn LeaseStore,
@@ -164,7 +164,7 @@ pub fn acquire(
 }
 
 /// [`acquire`], giving up once `cancelled` says so. It asks `cancelled` before each call
-/// to the Relayer, so a take-over stops waiting within one [`LeaseConfig::poll`]. Returns
+/// to the Coordinator, so a take-over stops waiting within one [`LeaseConfig::poll`]. Returns
 /// `None` if it gave up. A take-over request it leaves behind lapses on its own (SPEC §5.6).
 ///
 /// # Errors

@@ -1,9 +1,9 @@
 //! The signed-in user's Drives, by name (SPEC §5.1, ADR-0009).
 //!
-//! Each Drive's state lives in its Durable Object on the Relayer: its Drive Key, wrapped
+//! Each Drive's state lives in its Durable Object on the Coordinator: its Drive Key, wrapped
 //! under the user's Master Key together with the Drive's name, and its Head. The Master
 //! Key lives in the device's [`SecretStore`]. To open a Drive by name, the Client lists the
-//! user's Drives, unwraps each one, and picks the one with that name. The Relayer never
+//! user's Drives, unwraps each one, and picks the one with that name. The Coordinator never
 //! sees a name or a key in plaintext.
 //!
 //! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key
@@ -23,9 +23,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use slashfs_core::coordinator::{CoordinatorClient, CoordinatorError, DriveListing, DriveRecord};
 use slashfs_core::crypto::MasterKey;
 use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
-use slashfs_core::relayer::{DriveListing, DriveRecord, RelayerClient, RelayerError};
 use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::keys::MasterKeys;
@@ -39,7 +39,7 @@ pub const DEFAULT_DRIVE_NAME: &str = "Drive";
 /// The longest Drive name, in characters.
 const MAX_NAME_CHARS: usize = 64;
 
-/// The Relayer's record of the user's Drives (SPEC §4.2). It is shared between threads: a
+/// The Coordinator's record of the user's Drives (SPEC §4.2). It is shared between threads: a
 /// mount's Commits move the Head while its lease renews.
 pub trait DriveDirectory: Send + Sync {
     /// Every Drive the user owns, and which account they are signed in as.
@@ -47,8 +47,8 @@ pub trait DriveDirectory: Send + Sync {
     /// Creates a Drive owned by the user, with no Head yet.
     fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> Result<()>;
     /// Moves a Drive's Head from `expected` to `head` by compare-and-swap, for `holder`,
-    /// which must hold the Writer Lease. Fails with [`RelayerError::HeadMoved`] if the
-    /// Head is no longer `expected`, and [`RelayerError::NotLeaseHolder`] if `holder` does
+    /// which must hold the Writer Lease. Fails with [`CoordinatorError::HeadMoved`] if the
+    /// Head is no longer `expected`, and [`CoordinatorError::NotLeaseHolder`] if `holder` does
     /// not hold the lease.
     fn move_head(
         &self,
@@ -69,23 +69,23 @@ pub trait DriveDirectory: Send + Sync {
     fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()>;
 }
 
-/// The user's Drives on one network's Relayer, signed in with their Clerk session.
-pub struct RelayerDirectory {
+/// The user's Drives on one network's Coordinator, signed in with their Clerk session.
+pub struct CoordinatorDirectory {
     // The client is async; the Drive calls are not. This runtime only runs its calls.
     runtime: tokio::runtime::Runtime,
-    client: RelayerClient,
+    client: CoordinatorClient,
 }
 
-impl std::fmt::Debug for RelayerDirectory {
+impl std::fmt::Debug for CoordinatorDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RelayerDirectory")
+        f.debug_struct("CoordinatorDirectory")
             .field("client", &self.client)
             .finish_non_exhaustive()
     }
 }
 
-impl RelayerDirectory {
-    /// Signs in to `services`' Relayer with the session kept in `secrets`. Each call takes
+impl CoordinatorDirectory {
+    /// Signs in to `services`' Coordinator with the session kept in `secrets`. Each call takes
     /// the session's token afresh, refreshing it when it is about to expire.
     ///
     /// # Errors
@@ -97,16 +97,16 @@ impl RelayerDirectory {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("starting the Relayer client")?;
+            .context("starting the Coordinator client")?;
         let token = sign_in::SessionToken::new(services.clerk.clone(), secrets);
         Ok(Self {
             runtime,
-            client: RelayerClient::with_token(&services.relayer_url, Arc::new(token)),
+            client: CoordinatorClient::with_token(&services.coordinator_url, Arc::new(token)),
         })
     }
 }
 
-impl DriveDirectory for RelayerDirectory {
+impl DriveDirectory for CoordinatorDirectory {
     fn list(&self) -> Result<DriveListing> {
         Ok(self.runtime.block_on(self.client.list_drives())?)
     }
@@ -147,7 +147,7 @@ impl DriveDirectory for RelayerDirectory {
     }
 }
 
-/// The Writer Lease of one Drive, held by one mount, through the Relayer. It is both the
+/// The Writer Lease of one Drive, held by one mount, through the Coordinator. It is both the
 /// [`LeaseStore`] of the mount's [`LeaseKeeper`](slashfs_core::lease::LeaseKeeper) and the
 /// [`HeadStore`] of its Committer, which moves the Head as the lease's holder.
 pub struct DriveLease<D: ?Sized> {
@@ -196,17 +196,17 @@ impl<D: DriveDirectory + ?Sized> HeadStore for DriveLease<D> {
     ) -> slashfs_core::Result<()> {
         self.directory
             .move_head(drive_id, &self.holder, expected, head)
-            .map_err(|e| match e.downcast_ref::<RelayerError>() {
-                Some(RelayerError::HeadMoved { current }) => {
+            .map_err(|e| match e.downcast_ref::<CoordinatorError>() {
+                Some(CoordinatorError::HeadMoved { current }) => {
                     slashfs_core::Error::HeadMoved { current: *current }
                 }
-                Some(RelayerError::NotLeaseHolder(_)) => slashfs_core::Error::LeaseLost,
-                _ => slashfs_core::Error::Relayer(e.into()),
+                Some(CoordinatorError::NotLeaseHolder(_)) => slashfs_core::Error::LeaseLost,
+                _ => slashfs_core::Error::Coordinator(e.into()),
             })
     }
 }
 
-/// The user's Drives on `network`'s Relayer, signed in with the session in `secrets`, and
+/// The user's Drives on `network`'s Coordinator, signed in with the session in `secrets`, and
 /// the Master Keys `secrets` keeps for that network's accounts.
 ///
 /// # Errors
@@ -215,9 +215,9 @@ impl<D: DriveDirectory + ?Sized> HeadStore for DriveLease<D> {
 pub fn signed_in(
     network: Network,
     secrets: Arc<dyn SecretStore>,
-) -> Result<(RelayerDirectory, MasterKeys)> {
+) -> Result<(CoordinatorDirectory, MasterKeys)> {
     let services = Services::for_network(network)?;
-    let directory = RelayerDirectory::connect(&services, Arc::clone(&secrets))
+    let directory = CoordinatorDirectory::connect(&services, Arc::clone(&secrets))
         .with_context(|| format!("signing in to {}", network.label()))?;
     Ok((directory, MasterKeys::for_app(&services.clerk, secrets)))
 }
@@ -396,7 +396,7 @@ fn run_recover(why: &str) -> anyhow::Error {
 ///
 /// Returns an error if the name is not valid or already used, if the account has Drives
 /// but this Mac has no Master Key that opens them (the user should run `slashfs recover`),
-/// or if the Relayer or the secret store fails.
+/// or if the Coordinator or the secret store fails.
 pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<Initialized> {
     check_name(name)?;
     let DriveListing { user_id, drives } = directory.list()?;
@@ -476,7 +476,7 @@ pub fn recover(
 ///
 /// # Errors
 ///
-/// Returns an error if the Relayer or the secret store fails.
+/// Returns an error if the Coordinator or the secret store fails.
 pub fn recovery_phrase(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -490,7 +490,7 @@ pub fn recovery_phrase(
 /// # Errors
 ///
 /// Returns an error saying what to do if this Mac has no Master Key, the user has no
-/// Drive of that name, or the Relayer or the secret store fails.
+/// Drive of that name, or the Coordinator or the secret store fails.
 pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<NamedDrive> {
     let mut unlocked = unlock(directory, keys)?;
     if let Some(i) = unlocked.drives.iter().position(|d| d.name == name) {
@@ -523,7 +523,7 @@ pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
 /// # Errors
 ///
 /// Returns an error saying what to do if this Mac has no Master Key, the account has no
-/// Drive with that ID that this Master Key opens, or the Relayer or the secret store fails.
+/// Drive with that ID that this Master Key opens, or the Coordinator or the secret store fails.
 pub fn open_by_id(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -542,7 +542,7 @@ pub fn open_by_id(
 /// The user's Drives as this Mac sees them, from [`list`].
 #[derive(Debug, Clone)]
 pub struct DriveList {
-    /// The Drives this Mac's Master Key opens, in the Relayer's order.
+    /// The Drives this Mac's Master Key opens, in the Coordinator's order.
     pub drives: Vec<NamedDrive>,
     /// How many of the account's Drives it does not open: all of them on a Mac with no
     /// Master Key yet, which needs the Recovery Phrase.
@@ -554,7 +554,7 @@ pub struct DriveList {
 ///
 /// # Errors
 ///
-/// Returns an error if the Relayer or the secret store fails.
+/// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
     let DriveListing { user_id, drives } = directory.list()?;
     let Some(master) = keys.load(&user_id)? else {

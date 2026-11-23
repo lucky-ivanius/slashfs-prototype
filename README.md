@@ -47,7 +47,7 @@ Because old manifests are never changed, every commit is a complete version of t
 | `crates/ffi` | `crates/client` for the macOS app, through UniFFI. |
 | `crates/cli` | The internal `slashfs` binary, a front end over `crates/client`. |
 | `apps/macos/` | The macOS menu bar app. See [its README](apps/macos/README.md). |
-| `relayer/` | The Relayer, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
+| `coordinator/` | The Coordinator, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
 
 Client (Rust, Apple Silicon):
@@ -57,7 +57,7 @@ cargo run -p slashfs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
-The Galileo smoke test seeds a small folder into a Drive through the dev Relayer, reads every
+The Galileo smoke test seeds a small folder into a Drive through the dev Coordinator, reads every
 file back in separate runs, then seeds it again to move the Head on. It is a script you run by
 hand, not part of CI. It uses your own `slashfs login` session, so sign in first:
 
@@ -65,7 +65,7 @@ hand, not part of CI. It uses your own `slashfs login` session, so sign in first
 scripts/galileo-smoke.sh
 ```
 
-The real-mount tests mount a Drive held in RAM over loopback NFS, with no Relayer. They run
+The real-mount tests mount a Drive held in RAM over loopback NFS, with no Coordinator. They run
 `git clone` of this repository into it, set a Finder tag, and rename and remove files, each
 followed by a remount. They are ignored by default, because mounting can show macOS's
 network-volume prompt. CI runs them in the `real-mount` job, which doesn't fail the run yet.
@@ -75,7 +75,7 @@ Run them by hand, one at a time:
 cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
 ```
 
-Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Relayer pays for
+Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Coordinator pays for
 every Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the
 browser to sign in with Clerk and keeps the session in the macOS Keychain:
 
@@ -98,32 +98,32 @@ takes a Drive over from the Mac writing to it, and Ctrl-C while it waits stops t
 Mounting at login belongs to the macOS app, not the CLI (ADR-0013).
 
 The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a
-24-word Recovery Phrase. Write it down. Each Drive's key goes to the Relayer wrapped under the
+24-word Recovery Phrase. Write it down. Each Drive's key goes to the Coordinator wrapped under the
 Master Key, and each Drive's Head lives there too, so commands take just the Drive name. On
 another Mac, or if the Keychain item `com.slashfs.master-key` is deleted, run `slashfs recover`
 and enter the phrase.
 
-The Galileo Relayer and its Clerk app are built in. To use another one, override them with
-`SLASHFS_RELAYER_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
-`SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Relayer exists.
+The Galileo Coordinator and its Clerk app are built in. To use another one, override them with
+`SLASHFS_COORDINATOR_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
+`SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Coordinator exists.
 
-Relayer (from `relayer/`):
+Coordinator (from `coordinator/`):
 
 ```sh
 vp install
 vp dev                      # local Worker on Galileo settings; GET /health
 vp check && vp test
 vp run cf-typegen           # regenerate worker-configuration.d.ts after editing wrangler.jsonc
-vp run deploy:dev           # Worker slashfs-relayer-dev, Galileo testnet
-vp run deploy:production    # Worker slashfs-relayer, 0G mainnet
+vp run deploy:dev           # Worker slashfs-coordinator-dev, Galileo testnet
+vp run deploy:production    # Worker slashfs-coordinator, 0G mainnet
 ```
 
 Galileo and mainnet settings live in separate Cloudflare environments in
-`relayer/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
-ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `relayer/.dev.vars` locally (see
+`coordinator/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
+ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `coordinator/.dev.vars` locally (see
 `.dev.vars.example`) and `wrangler secret put` for deployed Workers.
 
-Before a Relayer can pay for Commits it needs:
+Before a Coordinator can pay for Commits it needs:
 
 - `SPONSOR_PRIVATE_KEY` as a secret: the funded sponsor wallet that sends every 0G
   transaction. It exists nowhere else.

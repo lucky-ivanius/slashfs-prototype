@@ -25,7 +25,7 @@ bincode = "1"
 thiserror = "2"
 # slashfs's own 0G client (ADR-0007): the Merkle tree, segment proofs, shard configs and
 # storage-node and indexer RPC for the persistent 0G backend (SPEC §4.1). Nothing here
-# signs or talks to an EVM node: the Relayer sends every transaction (SPEC §4.2).
+# signs or talks to an EVM node: the Coordinator sends every transaction (SPEC §4.2).
 slashfs-zg.workspace = true
 # `slashfs-zg` is async; the 0G backend owns a runtime and blocks on it, so the `Storage`
 # trait stays synchronous.
@@ -34,7 +34,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 futures = "0.3"
 # Context on 0G errors inside the 0G backend; the public API exposes only `Error`.
 anyhow = "1"
-# The Relayer client (SPEC §4.2). The same release and features as `slashfs-zg`, so there
+# The Coordinator client (SPEC §4.2). The same release and features as `slashfs-zg`, so there
 # is one HTTP stack.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde_json = "1"
@@ -45,7 +45,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
-# A local fake Relayer, and fake storage nodes, for the clients' tests.
+# A local fake Coordinator, and fake storage nodes, for the clients' tests.
 mockito = "1.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # Segment data in the fake storage nodes' answers, as storage nodes send it.

@@ -1,5 +1,5 @@
 /**
- * The Relayer Worker (SPEC §4.2). It checks sign-in and quota and pays for 0G transactions.
+ * The Coordinator Worker (SPEC §4.2). It checks sign-in and quota and pays for 0G transactions.
  * It never sees Drive content or unwrapped keys.
  *
  * Layout:
@@ -23,7 +23,7 @@
 import { Hono } from "hono";
 import { methodNotAllowed } from "hono/method-not-allowed";
 
-import { RelayerError } from "./lib/errors.ts";
+import { CoordinatorError } from "./lib/errors.ts";
 import { commits } from "./routes/commits.ts";
 import { drives } from "./routes/drives.ts";
 import { health } from "./routes/health.ts";
@@ -43,11 +43,11 @@ app.route("/", commits);
 app.route("/", drives);
 
 app.onError((error, c) => {
-  if (error instanceof RelayerError) {
+  if (error instanceof CoordinatorError) {
     return c.json(error.toJSON(), error.status);
   }
   console.error("unhandled error", error);
-  return c.json({ error: "internal", message: "the Relayer hit an unexpected error" }, 500);
+  return c.json({ error: "internal", message: "the Coordinator hit an unexpected error" }, 500);
 });
 
 export default app;

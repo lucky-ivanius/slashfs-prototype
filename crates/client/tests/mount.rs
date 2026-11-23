@@ -1,5 +1,5 @@
 //! Mounting and unmounting Drives through `slashfs-client`'s public API, against the fake
-//! mount adapter, the in-memory Relayer and an in-RAM 0G. Nothing here mounts for real:
+//! mount adapter, the in-memory Coordinator and an in-RAM 0G. Nothing here mounts for real:
 //! that would set off macOS's network-volume prompt (ADR-0001). `slashfs-nfs`'s real-mount
 //! tests cover the NFS server.
 
@@ -114,7 +114,7 @@ impl Mac {
     }
 }
 
-/// One account with one Drive, on one Relayer and one 0G.
+/// One account with one Drive, on one Coordinator and one 0G.
 struct World {
     net: Arc<Net>,
     directory: Arc<FakeDirectory>,

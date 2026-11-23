@@ -16,6 +16,7 @@
 
 pub mod chunk;
 pub mod commit;
+pub mod coordinator;
 pub mod crypto;
 pub mod engine;
 pub mod error;
@@ -25,7 +26,6 @@ pub mod manifest;
 pub mod pack;
 mod pending;
 mod rechunk;
-pub mod relayer;
 pub mod source;
 pub mod storage;
 pub mod view;

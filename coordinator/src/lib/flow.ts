@@ -1,5 +1,5 @@
 /**
- * The parts of 0G's Flow and Market contracts the Relayer uses: building a Commit's
+ * The parts of 0G's Flow and Market contracts the Coordinator uses: building a Commit's
  * `batchSubmit` call and reading the `Submit` events back from its receipt (SPEC §4.2, §7).
  */
 
@@ -27,7 +27,7 @@ export const flowAbi = parseAbi([
 export const marketAbi = parseAbi(["function pricePerSector() view returns (uint256)"]);
 
 /**
- * The calldata for one Commit: every Pack in one `batchSubmit` (ADR-0004). The Relayer sets
+ * The calldata for one Commit: every Pack in one `batchSubmit` (ADR-0004). The Coordinator sets
  * `tags` to the Drive ID and `submitter` to the sponsor wallet; the client sets neither.
  */
 export function batchSubmitCalldata(request: CommitRequest, sponsor: Address): Hex {

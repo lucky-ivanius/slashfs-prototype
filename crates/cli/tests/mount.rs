@@ -4,7 +4,7 @@
 
 use std::process::{Command, Output};
 
-/// Runs `slashfs` signed in to nothing, so a command that needs the Relayer stops before
+/// Runs `slashfs` signed in to nothing, so a command that needs the Coordinator stops before
 /// calling it.
 fn slashfs(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slashfs"))
@@ -14,7 +14,7 @@ fn slashfs(args: &[&str]) -> Output {
             "https://clerk.never-signed-in.invalid",
         )
         .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
-        .env("SLASHFS_RELAYER_URL", "http://127.0.0.1:9")
+        .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
         .output()
         .expect("run slashfs")
 }

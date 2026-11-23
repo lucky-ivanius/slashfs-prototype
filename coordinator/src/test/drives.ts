@@ -12,7 +12,7 @@ export function driveId(n: number): Hex {
 }
 
 /**
- * Stand-in bytes for a Drive Key wrapped under a Master Key. The Relayer can't open it and
+ * Stand-in bytes for a Drive Key wrapped under a Master Key. The Coordinator can't open it and
  * never tries, so any bytes of a plausible size do.
  */
 export function wrappedKey(n: number): Hex {
@@ -41,7 +41,7 @@ export function call(
   if (options.body !== undefined) {
     headers["content-type"] = "application/json";
   }
-  return exports.default.fetch(`https://relayer.test${path}`, {
+  return exports.default.fetch(`https://coordinator.test${path}`, {
     method,
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -62,7 +62,7 @@ export async function claimLease(authorization: string, id: Hex, by: LeaseHolder
   }
 }
 
-/** Creates a Drive for the signed-in caller, and fails the test if the Relayer refuses. */
+/** Creates a Drive for the signed-in caller, and fails the test if the Coordinator refuses. */
 export async function createDrive(
   authorization: string,
   id: Hex,

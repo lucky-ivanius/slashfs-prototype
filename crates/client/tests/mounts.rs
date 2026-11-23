@@ -1,6 +1,6 @@
 //! Keeping several Drives mounted at once, by Drive ID, as an app does, through
 //! `slashfs-client`'s public API. It runs against the fake mount adapter, the in-memory
-//! Relayer and an in-RAM 0G, so nothing mounts for real.
+//! Coordinator and an in-RAM 0G, so nothing mounts for real.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +77,7 @@ impl Storage for Net {
     }
 }
 
-/// One Mac with one account's Drives, on one Relayer and one 0G.
+/// One Mac with one account's Drives, on one Coordinator and one 0G.
 struct Mac {
     mounts: Mounts<Arc<FakeMounts>>,
     table: Arc<FakeMounts>,

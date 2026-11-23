@@ -2,7 +2,7 @@
  * One Drive's state (SPEC §4.2, ADR-0003): who owns it, its Drive Key wrapped under the
  * owner's Master Key, its Head, and its Writer Lease (SPEC §5.6). One instance per Drive ID.
  *
- * The Relayer never sees plaintext: the wrapped key is sealed on the owner's Mac, and the
+ * The Coordinator never sees plaintext: the wrapped key is sealed on the owner's Mac, and the
  * Head is only a location on 0G. Every method takes the caller's Clerk user ID and acts only
  * for the owner, so no route can hand one user's Drive to another.
  *
