@@ -32,7 +32,7 @@ import type { AppEnv } from "./types.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
 export { UserDrives } from "./durable-objects/user-drives.ts";
-export { UserQuota } from "./durable-objects/user-quota.ts";
+export { UserUsage } from "./durable-objects/user-usage.ts";
 
 const app = new Hono<AppEnv>();
 

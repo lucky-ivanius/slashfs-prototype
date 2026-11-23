@@ -53,17 +53,8 @@ export async function submitCommit(
   await getDrive(env, userId, request.driveId);
 
   const bytes = chargedBytes(request);
-  const usage = env.USER_QUOTA.getByName(userId);
-  // Never refused today: the check in UserQuota allows every Commit (SPEC §4.2).
-  const charge = await usage.charge(bytes);
-  if (!charge.ok) {
-    throw new CoordinatorError(
-      403,
-      "quota_exceeded",
-      `this Commit needs ${formatBytes(bytes)}, more than your account may upload`,
-      { usedBytes: Number(charge.usedBytes) },
-    );
-  }
+  const usage = env.USER_USAGE.getByName(userId);
+  const usedBytes = await usage.add(bytes);
 
   const client = publicClient(env);
   const flow = flowAddress(env);
@@ -87,7 +78,7 @@ export async function submitCommit(
     // A lost reply leaves the outcome to the chain: wait for the receipt as if it was sent.
     hash = result.hash;
   } catch (error) {
-    await usage.refund(bytes);
+    await usage.remove(bytes);
     throw submissionFailed("0G did not accept the Commit", error);
   }
 
@@ -100,7 +91,7 @@ export async function submitCommit(
     throw error;
   }
   if (receipt.status !== "success") {
-    await usage.refund(bytes);
+    await usage.remove(bytes);
     throw new CoordinatorError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
       txHash: hash,
     });
@@ -115,7 +106,7 @@ export async function submitCommit(
   return {
     txHash: hash,
     txSeqs: indexes.map(Number),
-    usedBytes: Number(charge.usedBytes),
+    usedBytes: Number(usedBytes),
   };
 }
 
@@ -167,9 +158,4 @@ function submissionFailed(what: string, error: unknown, txHash?: Hex): Coordinat
     `${what}: ${errorMessage(error)}`,
     txHash ? { txHash } : {},
   );
-}
-
-function formatBytes(bytes: bigint): string {
-  const gib = Number(bytes) / 1024 ** 3;
-  return gib >= 0.01 ? `${gib.toFixed(2)} GiB` : `${bytes} bytes`;
 }

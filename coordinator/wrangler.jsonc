@@ -39,7 +39,7 @@
       // One instance: hands out sponsor-wallet nonces one transaction at a time.
       { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
       // One instance per Clerk user: the bytes they have uploaded.
-      { "name": "USER_QUOTA", "class_name": "UserQuota" },
+      { "name": "USER_USAGE", "class_name": "UserUsage" },
       // One instance per Drive ID: its owner, wrapped Drive Key and Head.
       { "name": "DRIVE_STATE", "class_name": "DriveState" },
       // One instance per Clerk user: the IDs of the Drives they own.
@@ -50,7 +50,7 @@
   // Named environments inherit this block, and each keeps its own namespaces.
   "exports": {
     "SponsorWallet": { "type": "durable-object", "storage": "sqlite" },
-    "UserQuota": { "type": "durable-object", "storage": "sqlite" },
+    "UserUsage": { "type": "durable-object", "storage": "sqlite" },
     "DriveState": { "type": "durable-object", "storage": "sqlite" },
     "UserDrives": { "type": "durable-object", "storage": "sqlite" },
   },
@@ -74,7 +74,7 @@
       "durable_objects": {
         "bindings": [
           { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
-          { "name": "USER_QUOTA", "class_name": "UserQuota" },
+          { "name": "USER_USAGE", "class_name": "UserUsage" },
           { "name": "DRIVE_STATE", "class_name": "DriveState" },
           { "name": "USER_DRIVES", "class_name": "UserDrives" },
         ],

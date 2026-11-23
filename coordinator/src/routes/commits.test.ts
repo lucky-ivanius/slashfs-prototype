@@ -99,7 +99,7 @@ describe("POST /v1/commits sign-in", () => {
 });
 
 describe("POST /v1/commits ownership", () => {
-  it("refuses a Commit to another user's Drive, and sends and charges nothing", async () => {
+  it("refuses a Commit to another user's Drive, and sends and counts nothing", async () => {
     const alice = await newOwner();
     const bob = await bearer(newUser());
 
@@ -111,8 +111,8 @@ describe("POST /v1/commits ownership", () => {
     // Bob's count is untouched: his first Commit to his own Drive counts from zero.
     const own = driveId(0x5000 + users);
     await createDrive(bob, own);
-    const charged = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);
-    expect(await charged.json()).toMatchObject({ usedBytes: 1024 * 256 });
+    const counted = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);
+    expect(await counted.json()).toMatchObject({ usedBytes: 1024 * 256 });
   });
 
   it("refuses a Commit to a Drive that doesn't exist, and sends nothing", async () => {
