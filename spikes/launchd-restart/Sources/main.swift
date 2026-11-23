@@ -1,19 +1,41 @@
-// Throwaway spike for issue #54. A menu bar app that registers its own executable as an
-// SMAppService.agent job and logs everything launchd and loginwindow do to it.
+// Throwaway spike for issues #54 and #90. A menu bar app that registers its own executable as
+// an SMAppService.agent job and logs everything launchd and loginwindow do to it.
 //
 // Log: ~/Library/Logs/slashfs-launchd-spike.log, one line per event, appended with O_APPEND so a
 // line written just before SIGKILL still lands.
 //
+// #90, stopping the logout: the menu's "Pending" flag stands in for a Drive with something
+// Pending. While it is on, a Quit Apple Event with a logout, restart or shut down reason gets
+// `terminateCancel`, and the app logs for WaitSeconds (default 60):
+//
+//   - a TLS request through URLSession and one through tls-probe (reqwest 0.13 with
+//     rustls-platform-verifier, the same verifier by hand, and built-in roots) at once and
+//     every 5 s;
+//   - a heartbeat every second, and whether the main thread still runs;
+//   - every signal, so a SIGTERM shows, and a SIGKILL shows as the heartbeat stopping;
+//   - the windows other processes put on screen, to see what macOS shows.
+//
+// Then it clears Pending and sends loginwindow the same request again, logging whether macOS
+// allows it. A second request during the wait joins it, and the latest wins. With Pending off,
+// every quit terminates at once, as the app does with nothing to upload.
+//
+//   notifyutil -p com.slashfs.spike.launchd.pending-on    (or pending-off) sets the flag
+//   defaults write com.slashfs.spike.launchd WaitSeconds -int 20    shortens the wait
+//   defaults write com.slashfs.spike.launchd DryRun -bool true      logs instead of sending again
+//
+// `measure.sh fake-logout` sends the app loginwindow's Quit Apple Event, to try all of this
+// without ending the session.
+//
 // Signals used by measure.sh:
 //   SIGUSR1  exit(1), an unsuccessful exit without a crash
 //   SIGUSR2  abort(), an in-process crash, as a Rust panic=abort would be
-//   SIGTERM  logged, then the app holds for HoldSeconds (heartbeat every 0.5 s) and exits 0
+//   SIGTERM  logged. With Pending on it is ignored, so launchd's SIGKILL shows; otherwise exit(0)
 //
-// Quit Apple Event: a plain Quit terminates at once. A quit with a logout, restart or shutdown
-// reason replies terminateLater and holds for HoldSeconds, so the log shows how long it gets.
-// `defaults write com.slashfs.spike.launchd HoldSeconds -int 60` sets the hold (default 60).
+// #54's version, which held a logout with terminateLater, is in this branch's history.
 
 import AppKit
+import Carbon
+import notify
 import ServiceManagement
 import SwiftUI
 
@@ -37,6 +59,11 @@ func log(_ message: String) {
     close(fd)
 }
 
+/// "t+12.3s" since `start`, the time every wait line is measured from.
+func since(_ start: Date) -> String {
+    String(format: "t+%.1fs", Date().timeIntervalSince(start))
+}
+
 func fourCC(_ value: UInt32) -> String {
     let bytes = [24, 16, 8, 0].map { UInt8((value >> $0) & 0xFF) }
     return String(bytes: bytes, encoding: .macOSRoman) ?? String(value)
@@ -48,16 +75,96 @@ func fourCC(_ string: String) -> UInt32 {
 
 let startedByLaunchd = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == jobLabel
 
-var holdSeconds: Double {
-    let value = UserDefaults.standard.double(forKey: "HoldSeconds")
+var waitSeconds: Double {
+    let value = UserDefaults.standard.double(forKey: "WaitSeconds")
     return value > 0 ? value : 60
 }
 
-// MARK: - Probes run while the app holds off quitting
+// MARK: - Session requests
 
-/// Runs Contents/MacOS/tls-probe, which GETs over rustls with the platform verifier and with
-/// bundled roots, and returns its output on one line.
-func runTLSProbe() -> String {
+/// What loginwindow asks for, by the `why?` reason of its Quit Apple Event.
+enum SessionRequest: String {
+    case logOut = "log out"
+    case restart
+    case shutDown = "shut down"
+
+    /// kAELogOut 'logo', kAEReallyLogOut 'rlgo', kAEShowRestartDialog 'rrst', kAERestart 'rest',
+    /// kAEShowShutdownDialog 'rsdn', kAEShutDown 'shut'.
+    init?(reason: String) {
+        switch reason {
+        case "logo", "rlgo": self = .logOut
+        case "rrst", "rest": self = .restart
+        case "rsdn", "shut": self = .shutDown
+        default: return nil
+        }
+    }
+
+    /// The event that asks loginwindow for this without its confirmation dialog: the user
+    /// confirmed once already.
+    var resendCode: String {
+        switch self {
+        case .logOut: "rlgo"
+        case .restart: "rest"
+        case .shutDown: "shut"
+        }
+    }
+}
+
+// MARK: - Sending the request again
+
+/// loginwindow, addressed as Technical Q&A QA1134 does: the system process's serial number.
+func loginwindowBySerialNumber() -> NSAppleEventDescriptor {
+    var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kSystemProcess))
+    return NSAppleEventDescriptor(
+        descriptorType: DescType(typeProcessSerialNumber), bytes: &psn,
+        length: MemoryLayout<ProcessSerialNumber>.size)!
+}
+
+func loginwindowByBundleID() -> NSAppleEventDescriptor {
+    NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
+}
+
+/// Whether macOS lets this app send `code` to loginwindow, asked without a prompt.
+/// 0 means allowed, -1743 not allowed, -1744 the user would be asked, -600 no such process.
+func automationPermission(_ code: String) -> String {
+    [("psn", loginwindowBySerialNumber()), ("bundle", loginwindowByBundleID())].map { name, target in
+        guard let desc = target.aeDesc else { return "\(name)=no-desc" }
+        let status = AEDeterminePermissionToAutomateTarget(
+            desc, AEEventClass(kCoreEventClass), fourCC(code), false)
+        return "\(name)=\(status)"
+    }.joined(separator: " ")
+}
+
+/// Sends `code` to loginwindow and waits for its reply, off the main thread: the logout it
+/// starts sends this app a Quit Apple Event, which the main thread must be free to answer.
+/// The time it takes shows whether a permission prompt waited for the user.
+nonisolated func sendToLoginwindow(_ code: String, start: Date) {
+    log("resend \(since(start)) \(code) permission before: \(automationPermission(code))")
+    for (name, target) in [("psn", loginwindowBySerialNumber()), ("bundle", loginwindowByBundleID())] {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass), eventID: fourCC(code),
+            targetDescriptor: target, returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID))
+        let sent = Date()
+        do {
+            _ = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 120)
+            log(String(format: "resend %@ %@ via %@ ok after %.2f s", since(start), code, name,
+                Date().timeIntervalSince(sent)))
+            return
+        } catch {
+            let nsError = error as NSError
+            log(String(format: "resend %@ %@ via %@ failed after %.2f s: %@ %ld", since(start), code,
+                name, Date().timeIntervalSince(sent), nsError.domain, nsError.code))
+            // Only a target that can't be found is worth another way of addressing it.
+            guard nsError.code == procNotFound || nsError.code == connectionInvalid else { return }
+        }
+    }
+}
+
+// MARK: - Probes run during the wait
+
+/// Runs Contents/MacOS/tls-probe and returns its output on one line.
+nonisolated func runTLSProbe() -> String {
     let process = Process()
     process.executableURL = Bundle.main.bundleURL.appending(path: "Contents/MacOS/tls-probe")
     let pipe = Pipe()
@@ -73,13 +180,60 @@ func runTLSProbe() -> String {
     return output.split(separator: "\n").joined(separator: " | ")
 }
 
+/// One GET through a new ephemeral URLSession, so no connection or TLS session carries over
+/// from the last probe and macOS checks the certificate again.
+nonisolated func probeURLSession(_ number: Int, start: Date) {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = 15
+    configuration.urlCache = nil
+    let session = URLSession(configuration: configuration)
+    let url = URL(string: "https://www.apple.com/library/test/success.html")!
+    let sent = Date()
+    session.dataTask(with: url) { _, response, error in
+        let ms = Int(Date().timeIntervalSince(sent) * 1000)
+        if let error = error as NSError? {
+            log("probe #\(number) \(since(start)) urlsession error \(error.domain) \(error.code) \(ms)ms")
+        } else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            log("probe #\(number) \(since(start)) urlsession ok \(status) \(ms)ms")
+        }
+        session.finishTasksAndInvalidate()
+    }.resume()
+}
+
+nonisolated func probe(_ number: Int, start: Date) {
+    log("probe #\(number) \(since(start)) start")
+    probeURLSession(number, start: start)
+    DispatchQueue.global(qos: .userInitiated).async {
+        let rust = runTLSProbe()
+        log("probe #\(number) \(since(start)) rust \(rust)")
+        let keychain = readKeychainProbe()
+        log("probe #\(number) \(since(start)) keychain \(keychain)")
+    }
+}
+
+/// The on-screen windows of other processes, as "owner layer WxH name". Names need Screen
+/// Recording permission, so they are usually empty; the owner and size are what tell a
+/// loginwindow alert apart.
+nonisolated func otherWindows() -> Set<String> {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    return Set(list.compactMap { window in
+        guard (window[kCGWindowOwnerPID as String] as? Int32) != getpid() else { return nil }
+        let owner = window[kCGWindowOwnerName as String] as? String ?? "?"
+        let layer = window[kCGWindowLayer as String] as? Int ?? 0
+        let name = window[kCGWindowName as String] as? String ?? ""
+        let bounds = window[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        return "\(owner) layer=\(layer) \(Int(bounds["Width"] ?? 0))x\(Int(bounds["Height"] ?? 0)) \"\(name)\""
+    })
+}
+
 private func keychainQuery() -> [String: Any] { [
     kSecClass as String: kSecClassGenericPassword,
     kSecAttrService as String: "com.slashfs.spike.launchd",
     kSecAttrAccount as String: "probe",
 ] }
 
-/// Makes sure the probe item exists, so a read during logout has something to find.
+/// Makes sure the probe item exists, so a read during the wait has something to find.
 func writeKeychainProbe() {
     var item = keychainQuery()
     item[kSecValueData as String] = Data("probe".utf8)
@@ -87,7 +241,7 @@ func writeKeychainProbe() {
     log("keychain write status=\(status)")
 }
 
-func readKeychainProbe() -> String {
+nonisolated func readKeychainProbe() -> String {
     var query = keychainQuery()
     query[kSecReturnData as String] = true
     var result: CFTypeRef?
@@ -165,8 +319,18 @@ struct SpikeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
-        MenuBarExtra("slashfs spike", systemImage: "externaldrive.badge.checkmark") {
+        MenuBarExtra(
+            "slashfs spike",
+            systemImage: delegate.isPending ? "externaldrive.badge.exclamationmark" : "externaldrive.badge.checkmark"
+        ) {
+            @Bindable var delegate = delegate
             Text("pid \(getpid()), \(startedByLaunchd ? "launchd job" : "not the job")")
+            Toggle("Pending (stop logout, restart, shut down)", isOn: $delegate.isPending)
+            if let wait = delegate.wait {
+                Text("Stopped a \(wait.request.rawValue); asking again in \(Int(waitSeconds)) s from the stop")
+            }
+            Button("Log Automation permission") { delegate.logPermission() }
+            Divider()
             Button("Register agent") { delegate.register() }
             Button("Unregister agent") { delegate.unregister() }
             Button("Open Login Items settings") { SMAppService.openSystemSettingsLoginItems() }
@@ -180,16 +344,29 @@ struct SpikeApp: App {
 
 // MARK: - App delegate
 
+/// A stopped logout, restart or shut down, and the latest request that joined it.
+struct Wait {
+    let start: Date
+    var request: SessionRequest
+}
+
 @MainActor
+@Observable
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var signalSources: [DispatchSourceSignal] = []
-    private var heartbeat: DispatchSourceTimer?
-    private var holdStarted: Date?
+    var isPending = false {
+        didSet { if isPending != oldValue { log("pending \(isPending ? "on" : "off")") } }
+    }
+    private(set) var wait: Wait?
+
+    @ObservationIgnored private var signalSources: [DispatchSourceSignal] = []
+    @ObservationIgnored private var timers: [DispatchSourceTimer] = []
+    @ObservationIgnored private var notifyTokens: [Int32] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         log("didFinishLaunching activationPolicy=\(NSApp.activationPolicy().rawValue)")
         writeKeychainProbe()
         log("keychain read \(readKeychainProbe()); rust-tls \(runTLSProbe())")
+        logPermission()
         for (number, name) in [
             (SIGTERM, "SIGTERM"), (SIGINT, "SIGINT"), (SIGHUP, "SIGHUP"),
             (SIGUSR1, "SIGUSR1"), (SIGUSR2, "SIGUSR2"),
@@ -202,6 +379,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             source.resume()
             signalSources.append(source)
         }
+        for (name, value) in [("pending-on", true), ("pending-off", false)] {
+            var token: Int32 = 0
+            notify_register_dispatch("\(jobLabel).\(name)", &token, .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isPending = value }
+            }
+            notifyTokens.append(token)
+        }
 
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
@@ -210,32 +394,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspace.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
         ) { _ in log("NSWorkspace.sessionDidResignActiveNotification") }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            let items = NSApp.windows.filter { $0.level == .statusBar || $0.className.contains("StatusBar") }
-            log("statusBarWindows=\(items.count) frames=\(items.map { NSStringFromRect($0.frame) })")
-        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let event = NSAppleEventManager.shared().currentAppleEvent
-        let reason = event?.attributeDescriptor(forKeyword: fourCC("why?"))?.enumCodeValue
+        let reason = (event?.attributeDescriptor(forKeyword: fourCC("why?"))?.enumCodeValue).map(fourCC)
         let senderPID = event?.attributeDescriptor(forKeyword: fourCC("spid"))?.int32Value
-        let describedReason = reason.map(fourCC) ?? "none"
         log(
             "applicationShouldTerminate event=\(event.map { "\(fourCC($0.eventClass))/\(fourCC($0.eventID))" } ?? "none") "
-                + "reason=\(describedReason) senderPID=\(senderPID.map(String.init) ?? "-")")
+                + "reason=\(reason ?? "none") senderPID=\(senderPID.map(String.init) ?? "-") "
+                + "pending=\(isPending)")
 
-        // kAELogOut 'logo', kAEReallyLogOut 'rlgo', kAERestart 'rest', kAEShutDown 'shut',
-        // kAEShowRestartDialog 'rrst', kAEShowShutdownDialog 'rsdn'.
-        guard ["logo", "rlgo", "rest", "shut", "rrst", "rsdn"].contains(describedReason) else {
+        guard let reason, let request = SessionRequest(reason: reason) else {
+            log("terminateNow (not a session request)")
             return .terminateNow
         }
-        startHold(reason: "quit event \(describedReason)") {
-            log("replyToApplicationShouldTerminate(true)")
-            NSApp.reply(toApplicationShouldTerminate: true)
+        if var running = wait {
+            // A second request joins the running wait, and the latest one wins.
+            log("\(since(running.start)) \(request.rawValue) joins the wait for \(running.request.rawValue); terminateCancel")
+            running.request = request
+            wait = running
+            return .terminateCancel
         }
-        return .terminateLater
+        guard isPending else {
+            log("terminateNow (nothing pending)")
+            return .terminateNow
+        }
+        startWait(for: request, reason: reason)
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -247,8 +433,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func logPermission() {
+        log("automation permission rlgo: \(automationPermission("rlgo")) "
+            + "rest: \(automationPermission("rest")) shut: \(automationPermission("shut"))")
+    }
+
+    // MARK: The wait
+
+    private func startWait(for request: SessionRequest, reason: String) {
+        let start = Date()
+        wait = Wait(start: start, request: request)
+        let seconds = waitSeconds
+        log("=== wait start: \(request.rawValue) (reason \(reason)) stopped with terminateCancel; "
+            + "probes every 5 s for \(Int(seconds)) s, then the request is sent again ===")
+
+        let baseline = otherWindows()
+        for after in [0.5, 1, 2, 5, 10, 30] {
+            DispatchQueue.global().asyncAfter(deadline: .now() + after) {
+                let now = otherWindows()
+                log("windows \(since(start)) new=\(now.subtracting(baseline).sorted()) "
+                    + "gone=\(baseline.subtracting(now).sorted())")
+            }
+        }
+
+        let probes = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        nonisolated(unsafe) var number = 0
+        probes.schedule(deadline: .now(), repeating: 5)
+        probes.setEventHandler { @Sendable in
+            guard Date().timeIntervalSince(start) <= seconds + 0.5 else { return }
+            number += 1
+            probe(number, start: start)
+        }
+
+        // Every second, and on past the wait, so a SIGKILL shows as the last heartbeat.
+        let heartbeat = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        heartbeat.schedule(deadline: .now() + 1, repeating: 1)
+        heartbeat.setEventHandler { @Sendable in
+            guard Date().timeIntervalSince(start) <= seconds + 30 else { return }
+            let asked = since(start)
+            log("alive \(asked)")
+            // Does the main thread still run work? (It must, to drive a Commit.)
+            DispatchQueue.main.async { log("main ok \(since(start)) (asked at \(asked))") }
+        }
+        for timer in [probes, heartbeat] {
+            timer.resume()
+            timers.append(timer)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 2) { [weak self] in
+            MainActor.assumeIsolated { self?.askAgain() }
+        }
+    }
+
+    /// Nothing is Pending any more, so the app sends the latest request again, and its Quit
+    /// Apple Event then terminates at once.
+    private func askAgain() {
+        guard let finished = wait else { return }
+        wait = nil
+        isPending = false
+        let code = finished.request.resendCode
+        log("=== \(since(finished.start)) wait end: nothing pending, sending \(finished.request.rawValue) (\(code)) again ===")
+        let start = finished.start
+        guard !UserDefaults.standard.bool(forKey: "DryRun") else {
+            log("dry run: not sending; permission \(automationPermission(code))")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            sendToLoginwindow(code, start: start)
+        }
+    }
+
     private func received(signal number: Int32, name: String) {
-        log("signal \(name)")
+        let during = wait.map { " during the wait \(since($0.start))" } ?? ""
+        log("signal \(name)\(during) pending=\(isPending)")
         switch number {
         case SIGUSR1:
             log("exit(1)")
@@ -256,56 +513,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case SIGUSR2:
             log("abort()")
             abort()
+        case SIGTERM where wait == nil && !isPending:
+            log("exit(0) after SIGTERM, nothing pending")
+            exit(0)
         case SIGTERM:
-            startHold(reason: "SIGTERM") {
-                log("exit(0) after SIGTERM hold")
-                exit(0)
-            }
+            log("SIGTERM ignored while pending; launchd's SIGKILL ends the heartbeat")
         default:
             break
-        }
-    }
-
-    private func startHold(reason: String, then finish: @escaping @MainActor () -> Void) {
-        let hold = holdSeconds
-        log("hold start (\(reason)) for \(hold) s")
-        if holdStarted == nil {
-            let started = Date()
-            holdStarted = started
-            // A Timer would sit in the default run-loop mode, which AppKit does not run after
-            // terminateLater. A background dispatch timer runs whatever the main thread does.
-            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-            nonisolated(unsafe) var tick = 0
-            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
-            timer.setEventHandler { @Sendable in
-                tick += 1
-                let elapsed = Date().timeIntervalSince(started)
-                log(String(format: "alive t+%.1fs", elapsed))
-                // Does the main thread still run work? (It must, to drive a Commit.)
-                DispatchQueue.main.async {
-                    log(String(format: "main ok t+%.1fs (asked at t+%.1fs)", Date().timeIntervalSince(started), elapsed))
-                }
-                // Does the network still work? (A Commit needs it.) URLSession, the Rust TLS
-                // stack with each verifier, and the Keychain the Client reads its session from.
-                if tick % 10 == 0 {
-                    let url = URL(string: "https://www.apple.com/library/test/success.html")!
-                    URLSession.shared.dataTask(with: url) { _, response, error in
-                        let status = (response as? HTTPURLResponse)?.statusCode
-                        log(String(format: "network t+%.1fs status=%@ error=%@",
-                            Date().timeIntervalSince(started),
-                            status.map(String.init) ?? "-",
-                            error.map { "\(($0 as NSError).code)" } ?? "-"))
-                    }.resume()
-                    let probe = runTLSProbe()
-                    log(String(format: "rust-tls t+%.1fs %@", Date().timeIntervalSince(started), probe))
-                    log(String(format: "keychain t+%.1fs %@", Date().timeIntervalSince(started), readKeychainProbe()))
-                }
-            }
-            timer.resume()
-            heartbeat = timer
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
-            MainActor.assumeIsolated { finish() }
         }
     }
 

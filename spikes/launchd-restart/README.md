@@ -1,9 +1,15 @@
-# Spike: launchd keeps the menu bar app running (issue #54)
+# Spike: launchd keeps the menu bar app running (issues #54 and #90)
 
 Throwaway code. It answers the open risk in
 [ADR-0013](../../docs/adr/0013-macos-app-runs-the-client-in-process.md): can an
 `SMAppService.agent` job run the menu bar app itself, restart it after a crash but not after
 Quit, keep a Finder-opened copy from running twice, and get the app through logout?
+
+Issue #90 extends it: when the app stops a logout, restart or shut down with
+`terminateCancel`, does the session stay whole long enough to upload through
+`rustls-platform-verifier`? See [5. Stopping the logout](#5-stopping-the-logout-issue-90).
+#54's code, which held the logout with `terminateLater`, is in this branch's history before
+the #90 commit.
 
 ## Test setup
 
@@ -21,18 +27,19 @@ Quit, keep a Finder-opened copy from running twice, and get the app through logo
 
 | File | Purpose |
 | :-- | :-- |
-| `Sources/main.swift` | The app. Logs every start, signal, quit Apple Event (with its reason and sender) and workspace notification to `~/Library/Logs/slashfs-launchd-spike.log`. A copy not started by launchd, with the job enabled, runs `launchctl kickstart` and exits 0. |
-| `Resources/` | `Info.plist` and the launchd plist. |
+| `Sources/main.swift` | The app. Logs every start, signal, quit Apple Event (with its reason and sender) and workspace notification to `~/Library/Logs/slashfs-launchd-spike.log`. A copy not started by launchd, with the job enabled, runs `launchctl kickstart` and exits 0. With its Pending flag on, it stops a logout, restart or shut down and probes the session (#90). |
+| `Resources/` | `Info.plist`, the launchd plist, and the entitlements: the hardened runtime needs `com.apple.security.automation.apple-events` to send loginwindow the request again. |
 | `build.sh` | Builds, signs ad hoc and installs at `$SPIKE_APP` (default `~/Applications/LaunchdSpike.app`). |
-| `measure.sh` | Registers the job, sends signals and times the restart, sends Quit, opens the app from Finder, and reads the menu bar icon through Accessibility. |
+| `measure.sh` | Registers the job, sends signals and times the restart, sends Quit, opens the app from Finder, and reads the menu bar icon through Accessibility. For #90 it sets the Pending flag, sends a fake loginwindow Quit Apple Event, and prints the app's and the system's logs of a run. |
 
 Run it: `./build.sh && ./measure.sh register`, then `./measure.sh signal KILL 15`,
 `./measure.sh quit`, `./measure.sh finder` and so on. `SIGUSR1` makes the app `exit(1)`;
 `SIGUSR2` makes it `abort()`.
 
 `tls-probe/` is a small Rust binary bundled in the app. It makes one HTTPS request with
-rustls and `rustls-platform-verifier` (what the Client's `reqwest` uses today), and one with
-rustls and the Mozilla roots built in (`webpki-root-certs`).
+`reqwest` 0.13 and its `rustls` feature (what the Client uses today, which verifies with
+`rustls-platform-verifier`), one with rustls and `rustls-platform-verifier` driven by hand,
+and one with rustls and the Mozilla roots built in (`webpki-root-certs`).
 
 ## Verdict
 
@@ -124,5 +131,74 @@ answering at logout just as `trustd` does.
 Violation", exit reason `OS_REASON_CODESIGNING`. Unregistering and registering again did not
 fix it, nor did a new install path on its own. Two things did: running `lsregister -f` on the
 new bundle and opening it once, or registering while the new copy was running. A Sparkle
-update replaces the binary in the same way. This Mac has no Developer ID identity, so whether
+update replaces the binary in the same way.
+
+For #90, after a rebuild, `lsregister -f` and opening the bundle did not help (the job then
+exited 78, `EX_CONFIG`), but `./measure.sh unregister` and `./measure.sh register`, run from
+the new binary, did. This Mac has no Developer ID identity, so whether
 a Developer ID build, matched by team ID and not by hash, avoids this is untested.
+
+## 5. Stopping the logout (issue #90)
+
+### What the spike does
+
+The menu's **Pending** toggle stands in for a Drive with something Pending; the icon shows
+`externaldrive.badge.exclamationmark` while it is on. With Pending on, a Quit Apple Event with
+a logout, restart or shut down reason gets `terminateCancel`, and the app logs, measured from
+that moment (`t+`):
+
+1. A TLS request at once and every 5 s for 60 s: URLSession (a new ephemeral session each
+   time, so no connection or TLS session carries over) and `tls-probe` (`reqwest`,
+   `platform`, `bundled`), plus a legacy keychain read.
+2. Every signal. SIGTERM is logged and ignored, so a SIGKILL shows as the end of the
+   heartbeat, which logs every second, with whether the main thread still runs, until t+90 s.
+3. At t+62 s it turns Pending off and sends loginwindow the same request without its dialog
+   (`rlgo`, `rest` or `shut`), addressed by the system process's serial number as Technical
+   Q&A QA1134 does. It logs the Automation permission status beforehand
+   (`AEDeterminePermissionToAutomateTarget`, without a prompt: 0 allowed, -1743 denied, -1744
+   would ask), and how long the send took, which shows whether a prompt waited for the user.
+   The new Quit Apple Event finds nothing Pending and terminates at once.
+4. The windows other processes show at +0.5, 1, 2, 5, 10 and 30 s, against those on screen
+   when the request came. Without Screen Recording permission the names are empty, but the
+   owner and size tell a loginwindow alert apart.
+
+A second request during the wait joins it, and the latest wins. With Pending off, every quit
+terminates at once, as the app does with nothing to upload.
+
+`defaults write com.slashfs.spike.launchd WaitSeconds -int 20` shortens the wait, and
+`DryRun -bool true` logs instead of sending the request again. `./measure.sh fake-logout
+[rlgo|rest|shut]` sends the app the Quit Apple Event loginwindow would, which tries
+everything but the real session end.
+
+### Running it
+
+```sh
+./build.sh
+./measure.sh unregister; ./measure.sh register   # after every rebuild, see Ad hoc signing
+./measure.sh pending on                            # or the menu's Pending toggle
+```
+
+Then log out, restart or shut down from the Apple menu. After 62 s the Mac does it by itself
+if the resend works. Afterwards, `./measure.sh wait-log` prints the app's log of the last
+stopped request, and `./measure.sh system-log 15` what launchd and loginwindow logged.
+
+The dry run (`fake-logout` with `WaitSeconds 20` and `DryRun`) shows the flow works in a
+whole session: Pending off exits at once, Pending on stops the request, a second request
+joins, SIGTERM is ignored, and the resend fires after the wait. Every TLS check passes there,
+as expected. The Automation status for loginwindow is -1744 before any run, so macOS would
+ask.
+
+Two findings from building it:
+
+- **The probe's keychain item.** A legacy keychain item trusts only the build that wrote it.
+  After a rebuild, the read raised a SecurityAgent prompt and blocked the main thread, which
+  then answered no Apple Event. `build.sh` now deletes the item. The real app keeps its
+  session in the data protection keychain, which has no such prompt.
+- **Addressing the app by bundle ID.** With two bundles of one ID registered (`build/` and
+  `~/Applications`), an Apple Event addressed by bundle ID timed out (-1712) without reaching
+  the running copy. By pid it arrives. The resend therefore addresses loginwindow by process
+  serial number first, and by bundle ID only if that finds no process.
+
+### Results
+
+To be filled in from the runs.
