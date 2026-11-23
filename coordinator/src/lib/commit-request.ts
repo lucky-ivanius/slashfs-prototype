@@ -44,7 +44,8 @@ export type CommitRequest = { driveId: Hex; packs: PackSubmission[] };
  * Validates a request body.
  *
  * It checks shape and bounds only. Whether `length` agrees with `nodes` is the Flow
- * contract's call, and the count of uploaded bytes never relies on `length` (see {@link chargedBytes}).
+ * contract's call, and the count of uploaded bytes never relies on `length` (see
+ * {@link chargedBytes}).
  *
  * @throws {CoordinatorError} 400 naming the first problem found.
  */
@@ -105,8 +106,9 @@ export function packSectors(pack: PackSubmission): bigint {
 }
 
 /**
- * The bytes a Commit adds to the uploader's count of uploaded bytes. It comes from the sectors in
- * `nodes`, which is what the Flow contract charges for, never from the client's `length`.
+ * The bytes a Commit adds to the uploader's count of uploaded bytes. It comes from the
+ * sectors in `nodes`, which is what the Flow contract charges for, never from the client's
+ * `length`.
  */
 export function chargedBytes(request: CommitRequest): bigint {
   return request.packs.reduce((sum, pack) => sum + packSectors(pack) * SECTOR_BYTES, 0n);

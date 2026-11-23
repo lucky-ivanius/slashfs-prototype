@@ -108,7 +108,7 @@ describe("POST /v1/commits ownership", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: "drive_not_found" });
     expect(chain.sent).toEqual([]);
-    // Bob's count is untouched: his first Commit to his own Drive is charged from zero.
+    // Bob's count is untouched: his first Commit to his own Drive counts from zero.
     const own = driveId(0x5000 + users);
     await createDrive(bob, own);
     const charged = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);

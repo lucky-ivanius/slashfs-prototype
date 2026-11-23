@@ -1,8 +1,8 @@
 /**
  * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user owns the Drive, count their
- * uploaded bytes, send every Pack in one `batchSubmit` from the sponsor wallet, and read each Pack's
- * sequence number from the receipt. Moving the Head is a separate call, once the Packs are
- * finalized.
+ * uploaded bytes, send every Pack in one `batchSubmit` from the sponsor wallet, and read
+ * each Pack's sequence number from the receipt. Moving the Head is a separate call, once the
+ * Packs are finalized.
  *
  * The bytes are counted before anything is sent and taken back if the node refuses the
  * transaction or it reverts. A transaction whose send reply was lost, or that was not seen
@@ -53,9 +53,9 @@ export async function submitCommit(
   await getDrive(env, userId, request.driveId);
 
   const bytes = chargedBytes(request);
-  const quota = env.USER_QUOTA.getByName(userId);
+  const usage = env.USER_QUOTA.getByName(userId);
   // Never refused today: the check in UserQuota allows every Commit (SPEC §4.2).
-  const charge = await quota.charge(bytes);
+  const charge = await usage.charge(bytes);
   if (!charge.ok) {
     throw new CoordinatorError(
       403,
@@ -87,7 +87,7 @@ export async function submitCommit(
     // A lost reply leaves the outcome to the chain: wait for the receipt as if it was sent.
     hash = result.hash;
   } catch (error) {
-    await quota.refund(bytes);
+    await usage.refund(bytes);
     throw submissionFailed("0G did not accept the Commit", error);
   }
 
@@ -100,7 +100,7 @@ export async function submitCommit(
     throw error;
   }
   if (receipt.status !== "success") {
-    await quota.refund(bytes);
+    await usage.refund(bytes);
     throw new CoordinatorError(502, "reverted", `the Commit's transaction ${hash} reverted`, {
       txHash: hash,
     });
