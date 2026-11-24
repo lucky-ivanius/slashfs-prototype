@@ -9,21 +9,12 @@
  *   "wrappedKey": "0x<72 to 512 bytes>" }
  * ```
  *
- * The Coordinator can't open `wrappedKey` and never tries. Its Head moves by compare-and-swap:
- * the client names the Head its Commit started from (`null` before the first Commit) and the
- * Head to move to. Only the device holding the Writer Lease may move it, so the client names
- * itself as `holder` too.
+ * The Coordinator can't open `wrappedKey` and never tries. Several writers may Commit to one
+ * Drive (ADR-0014), and its Head moves only by compare-and-swap: the Client names the Head
+ * its Commit started from (`null` before the first Commit) and the Head to move to.
  *
  * ```json
- * { "holder": "0x<32 bytes>", "expected": { "txSeq": 41, "offset": 0, "length": 120 },
- *   "head": { "txSeq": 42, ... } }
- * ```
- *
- * A device claims or renews the Writer Lease (SPEC §5.6) with the random holder ID it made
- * for itself, and asks for a take-over with `takeOver`, which defaults to false:
- *
- * ```json
- * { "holder": "0x<32 bytes>", "takeOver": true }
+ * { "expected": { "txSeq": 41, "offset": 0, "length": 120 }, "head": { "txSeq": 42, ... } }
  * ```
  */
 
@@ -43,15 +34,7 @@ export type CreateDriveRequest = {
   wrappedKey: Hex;
 };
 
-/**
- * A Writer Lease holder ID: the random 32 bytes one mount names itself with, in lowercase
- * hex. Branded so it can't be passed where a Drive ID is expected, or the reverse.
- */
-export type LeaseHolder = Hex & { readonly __brand: "LeaseHolder" };
-
-export type MoveHeadRequest = { holder: LeaseHolder; expected: Head | null; head: Head };
-
-export type ClaimLeaseRequest = { holder: LeaseHolder; takeOver: boolean };
+export type MoveHeadRequest = { expected: Head | null; head: Head };
 
 /**
  * Validates a Drive ID from a path or a body, and returns it in lowercase.
@@ -79,23 +62,6 @@ export function parseCreateDrive(body: unknown): CreateDriveRequest {
   return { workspaceId, driveId, generation, wrappedKey: parseWrappedKey(wrappedKey) };
 }
 
-/**
- * Validates a Writer Lease holder ID from a path or a body, and returns it in lowercase.
- *
- * @throws {CoordinatorError} 400 if it is not 32 bytes of hex.
- */
-export function parseHolder(value: unknown): LeaseHolder {
-  const holder = typeof value === "string" ? value.toLowerCase() : value;
-  if (!isLeaseHolder(holder)) {
-    throw badRequest("holder must be 32 bytes of 0x-prefixed hex");
-  }
-  return holder;
-}
-
-function isLeaseHolder(value: unknown): value is LeaseHolder {
-  return isBytes32(value) && value === value.toLowerCase();
-}
-
 /** @throws {CoordinatorError} 400 naming the first problem found. */
 export function parseMoveHead(body: unknown): MoveHeadRequest {
   if (!isObject(body)) {
@@ -105,22 +71,9 @@ export function parseMoveHead(body: unknown): MoveHeadRequest {
     throw badRequest("expected must be the Head the Commit started from, or null");
   }
   return {
-    holder: parseHolder(body.holder),
     expected: body.expected === null ? null : parseHead(body.expected, "expected"),
     head: parseHead(body.head, "head"),
   };
-}
-
-/** @throws {CoordinatorError} 400 naming the first problem found. */
-export function parseClaimLease(body: unknown): ClaimLeaseRequest {
-  if (!isObject(body)) {
-    throw badRequest("the body must be a JSON object");
-  }
-  const takeOver = body.takeOver ?? false;
-  if (typeof takeOver !== "boolean") {
-    throw badRequest("takeOver must be true or false");
-  }
-  return { holder: parseHolder(body.holder), takeOver };
 }
 
 function parseHead(value: unknown, field: string): Head {

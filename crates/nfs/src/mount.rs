@@ -41,26 +41,21 @@ pub fn drive_tag_of(source_name: &str) -> Option<&str> {
         .filter(|tag| !tag.is_empty())
 }
 
-/// The `mount_nfs -o` options for a server on `port`: SPEC §6's, plus `rdonly` for a
-/// `read_only` mount.
+/// The `mount_nfs -o` options for a server on `port`: SPEC §6's.
 ///
 /// `rsize` is 1 MiB to match the advertised FSINFO read size. `wsize` stays at 256 KiB,
 /// since larger writes stall the macOS client when replies are delayed (ADR-0001).
 /// `locallocks` because `nfsserve` has no lock manager, and `hard` so a slow reply is
-/// waited for rather than failed by the client. A Drive mounted while another Mac holds
-/// its Writer Lease is `rdonly` (SPEC §5.6), so macOS refuses writes with `EROFS` at
-/// once and Finder shows the Drive as read-only.
+/// waited for rather than failed by the client.
 #[must_use]
-pub fn mount_options(port: u16, read_only: bool) -> String {
-    let rdonly = if read_only { ",rdonly" } else { "" };
+pub fn mount_options(port: u16) -> String {
     format!(
         "vers=3,tcp,port={port},mountport={port},locallocks,\
-         rsize=1048576,wsize=262144,hard{rdonly}"
+         rsize=1048576,wsize=262144,hard"
     )
 }
 
-/// Mounts `source`, served on `port` of localhost, at `mountpoint`, read-only if
-/// `read_only`.
+/// Mounts `source`, served on `port` of localhost, at `mountpoint`.
 ///
 /// The server must already be accepting connections: `mount_nfs` talks to it before it
 /// returns.
@@ -68,10 +63,10 @@ pub fn mount_options(port: u16, read_only: bool) -> String {
 /// # Errors
 ///
 /// Returns an error carrying `mount_nfs`'s message if the mount fails.
-pub async fn mount(source: &str, port: u16, mountpoint: &Path, read_only: bool) -> io::Result<()> {
+pub async fn mount(source: &str, port: u16, mountpoint: &Path) -> io::Result<()> {
     let output = tokio::process::Command::new(MOUNT_NFS)
         .arg("-o")
-        .arg(mount_options(port, read_only))
+        .arg(mount_options(port))
         .arg(source)
         .arg(mountpoint)
         .output()
@@ -187,24 +182,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_read_only_mount_adds_rdonly_to_the_spec_options() {
-        let writable: Vec<String> = mount_options(4242, false)
-            .split(',')
-            .map(String::from)
-            .collect();
-
-        let read_only: Vec<String> = mount_options(4242, true)
-            .split(',')
-            .map(String::from)
-            .collect();
-
-        assert_eq!(read_only.last().map(String::as_str), Some("rdonly"));
-        assert_eq!(read_only[..read_only.len() - 1], writable[..]);
-    }
-
-    #[test]
     fn the_mount_uses_spec_options_and_is_writable() {
-        let options = mount_options(4242, false);
+        let options = mount_options(4242);
         for option in [
             "vers=3",
             "tcp",

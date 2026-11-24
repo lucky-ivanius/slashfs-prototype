@@ -24,7 +24,7 @@ extension MenuModel {
     /// them (SPEC §5.7): from a SIGTERM, which `launchctl bootout`, `sudo shutdown` and MDM
     /// send with no Apple Event before it, or from a logout, restart or shutdown that goes on
     /// because nothing was left to upload. launchd kills the app 50 s after a SIGTERM, which
-    /// leaves time to let go of the Writer Leases.
+    /// leaves the Client time to finish unmounting the Drives.
     public static let quitDeadline = Duration.seconds(45)
 
     /// Quits, giving every Drive `budget` to upload what it has left. After that the Client

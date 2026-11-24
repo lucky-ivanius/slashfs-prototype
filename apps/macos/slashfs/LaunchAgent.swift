@@ -28,8 +28,8 @@ enum LaunchAgent {
         LaunchAtLoginSetup(item: AgentLoginItem(), preference: DefaultsLaunchPreference(), isJob: isThisProcess)
     }
 
-    /// Decides, before anything touches the Keychain, a mount or a Writer Lease, whether this
-    /// copy runs the app, and exits 0 if it doesn't: it hands off to the job, or another
+    /// Decides, before anything touches the Keychain or a mount, whether this copy
+    /// runs the app, and exits 0 if it doesn't: it hands off to the job, or another
     /// copy runs already.
     @MainActor
     static func runHereOrStop() {

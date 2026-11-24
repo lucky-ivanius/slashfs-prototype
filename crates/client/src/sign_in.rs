@@ -332,18 +332,13 @@ pub fn account(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Accou
     Ok(load_session(app, secrets)?.map(|session| session.account.unwrap_or_default()))
 }
 
-/// Signs out of `app`: deletes the Writer Lease holder IDs kept for restarts (ADR-0012),
-/// then its session, from `secrets`. The account's Master Key stays, so signing back in
-/// needs no Recovery Phrase. The session goes last, so a sign-out that fails leaves the
-/// user signed in, to try again.
+/// Signs out of `app`: deletes its session from `secrets`. The account's Master Key stays,
+/// so signing back in needs no Recovery Phrase.
 ///
 /// # Errors
 ///
 /// Returns an error if the store can't be written.
 pub fn sign_out(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
-    secrets
-        .delete_all(SecretKind::LeaseHolder)
-        .context("deleting the Writer Lease holder IDs")?;
     secrets.delete(SecretKind::Session, &app.account())
 }
 

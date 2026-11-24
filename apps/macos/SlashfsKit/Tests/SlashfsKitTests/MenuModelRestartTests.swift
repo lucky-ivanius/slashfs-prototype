@@ -86,7 +86,7 @@ struct MenuModelRestartTests {
     @Test func aSIGTERMGivesTheDrivesTheirTimeThenQuitsWithoutAsking() async throws {
         let model = model()
         await model.start()
-        client.report("work", .writable, pendingBytes: 12_400_000, pending: true)
+        client.report("work", .mounted, pendingBytes: 12_400_000, pending: true)
         try await waitUntil { model.showsBadge }
         client.holdUnmountingAll()
 
@@ -104,7 +104,7 @@ struct MenuModelRestartTests {
     @Test func aSIGTERMWhileAQuitWaitsEndsTheSameWaitByTheDeadline() async throws {
         let model = model()
         await model.start()
-        client.report("work", .writable, pendingBytes: 5, pending: true)
+        client.report("work", .mounted, pendingBytes: 5, pending: true)
         try await waitUntil { model.showsBadge }
         client.holdUnmountingAll()
         let quitting = Task { await model.quit() }

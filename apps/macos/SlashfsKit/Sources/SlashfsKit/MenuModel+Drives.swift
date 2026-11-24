@@ -58,22 +58,16 @@ extension MountReport {
     var isOver: Bool {
         switch state {
         case .unmounted, .failed: true
-        case .mounting, .writable, .readOnly, .takingOver, .handingOver, .unmounting: false
+        case .mounting, .mounted, .unmounting: false
         }
     }
 
     /// Whether the Drive is mounted, so Finder can open it.
     var isMounted: Bool {
         switch state {
-        case .writable, .readOnly, .takingOver, .handingOver: true
+        case .mounted: true
         case .mounting, .unmounting, .unmounted, .failed: false
         }
-    }
-
-    /// Whether "Make writable here" can run: the Drive is read-only, with nothing left that
-    /// a remount would lose.
-    var canBeMadeWritable: Bool {
-        if case .readOnly = state { !pending } else { false }
     }
 }
 
@@ -92,33 +86,12 @@ extension MenuModel {
         }
         remember(id, on: false)
         mountFailures[id] = nil
-        takeOverFailures[id] = nil
         do {
             try await client.unmount(driveId: id)
         } catch {
             remember(id, on: true)
             problem = .unmountFailed(drive: name(of: id), Self.detail(of: error))
         }
-    }
-
-    /// Makes the read-only Drive `id` writable on this Mac, once the other Mac has uploaded
-    /// what it had left. The menu says it waits meanwhile, with Cancel.
-    public func makeWritable(_ id: String) async {
-        guard let client, case .signedIn = signIn, !isUnmountingAll else { return }
-        takeOverFailures[id] = nil
-        do {
-            try await client.takeOver(driveId: id)
-        } catch {
-            takeOverFailures[id] = Self.detail(of: error)
-        }
-    }
-
-    /// Stops making Drive `id` writable while it waits for the other Mac. The Drive stays
-    /// read-only.
-    public func cancelMakingWritable(_ id: String) {
-        guard let client else { return }
-        // It only throws for an ID that is not a Drive ID, and the menu has only those.
-        try? client.cancelTakeOver(driveId: id)
     }
 
     /// Opens Drive `id` in Finder, if it is mounted.
@@ -174,7 +147,6 @@ extension MenuModel {
 
     private func mount(_ id: String, with client: any SlashfsClient) async {
         mountFailures[id] = nil
-        takeOverFailures[id] = nil
         do {
             try await client.mount(driveId: id)
         } catch {
@@ -267,51 +239,16 @@ extension MenuModel {
         if let failure = failure(of: drive.id) {
             entries.append(.label(Self.cut(failure)))
         }
-        entries += takeOverEntries(report: report, id: drive.id)
         entries.append(
             report?.isMounted == true
                 ? .button(String(localized: "Open in Finder"), .openInFinder(drive.id))
                 : .label(String(localized: "Open in Finder")))
-        entries += makeWritableEntries(report: report, id: drive.id)
         let canToggle = !isUnmountingAll && report?.state != .unmounting
         entries.append(
             .toggle(
                 String(localized: "Mounted"), isOn: on,
                 canToggle ? .setMounted(drive.id, !on) : nil))
         return .submenu(drive.name, subtitle: subtitle(on: on, report: report, id: drive.id), entries)
-    }
-
-    /// What the submenu says about who writes to the Drive, above its items.
-    private func takeOverEntries(report: MountReport?, id: String) -> [MenuEntry] {
-        guard let report else { return [] }
-        var entries: [MenuEntry] = []
-        if let failure = takeOverFailures[id] ?? report.takeOverFailure {
-            entries += [.label(String(localized: "Couldn't make writable here")), .label(Self.cut(failure))]
-        }
-        switch report.state {
-        case .readOnly(.leaseLost) where report.pending:
-            entries.append(.label(String(localized: "Another Mac took over while this Mac was offline")))
-        case .readOnly, .takingOver:
-            if let asOf = report.headAsOf {
-                entries.append(.label(String(localized: "Showing the Drive as of \(format.time(asOf))")))
-            }
-        case .mounting, .writable, .handingOver, .unmounting, .unmounted, .failed:
-            break
-        }
-        return entries
-    }
-
-    /// "Make writable here" on a read-only Drive, or the wait for the other Mac with Cancel.
-    private func makeWritableEntries(report: MountReport?, id: String) -> [MenuEntry] {
-        guard let report, !isUnmountingAll else { return [] }
-        if report.state == .takingOver {
-            return [
-                .label(String(localized: "Waiting for the other Mac to upload…")),
-                .button(String(localized: "Cancel"), .cancelMakingWritable(id)),
-            ]
-        }
-        return report.canBeMadeWritable
-            ? [.button(String(localized: "Make writable here"), .makeWritable(id))] : []
     }
 
     /// Why Drive `id` didn't mount, if it didn't.
@@ -333,22 +270,12 @@ extension MenuModel {
         switch report.state {
         case .mounting:
             return String(localized: "Mounting…")
-        case .writable where report.pending:
-            return left.map { String(localized: "Writable · \($0) not yet uploaded") }
-                ?? String(localized: "Writable · Changes not yet uploaded")
-        case .writable:
-            return report.lastCommitAt.map { String(localized: "Writable · Last uploaded \(format.time($0))") }
-                ?? String(localized: "Writable")
-        case .readOnly(.leaseLost) where report.pending:
-            return left.map { String(localized: "Read-only · \($0) can't be uploaded") }
-                ?? String(localized: "Read-only · Changes can't be uploaded")
-        case .readOnly:
-            return String(localized: "Read-only: another Mac is writing")
-        case .takingOver:
-            return String(localized: "Waiting for the other Mac to upload…")
-        case .handingOver:
-            return left.map { String(localized: "Uploading \($0) before another Mac writes…") }
-                ?? String(localized: "Uploading changes before another Mac writes…")
+        case .mounted where report.pending:
+            return left.map { String(localized: "\($0) not yet uploaded") }
+                ?? String(localized: "Changes not yet uploaded")
+        case .mounted:
+            return report.lastCommitAt.map { String(localized: "Last uploaded \(format.time($0))") }
+                ?? String(localized: "Mounted")
         case .unmounting where report.pending:
             return left.map { String(localized: "Not mounted · Uploading \($0)…") }
                 ?? String(localized: "Not mounted · Uploading changes…")

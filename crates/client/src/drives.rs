@@ -16,8 +16,8 @@
 //!   phrase back, for an app that shows it while setting up.
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
 //!   Drive on the account.
-//! - [`DriveLease`] holds a Drive's Writer Lease for one mount, and moves the Head as its
-//!   holder.
+//! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
+//!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
 //!
 //! The failures a front end words itself come as a [`DriveError`] inside the
 //! [`anyhow::Error`]; a phrase that isn't a Recovery Phrase at all is
@@ -30,7 +30,6 @@ use slashfs_core::coordinator::{
     CoordinatorClient, CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord,
 };
 use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
-use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStore};
 use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::keys::MasterKeys;
@@ -66,7 +65,7 @@ impl Listing {
 }
 
 /// The Coordinator's record of the user's account, Workspaces and Drives (SPEC §4.2). It is
-/// shared between threads: a mount's Commits move the Head while its lease renews.
+/// shared between threads: several mounts' Commits move Heads at once.
 pub trait DriveDirectory: Send + Sync {
     /// The account's Workspaces and their Drives, and which account they are signed in as.
     fn list(&self) -> Result<Listing>;
@@ -78,27 +77,11 @@ pub trait DriveDirectory: Send + Sync {
     fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()>;
     /// Creates a Drive in one of the account's Workspaces, with no Head yet.
     fn create(&self, drive: &NewDrive) -> Result<()>;
-    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap, for `holder`,
-    /// which must hold the Writer Lease. Fails with [`CoordinatorError::HeadMoved`] if the
-    /// Head is no longer `expected`, and [`CoordinatorError::NotLeaseHolder`] if `holder` does
-    /// not hold the lease.
-    fn move_head(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        expected: Option<Head>,
-        head: Head,
-    ) -> Result<()>;
-    /// Claims or renews a Drive's Writer Lease for `holder`, or with `take_over` asks the
-    /// device holding it to hand it over (SPEC §5.6).
-    fn claim_lease(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        take_over: bool,
-    ) -> Result<LeaseClaim>;
-    /// Lets go of a Drive's Writer Lease, if `holder` holds it.
-    fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()>;
+    /// A Drive's Head now, or `None` before its first Commit.
+    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>>;
+    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap. Fails with
+    /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`.
+    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
 }
 
 /// The user's Drives on one network's Coordinator, signed in with their Clerk session.
@@ -171,77 +154,39 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(())
     }
 
-    fn move_head(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        expected: Option<Head>,
-        head: Head,
-    ) -> Result<()> {
+    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
+        Ok(self.runtime.block_on(self.client.get_drive(drive_id))?.head)
+    }
+
+    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
         Ok(self
             .runtime
-            .block_on(self.client.move_head(drive_id, holder, expected, head))?)
-    }
-
-    fn claim_lease(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        take_over: bool,
-    ) -> Result<LeaseClaim> {
-        Ok(self
-            .runtime
-            .block_on(self.client.claim_lease(drive_id, holder, take_over))?)
-    }
-
-    fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()> {
-        Ok(self
-            .runtime
-            .block_on(self.client.release_lease(drive_id, holder))?)
+            .block_on(self.client.move_head(drive_id, expected, head))?)
     }
 }
 
-/// The Writer Lease of one Drive, held by one mount, through the Coordinator. It is both the
-/// [`LeaseStore`] of the mount's [`LeaseKeeper`](slashfs_core::lease::LeaseKeeper) and the
-/// [`HeadStore`] of its Committer, which moves the Head as the lease's holder.
-pub struct DriveLease<D: ?Sized> {
-    directory: Arc<D>,
-    drive_id: [u8; 32],
-    holder: LeaseHolder,
+/// Drives' Heads, through the Coordinator: the [`HeadStore`] a mount's Committer, or a seed,
+/// moves them with. `P` is a reference or a pointer to a [`DriveDirectory`].
+pub struct DriveHeads<P> {
+    directory: P,
 }
 
-impl<D: DriveDirectory + ?Sized> DriveLease<D> {
-    /// The lease of Drive `drive_id`, held by a new, random holder.
-    pub fn new(directory: Arc<D>, drive_id: [u8; 32]) -> Self {
-        Self::with_holder(directory, drive_id, LeaseHolder::generate())
-    }
-
-    /// The lease of Drive `drive_id`, held by `holder`. A Client that restarts after a
-    /// crash claims with the holder it keeps, so it gets back the lease it held (ADR-0012).
-    pub fn with_holder(directory: Arc<D>, drive_id: [u8; 32], holder: LeaseHolder) -> Self {
-        Self {
-            directory,
-            drive_id,
-            holder,
-        }
+impl<P> DriveHeads<P>
+where
+    P: std::ops::Deref + Send + Sync,
+    P::Target: DriveDirectory,
+{
+    /// The Heads `directory` keeps.
+    pub fn new(directory: P) -> Self {
+        Self { directory }
     }
 }
 
-impl<D: DriveDirectory + ?Sized> LeaseStore for DriveLease<D> {
-    fn claim(&self, take_over: bool) -> slashfs_core::Result<LeaseClaim> {
-        self.directory
-            .claim_lease(&self.drive_id, &self.holder, take_over)
-            .map_err(|e| slashfs_core::Error::Lease(e.into()))
-    }
-
-    fn release(&self) -> slashfs_core::Result<()> {
-        self.directory
-            .release_lease(&self.drive_id, &self.holder)
-            .map_err(|e| slashfs_core::Error::Lease(e.into()))
-    }
-}
-
-impl<D: DriveDirectory + ?Sized> HeadStore for DriveLease<D> {
+impl<P> HeadStore for DriveHeads<P>
+where
+    P: std::ops::Deref + Send + Sync,
+    P::Target: DriveDirectory,
+{
     fn move_head(
         &self,
         drive_id: &[u8; 32],
@@ -249,12 +194,11 @@ impl<D: DriveDirectory + ?Sized> HeadStore for DriveLease<D> {
         head: Head,
     ) -> slashfs_core::Result<()> {
         self.directory
-            .move_head(drive_id, &self.holder, expected, head)
+            .move_head(drive_id, expected, head)
             .map_err(|e| match e.downcast_ref::<CoordinatorError>() {
                 Some(CoordinatorError::HeadMoved { current }) => {
                     slashfs_core::Error::HeadMoved { current: *current }
                 }
-                Some(CoordinatorError::NotLeaseHolder(_)) => slashfs_core::Error::LeaseLost,
                 _ => slashfs_core::Error::Coordinator(e.into()),
             })
     }

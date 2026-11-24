@@ -9,13 +9,12 @@
 //! commands.
 //!
 //! The Drive is named: its Head comes from the Coordinator and its Drive Key from the
-//! Keychain's Master Key (issue #8). One Mac at a time writes to a Drive: the one holding
-//! its Writer Lease (issue #12, SPEC §5.6). With `--take-over`, `mount` asks the Mac
-//! holding it to hand it over, and waits; Ctrl-C stops waiting.
+//! Keychain's Master Key (issue #8). Several Macs may mount and write to one Drive at once
+//! (SPEC §5.6).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use slashfs_client::Network;
@@ -29,14 +28,12 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::drives;
 use crate::keychain::Keychain;
-use crate::status::{self, human_bytes, human_duration};
+use crate::status::{self, human_bytes};
 
 /// Mounts the Drive called `name` as of its Head and serves it until it is unmounted,
 /// then Commits whatever is still Pending. The Head comes from the Coordinator and the Drive
-/// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty.
-///
-/// The mount is read-write if this Mac gets the Drive's Writer Lease, and read-only if
-/// another Mac holds it. With `take_over`, it waits for that Mac to hand the lease over.
+/// Key from the Keychain's Master Key. A Drive with no Commit yet mounts empty. Other Macs
+/// may write to the Drive at the same time; what they Commit shows here after a remount.
 ///
 /// # Errors
 ///
@@ -45,12 +42,7 @@ use crate::status::{self, human_bytes, human_duration};
 /// user is not signed in or has no such Drive, the Coordinator or 0G cannot be reached, the
 /// mount fails, the server stops while mounted, or changes could not be Committed before
 /// quitting.
-pub fn mount(
-    name: &str,
-    mountpoint: Option<PathBuf>,
-    network: Network,
-    take_over: bool,
-) -> Result<()> {
+pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
     drives::check_name(name)?;
     let env = Arc::new(macos::mount_env()?);
     let mountpoint = match mountpoint {
@@ -71,17 +63,13 @@ pub fn mount(
     // Before mounting: a signal that killed the process once the Drive is mounted would
     // leave a hard mount on a dead server.
     let signals = Signals::listen()?;
-    let options = MountOptions {
-        take_over,
-        ..MountOptions::new(&mountpoint)
-    };
     let handle = mount::start(
         &env,
         Arc::new(store),
         Arc::new(directory),
         target,
-        options,
-        report(name, env.timings.lease.renew_every),
+        MountOptions::new(&mountpoint),
+        report(name),
     )?;
     signals.forward_to(handle.control(), mountpoint)?;
     handle.wait().map_err(|e| explain(name, e))
@@ -113,8 +101,8 @@ impl Signals {
     }
 
     /// From now on, on a thread of its own, turns each signal into what it asks of the
-    /// mount: Ctrl-C stops a take-over that is waiting, unmounts the Drive, and then gives
-    /// up on what is Pending. SIGTERM only stops or unmounts.
+    /// mount: Ctrl-C stops a mount that is starting, unmounts the Drive, and then gives up on
+    /// what is Pending. SIGTERM only stops or unmounts.
     fn forward_to(self, control: MountControl, mountpoint: PathBuf) -> Result<()> {
         let Self {
             runtime,
@@ -157,9 +145,8 @@ fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
     }
 }
 
-/// Tells the user, on stderr, what happens to the mount of Drive `name`, which renews its
-/// Writer Lease every `renew_every`.
-fn report(name: &str, renew_every: Duration) -> impl Fn(MountEvent) + Send + Sync + 'static {
+/// Tells the user, on stderr, what happens to the mount of Drive `name`.
+fn report(name: &str) -> impl Fn(MountEvent) + Send + Sync + 'static {
     let name = name.to_string();
     move |event| match event {
         MountEvent::DeadMountCleared { mountpoint } => eprintln!(
@@ -167,56 +154,10 @@ fn report(name: &str, renew_every: Duration) -> impl Fn(MountEvent) + Send + Syn
              unmounted it first.",
             mountpoint.display()
         ),
-        MountEvent::TakeOverWaiting { lease_expires_in } => eprintln!(
-            "slashfs: asked the Mac writing to Drive {name:?} to hand it over. It Commits what \
-             it has Pending first, which can take a minute. If that Mac has stopped, its \
-             Writer Lease runs out in {}. Press Ctrl-C to stop waiting.",
-            human_duration(lease_expires_in)
-        ),
-        MountEvent::TookOver => {
-            eprintln!("slashfs: this Mac holds the Writer Lease of Drive {name:?} now.");
-        }
-        MountEvent::HeldElsewhere { lease_expires_in } => eprintln!(
-            "slashfs: Drive {name:?} is open for writing on another Mac, so it mounts \
-             read-only here, as it is now. To write here, unmount it and run `slashfs mount \
-             --take-over {}`. If the other mount stopped without unmounting, its Writer Lease \
-             runs out in {}.",
-            drives::shell_word(&name),
-            human_duration(lease_expires_in)
-        ),
-        MountEvent::Mounted {
-            mountpoint,
-            read_only: true,
-        } => eprintln!(
-            "slashfs: mounted Drive {name:?} read-only at {}. Unmount with `slashfs unmount` \
-             or Ctrl-C.",
-            mountpoint.display()
-        ),
-        MountEvent::Mounted {
-            mountpoint,
-            read_only: false,
-        } => eprintln!(
+        MountEvent::Mounted { mountpoint } => eprintln!(
             "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few \
              seconds after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
             mountpoint.display()
-        ),
-        MountEvent::HandingOver => eprintln!(
-            "slashfs: another Mac is taking Drive {name:?} over. This mount is read-only from \
-             now on; Committing what is Pending first..."
-        ),
-        MountEvent::HandedOver => eprintln!(
-            "slashfs: everything saved here is Committed, and the other Mac writes to Drive \
-             {name:?} now. This mount stays read-only; unmount it when you are done."
-        ),
-        MountEvent::LeaseLost => eprintln!(
-            "slashfs: another Mac took Drive {name:?} over while this one could not renew its \
-             Writer Lease, so this mount is read-only now. What is still Pending here can't be \
-             Committed."
-        ),
-        MountEvent::RenewFailed { why } => eprintln!(
-            "slashfs: could not renew the Writer Lease of Drive {name:?} ({why}); trying again \
-             in {}.",
-            human_duration(renew_every)
         ),
         MountEvent::Unmounted { mountpoint } => {
             eprintln!(
@@ -238,7 +179,6 @@ fn report(name: &str, renew_every: Duration) -> impl Fn(MountEvent) + Send + Syn
             );
         }
         MountEvent::AllCommitted => eprintln!("slashfs: everything saved is Committed."),
-        MountEvent::LeaseKept { why } => drives::warn_lease_kept(&name, &anyhow!(why)),
     }
 }
 
@@ -267,7 +207,7 @@ fn explain(name: &str, err: anyhow::Error) -> anyhow::Error {
         return already_mounted(name);
     }
     if err.downcast_ref::<Cancelled>().is_some() {
-        return anyhow!("stopped waiting for Drive {name:?}; it is not mounted");
+        return anyhow!("stopped mounting Drive {name:?}; it is not mounted");
     }
     err
 }
@@ -379,18 +319,18 @@ mod tests {
     }
 
     #[test]
-    fn changes_that_could_not_be_committed_say_why() {
+    fn changes_that_ran_out_of_time_say_why() {
         let err = ChangesLost {
             pending_bytes: 0,
-            reason: LossReason::Blocked("another Commit moved the Drive's Head".to_string()),
+            reason: LossReason::OutOfTime(Some("the network is down".to_string())),
         };
 
         let shown = explain("Drive", err.into()).to_string();
 
         assert_eq!(
             shown,
-            "changes to file names or folders could not be Committed (another Commit moved \
-             the Drive's Head), so they are lost"
+            "changes to file names or folders could not be Committed (there was no time left \
+             to finish; the last try failed: the network is down), so they are lost"
         );
     }
 

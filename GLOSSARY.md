@@ -64,10 +64,6 @@ _Avoid_: Save, flush, sync
 The pointer to a Drive's latest Manifest. Moving the Head is what makes a Commit visible to other devices.
 _Avoid_: Root, tip, latest
 
-**Writer Lease**:
-The right to Commit to a Drive, held by one device at a time. Other devices can mount the Drive, but only read it.
-_Avoid_: Lock, writer token
-
 **Live Sync**:
 Every mount of a Drive picking up each new Head within seconds, with no remount.
 _Avoid_: Sync (on its own), refresh, push

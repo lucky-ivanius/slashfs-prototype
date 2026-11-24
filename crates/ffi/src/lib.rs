@@ -30,9 +30,7 @@ mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
 
-pub use drives::{
-    CreatedDrive, DriveInfo, DriveList, MountListener, MountReport, MountState, ReadOnlyReason,
-};
+pub use drives::{CreatedDrive, DriveInfo, DriveList, MountListener, MountReport, MountState};
 
 uniffi::setup_scaffolding!();
 
@@ -349,9 +347,9 @@ impl Client {
     }
 
     /// Signs this Mac out: cancels any sign-in, forgets the Coordinator and 0G connections, and
-    /// deletes the Writer Lease holder IDs and the session from the Keychain. The Master
-    /// Key stays, so signing back in needs no Recovery Phrase. Drives still mounted can't
-    /// upload after this, so unmount them first ([`Client::unmount_all`]).
+    /// deletes the session from the Keychain. The Master Key stays, so signing back in
+    /// needs no Recovery Phrase. Drives still mounted can't upload after this, so unmount
+    /// them first ([`Client::unmount_all`]).
     ///
     /// # Errors
     ///

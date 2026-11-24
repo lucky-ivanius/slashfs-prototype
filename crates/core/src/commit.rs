@@ -14,13 +14,13 @@
 //! 2. hands them to [`Storage::commit`], which submits them in one 0G transaction, one
 //!    `batchSubmit` when there are several Packs (ADR-0004), and returns once they are
 //!    finalized;
-//! 3. moves the Head by compare-and-swap against the Head it started from, through a
-//!    [`HeadStore`] (SPEC §4.2).
+//! 3. moves the Head by compare-and-swap against the latest Head the view knows, through
+//!    a [`HeadStore`] (SPEC §4.2). If another writer moved it first, the Commit is merged
+//!    with theirs path by path and tried again on top of the new Head (SPEC §5.6, see
+//!    [`crate::merge`]).
 //!
 //! A failed Commit leaves its changes Pending and is tried again after a pause that grows
-//! from [`CommitConfig::retry`] to [`CommitConfig::max_retry`]. If another writer moved
-//! the Head, or this device no longer holds the Writer Lease (SPEC §5.6), no Commit can
-//! succeed, so none is tried again. The lease keeps the first from happening.
+//! from [`CommitConfig::retry`] to [`CommitConfig::max_retry`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +32,7 @@ use crate::crypto::ChunkId;
 use crate::engine::{Head, Target, append_node, check_consecutive};
 use crate::error::{Error, Result};
 use crate::manifest::{ChunkRef, Entry, FileNode, FolderNode, Kind, Location};
+use crate::merge::Merger;
 use crate::pack::{PACK_CAP, PackSet, PackSlot};
 use crate::pending::Content;
 use crate::rechunk::{Cut, OldChunk, rechunk};
@@ -41,14 +42,12 @@ use crate::view::{DriveView, NodeId};
 /// Where a Drive's Head lives, and the only way to move it (SPEC §4.2).
 pub trait HeadStore: Send + Sync {
     /// Moves the Head of Drive `drive_id` from `expected` (`None` before the first
-    /// Commit) to `head`, if it is still `expected` and this device holds the Writer
-    /// Lease.
+    /// Commit) to `head`, if it is still `expected`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::HeadMoved`] with the current Head if it is no longer `expected`,
-    /// [`Error::LeaseLost`] if another device holds the Writer Lease, or another [`Error`]
-    /// if the Head could not be moved.
+    /// or another [`Error`] if the Head could not be moved.
     fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
 }
 
@@ -80,17 +79,9 @@ impl Default for CommitConfig {
     }
 }
 
-/// How many times a Commit tries to move the Head before it gives up, and how long it
-/// waits between tries. Its Packs are already paid for by then.
-const HEAD_ATTEMPTS: u32 = 5;
-const HEAD_RETRY: Duration = Duration::from_secs(1);
-
 /// What a Drive view has Pending, and how its Commits are going.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
-    /// Whether the view takes no changes, because another device holds the Writer Lease
-    /// (SPEC §5.6).
-    pub read_only: bool,
     /// The Pending bytes of file content. A change to folders only adds none.
     pub pending_bytes: u64,
     /// The most bytes that may be Pending now. Writes wait beyond it. It shrinks under
@@ -102,9 +93,6 @@ pub struct Status {
     pub pending: bool,
     /// Whether a Commit is running.
     pub committing: bool,
-    /// Whether Commits have stopped because another writer moved the Head or took the
-    /// Writer Lease. [`last_error`](Self::last_error) says which.
-    pub blocked: bool,
     /// The latest Commit that landed.
     pub last_commit: Option<CommitRecord>,
     /// Why the latest Commit failed, if it did. Cleared when one lands.
@@ -118,8 +106,12 @@ pub struct CommitRecord {
     pub at: SystemTime,
     /// How long it took, from snapshot to Head moved.
     pub took: Duration,
-    /// The Head it moved the Drive to.
+    /// The Head it moved the Drive to: its own Manifest, or the merge of it with other
+    /// writers' Commits.
     pub head: Head,
+    /// How many times it was merged with another writer's Commit before its Head move
+    /// landed (SPEC §5.6).
+    pub merges: u32,
     /// How many Packs it uploaded, all in one 0G transaction.
     pub packs: usize,
     /// The size of its Packs, after padding.
@@ -239,7 +231,10 @@ pub(crate) fn describe(err: &Error) -> String {
 pub(crate) struct Snapshot {
     /// The change generation it was taken at.
     pub(crate) generation: u64,
-    /// The Head it builds on, which the Head must still be when it moves.
+    /// The Manifest the view's tree is a version of: what the Commit is made from.
+    pub(crate) base: Option<Head>,
+    /// The latest Head the view knows the Drive had. If it is not `base`, other writers
+    /// Committed since, and the Commit is merged with theirs before the Head moves.
     pub(crate) expected: Option<Head>,
     pub(crate) root: SnapDir,
 }
@@ -263,7 +258,11 @@ pub(crate) enum SnapEntry {
 pub(crate) struct Landed {
     /// The generation its snapshot was taken at.
     pub(crate) generation: u64,
+    /// The Drive's Head now.
     pub(crate) head: Head,
+    /// The Commit's own Manifest, before any merge: the view's
+    /// [`base`](Snapshot::base) from now on.
+    pub(crate) base: Head,
     /// Where each node it wrote lives now.
     pub(crate) nodes: Vec<LandedNode>,
     /// Where each new Chunk lives now.
@@ -311,13 +310,21 @@ fn commit<S: Storage + Send + Sync + 'static>(
         offset: slot.offset,
         length: slot.length,
     };
-    let head = Head { root: locate(root) };
-    move_head(heads, view.drive_id(), snapshot.expected, head)?;
+    let tree = Head { root: locate(root) };
+    let load = |at: Location| view.node_for_commit(at);
+    let merger = Merger {
+        storage: view.storage(),
+        cipher: view.cipher(),
+        drive_id: view.drive_id(),
+        load: &load,
+    };
+    let landing = merger.land(heads, snapshot.base, tree, snapshot.expected)?;
 
     let record = CommitRecord {
         at: SystemTime::now(),
         took: started.elapsed(),
-        head,
+        head: landing.head,
+        merges: landing.merges,
         packs: packs.len(),
         pack_bytes: packs.iter().map(|p| p.len()).sum(),
         new_chunks: chunks.len(),
@@ -326,7 +333,8 @@ fn commit<S: Storage + Send + Sync + 'static>(
     };
     Ok(Landed {
         generation: snapshot.generation,
-        head,
+        head: landing.head,
+        base: tree,
         nodes: nodes
             .into_iter()
             .map(|(id, slot, file)| LandedNode {
@@ -341,30 +349,6 @@ fn commit<S: Storage + Send + Sync + 'static>(
             .collect(),
         record,
     })
-}
-
-/// Moves the Head, trying again a few times if the Coordinator cannot be reached. A Head that
-/// already points at `head` counts as moved: an earlier try landed and its answer was
-/// lost.
-fn move_head(
-    heads: &dyn HeadStore,
-    drive_id: &[u8; 32],
-    expected: Option<Head>,
-    head: Head,
-) -> Result<()> {
-    let mut attempt = 1;
-    loop {
-        match heads.move_head(drive_id, expected, head) {
-            Ok(()) => return Ok(()),
-            Err(Error::HeadMoved { current }) if current == Some(head) => return Ok(()),
-            Err(err @ (Error::HeadMoved { .. } | Error::LeaseLost)) => return Err(err),
-            Err(err) if attempt >= HEAD_ATTEMPTS => return Err(err),
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(HEAD_RETRY);
-            }
-        }
-    }
 }
 
 /// Lays out one Commit's Packs, depth first, so every Chunk and child node lands before

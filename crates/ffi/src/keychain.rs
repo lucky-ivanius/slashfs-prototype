@@ -24,7 +24,7 @@ use slashfs_client::{SecretKind, SecretStore};
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 /// How many deletions [`SecretStore::delete_all`] makes at most. Each deletes at least one
-/// item, and a store keeps one holder ID per Drive, at most 100 (SPEC §4.2).
+/// item, and a store keeps one Master Key per account.
 const DELETE_ALL_TRIES: usize = 1000;
 
 /// The app's keychain items.
@@ -50,7 +50,6 @@ impl AppKeychain {
         let name = match kind {
             SecretKind::Session => "session",
             SecretKind::MasterKey => "master-key",
-            SecretKind::LeaseHolder => "lease-holder",
         };
         format!("{}.{name}", self.service_prefix)
     }
@@ -70,7 +69,6 @@ fn description(kind: SecretKind) -> &'static str {
     match kind {
         SecretKind::Session => "the sign-in session",
         SecretKind::MasterKey => "the Master Key",
-        SecretKind::LeaseHolder => "the Writer Lease holder ID",
     }
 }
 

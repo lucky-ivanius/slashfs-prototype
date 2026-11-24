@@ -7,18 +7,15 @@
 //! waits until what they had Pending is Committed, as Quit does, or until
 //! [`Client::discard_pending`] gives up on it ("Quit Anyway").
 //!
-//! [`Client::take_over`] makes a Drive mounted read-only writable here, once the device
-//! writing to it has Committed what it had Pending ("Make writable here", SPEC §5.6), and
-//! [`Client::cancel_take_over`] stops the wait.
+//! Several Macs may mount and write to one Drive at once: a Commit that finds the Head moved
+//! is merged with the other writer's, path by path (SPEC §5.6).
 //!
 //! Setting up: [`Client::create_drive`] makes a Drive, and the first time also the Master
 //! Key, whose Recovery Phrase it returns; [`Client::recover`] puts the Master Key on this Mac
 //! from the Recovery Phrase; and [`Client::recovery_phrase`] reads the phrase back, for the
 //! app to show until the user has written it down.
 //!
-//! Restarts (SPEC §5.7): every mount claims the Writer Lease with the holder ID this Mac
-//! keeps for the Drive (ADR-0012), so a restart after a crash gets back the lease its killed
-//! run held and mounts writable. [`Client::clear_dead_mounts`] force-unmounts what a crash
+//! Restarts (SPEC §5.7): [`Client::clear_dead_mounts`] force-unmounts what a crash
 //! left on a dead server, and each mount clears its own as well. While a mount quits with
 //! something Pending, it keeps the lost-Pending record in
 //! `~/Library/Application Support/slashfs`, and [`Client::take_lost_pending`] reads it at
@@ -33,11 +30,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use slashfs_client::drives::{self, CoordinatorDirectory, DriveDirectory, NamedDrive};
-use slashfs_client::holder::kept_holder;
 use slashfs_client::keys::MasterKeys;
-use slashfs_client::mount::{
-    self, MountEnv, MountOptions, MountPhase, MountWatch, Mounts, TakeOverPhase, TakeOverState,
-};
+use slashfs_client::mount::{self, MountEnv, MountOptions, MountPhase, MountWatch, Mounts};
 use slashfs_client::network::Access;
 use slashfs_client::records::{self, RecordStore};
 use slashfs_client::{Network, SecretStore};
@@ -137,45 +131,13 @@ impl From<&drives::NamedDrive> for DriveInfo {
     }
 }
 
-/// Why a mounted Drive takes no changes (SPEC §5.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum ReadOnlyReason {
-    /// Another holder has the Writer Lease, as when another Mac is writing to the Drive.
-    HeldElsewhere,
-    /// This mount lost the Writer Lease while it could not renew it, as when offline.
-    /// What it has Pending can't be Committed.
-    LeaseLost,
-}
-
-impl From<mount::ReadOnlyReason> for ReadOnlyReason {
-    fn from(reason: mount::ReadOnlyReason) -> Self {
-        match reason {
-            mount::ReadOnlyReason::HeldElsewhere => Self::HeldElsewhere,
-            mount::ReadOnlyReason::LeaseLost => Self::LeaseLost,
-        }
-    }
-}
-
 /// Where a mount is in its life.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MountState {
-    /// Claiming the Writer Lease and mounting.
+    /// Reading the Drive's Head and mounting.
     Mounting,
     /// Mounted, and changes are Committed.
-    Writable,
-    /// Mounted, but it takes no changes.
-    ReadOnly {
-        /// Why.
-        reason: ReadOnlyReason,
-    },
-    /// Mounted read-only, and taking the Writer Lease over ([`Client::take_over`]): waiting
-    /// while the device holding it Commits what it has Pending, then mounting again,
-    /// writable.
-    TakingOver,
-    /// Another device asked for the Writer Lease. The mount takes no more changes, and
-    /// Commits what it has Pending before it lets go and turns
-    /// [`ReadOnly`](Self::ReadOnly).
-    HandingOver,
+    Mounted,
     /// Unmounted, and Committing what is still Pending.
     Unmounting,
     /// Over, after an unmount by the app or by the user, as with Eject in Finder.
@@ -203,44 +165,16 @@ pub struct MountReport {
     pub pending: bool,
     /// When the latest Commit of this mount landed, if one has.
     pub last_commit_at: Option<SystemTime>,
-    /// On a read-only mount, since when the Head it shows is known to have been the
-    /// Drive's latest: when it mounted, or when its own last Commit landed.
-    pub head_as_of: Option<SystemTime>,
-    /// Why the last take-over of this read-only mount failed, in English, for diagnosis.
-    /// The Drive stayed read-only.
-    pub take_over_failure: Option<String>,
 }
 
 impl From<mount::MountReport> for MountReport {
     fn from(report: mount::MountReport) -> Self {
-        let handing_over = report.status.take_over == Some(TakeOverPhase::HandingOver);
-        let take_over_failure = match &report.take_over {
-            Some(TakeOverState::Failed(detail)) => Some(detail.clone()),
-            _ => None,
-        };
-        let state = match (report.phase, report.status.state, report.failure) {
-            // A take-over runs on a read-only mount, so it comes before the mount's own
-            // phase. Once the lease is handed over it can't be cancelled, and the Drive is
-            // mounting again.
-            _ if report.take_over == Some(TakeOverState::Waiting) => MountState::TakingOver,
-            _ if report.take_over == Some(TakeOverState::Switching) => MountState::Mounting,
-            // The read-only mount ended for the take-over, so the Drive did not mount again
-            // because of it, not because the user ejected it.
-            (MountPhase::Done, _, None) if take_over_failure.is_some() => MountState::Failed {
-                detail: take_over_failure.clone().unwrap_or_default(),
-            },
-            (MountPhase::Starting, ..) => MountState::Mounting,
-            (MountPhase::Serving, mount::MountState::ReadOnly(_), _) if handing_over => {
-                MountState::HandingOver
-            }
-            (MountPhase::Serving, mount::MountState::ReadOnly(reason), _) => MountState::ReadOnly {
-                reason: reason.into(),
-            },
-            // A serving mount is never `NotMounted`.
-            (MountPhase::Serving, ..) => MountState::Writable,
-            (MountPhase::Quitting, ..) => MountState::Unmounting,
-            (MountPhase::Done, _, None) => MountState::Unmounted,
-            (MountPhase::Done, _, Some(detail)) => MountState::Failed { detail },
+        let state = match (report.phase, report.failure) {
+            (MountPhase::Starting, _) => MountState::Mounting,
+            (MountPhase::Serving, _) => MountState::Mounted,
+            (MountPhase::Quitting, _) => MountState::Unmounting,
+            (MountPhase::Done, None) => MountState::Unmounted,
+            (MountPhase::Done, Some(detail)) => MountState::Failed { detail },
         };
         Self {
             drive_id: hex(&report.drive_id),
@@ -249,8 +183,6 @@ impl From<mount::MountReport> for MountReport {
             pending_bytes: report.status.pending_bytes,
             pending: report.status.busy(),
             last_commit_at: report.status.last_commit.map(|c| c.at),
-            head_as_of: report.status.head_as_of,
-            take_over_failure,
         }
     }
 }
@@ -371,13 +303,10 @@ impl DriveState {
         Ok((drive, directory, storage))
     }
 
-    /// How the app mounts `drive`: at `~/slashfs/<name>`, claiming the Writer Lease with the
-    /// holder ID this Mac keeps for it, so a restart after a crash gets the lease back
-    /// (ADR-0012); clearing a dead mount of it first; and keeping the lost-Pending record
-    /// while it quits. Only one copy of the app runs, so only it uses the kept holder.
+    /// How the app mounts `drive`: at `~/slashfs/<name>`, clearing a dead mount of it first,
+    /// and keeping the lost-Pending record while it quits.
     fn options(&self, drive: &NamedDrive) -> anyhow::Result<MountOptions> {
         Ok(MountOptions {
-            holder: kept_holder(self.secrets.as_ref(), &drive.drive.id)?,
             clear_dead_mount: true,
             records: Some(Arc::clone(&self.records)),
             ..MountOptions::new(mount::default_mountpoint(&drive.name)?)
@@ -388,12 +317,6 @@ impl DriveState {
         let (drive, directory, storage) = self.mount_parts(drive_id)?;
         let options = self.options(&drive)?;
         self.mounts.mount(storage, directory, drive, options)
-    }
-
-    fn take_over(&self, drive_id: &[u8; 32]) -> anyhow::Result<()> {
-        let (drive, directory, storage) = self.mount_parts(drive_id)?;
-        let options = self.options(&drive)?;
-        self.mounts.take_over(storage, directory, drive, options)
     }
 }
 
@@ -481,37 +404,6 @@ impl Client {
         on_thread(move || mounts.unmount(&id, false))
             .await?
             .context("unmounting the Drive")?;
-        Ok(())
-    }
-
-    /// Makes Drive `drive_id`, mounted read-only, writable here: asks the device writing to
-    /// it to hand the Writer Lease over, waits while that device uploads what it has
-    /// Pending, then mounts the Drive again, writable, from the Head its last Commit made.
-    /// It returns once the take-over has started; the [`MountListener`] hears the mount as
-    /// [`MountState::TakingOver`] meanwhile. The read-only mount keeps serving until the
-    /// lease is handed over.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Failed`] if the ID is not a Drive this Mac opens, the Drive
-    /// is not mounted read-only here with nothing Pending, or the Coordinator, 0G or the
-    /// Keychain fails.
-    pub async fn take_over(&self, drive_id: String) -> Result<(), ClientError> {
-        let id = parse_drive_id(&drive_id)?;
-        let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || state.take_over(&id)).await??)
-    }
-
-    /// Stops the take-over of Drive `drive_id` while it still waits for the other device,
-    /// within seconds. The Drive stays read-only. Does nothing once the lease is handed
-    /// over, or if no take-over runs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Failed`] if the ID is not valid.
-    pub fn cancel_take_over(&self, drive_id: String) -> Result<(), ClientError> {
-        let id = parse_drive_id(&drive_id)?;
-        self.drives.mounts.cancel_take_over(&id);
         Ok(())
     }
 

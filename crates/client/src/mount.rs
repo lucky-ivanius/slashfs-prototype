@@ -1,24 +1,21 @@
 //! Mounting a Drive, and unmounting it once nothing is Pending (SPEC §5.5–§5.7, ADR-0001,
-//! ADR-0011, ADR-0012).
+//! ADR-0014).
 //!
 //! [`start`] mounts a Drive on a thread of its own and returns a [`MountHandle`]. The mount:
 //!
 //! 1. refuses a Drive already mounted on this device, which the Drive's status socket
 //!    tells, and, if asked, force-unmounts a mount of the Drive left by a server that
 //!    stopped ([`MountOptions::clear_dead_mount`]);
-//! 2. claims the Drive's Writer Lease. If another device holds it, the Drive mounts
-//!    read-only, as of the Head it has then. With [`MountOptions::take_over`] the mount
-//!    asks that device to hand the lease over and waits until it has Committed what it had
-//!    Pending; [`MountControl::cancel`] stops the wait;
+//! 2. reads the Drive's Head, which the view starts from;
 //! 3. serves and mounts the Drive through the platform's [`MountAdapter`], answers on its
-//!    status socket, and Commits saved files a few seconds after the last change. While it
-//!    holds the lease, it renews it, and hands it over if another device asks; it is
-//!    read-only from then on;
+//!    status socket, and Commits saved files a few seconds after the last change. Other
+//!    devices may write to the Drive at the same time: a Commit that finds the Head moved
+//!    is merged with theirs and tried again (SPEC §5.6). The mount keeps showing the Head
+//!    it read, plus its own Commits, until Live Sync arrives;
 //! 4. once the Drive is unmounted, by [`MountControl::unmount`] or by the user, Commits
 //!    everything still Pending and waits for it, unless the user discards it
 //!    ([`MountControl::discard`]) or a deadline passes ([`MountControl::quit_by`]). With a
-//!    [`RecordStore`], it keeps the lost-Pending record while it does;
-//! 5. lets go of the lease.
+//!    [`RecordStore`], it keeps the lost-Pending record while it does.
 //!
 //! The mount reports what happens as [`MountEvent`]s and, at any time, as a
 //! [`DriveStatus`], with no wording for a UI: the front end words them.
@@ -42,20 +39,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use slashfs_core::lease::{
-    self, LeaseClaim, LeaseConfig, LeaseEvent, LeaseHolder, LeaseKeeper, LeaseStatus, LeaseStore,
-};
 use slashfs_core::view::{DriveView, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, HeadStore, Status, Storage};
 
 pub use adapter::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
-pub use mounts::{MountReport, MountWatch, Mounts, NotReadOnly, TakeOverState};
-pub use status::{DriveStatus, LastCommit, MountState, ReadOnlyReason, TakeOverPhase};
+pub use mounts::{MountReport, MountWatch, Mounts};
+pub use status::{DriveStatus, LastCommit, MountState};
 
-use crate::drives::{DriveDirectory, DriveLease, NamedDrive};
+use crate::drives::{DriveDirectory, DriveHeads, NamedDrive};
 use crate::memory::{self, MemoryPressureSignal};
 use crate::records::{self, RecordStore};
 
@@ -106,8 +100,6 @@ pub struct Timings {
     pub linger: Duration,
     /// How often a mount reads the memory-pressure level.
     pub memory_poll: Duration,
-    /// How often a mount renews its Writer Lease, and asks again while taking it over.
-    pub lease: LeaseConfig,
     /// When a mount's Commits start and how they retry.
     pub commit: CommitConfig,
 }
@@ -122,7 +114,6 @@ impl Default for Timings {
             drain_note: Duration::from_secs(10),
             linger: Duration::from_millis(750),
             memory_poll: Duration::from_secs(1),
-            lease: LeaseConfig::default(),
             commit: CommitConfig::default(),
         }
     }
@@ -133,12 +124,6 @@ impl Default for Timings {
 pub struct MountOptions {
     /// An empty folder to mount the Drive on, made if missing. See [`default_mountpoint`].
     pub mountpoint: PathBuf,
-    /// Whether to take the Writer Lease over from the device holding it, and wait for it.
-    pub take_over: bool,
-    /// Who claims the Writer Lease: a new, random holder by default, or the one this
-    /// device keeps for the Drive ([`kept_holder`](crate::holder::kept_holder)), so a
-    /// restart after a crash gets back the lease it held (ADR-0012).
-    pub holder: LeaseHolder,
     /// Whether to force-unmount a mount of this Drive at the mountpoint that a stopped
     /// server left behind, as a crash does. Its calls hang until then (the mount is `hard`).
     pub clear_dead_mount: bool,
@@ -147,13 +132,11 @@ pub struct MountOptions {
 }
 
 impl MountOptions {
-    /// Mounts at `mountpoint` with a new, random holder, no take-over, and no record.
+    /// Mounts at `mountpoint`, with no record.
     #[must_use]
     pub fn new(mountpoint: impl Into<PathBuf>) -> Self {
         Self {
             mountpoint: mountpoint.into(),
-            take_over: false,
-            holder: LeaseHolder::generate(),
             clear_dead_mount: false,
             records: None,
         }
@@ -164,7 +147,6 @@ impl std::fmt::Debug for MountOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MountOptions")
             .field("mountpoint", &self.mountpoint)
-            .field("take_over", &self.take_over)
             .field("clear_dead_mount", &self.clear_dead_mount)
             .field("records", &self.records.is_some())
             .finish_non_exhaustive()
@@ -180,39 +162,10 @@ pub enum MountEvent {
         /// Where it was.
         mountpoint: PathBuf,
     },
-    /// This device asked the holder of the Writer Lease to hand it over, and waits while
-    /// the holder Commits what it has Pending.
-    TakeOverWaiting {
-        /// How long the holder's lease has left, if it has stopped.
-        lease_expires_in: Duration,
-    },
-    /// The take-over is done: this device holds the Writer Lease.
-    TookOver,
-    /// Another device holds the Writer Lease, so the Drive mounts read-only, as it is now.
-    HeldElsewhere {
-        /// How long that device's lease has left, if it has stopped.
-        lease_expires_in: Duration,
-    },
     /// The Drive is mounted.
     Mounted {
         /// Where.
         mountpoint: PathBuf,
-        /// Whether it takes no changes.
-        read_only: bool,
-    },
-    /// Another device asked for the Writer Lease. The Drive takes no more changes, and
-    /// Commits what it has Pending before it lets go.
-    HandingOver,
-    /// Everything saved here is Committed, and the other device writes to the Drive now.
-    /// The mount stays read-only.
-    HandedOver,
-    /// Another device took the Writer Lease while this one could not renew it, so the
-    /// mount is read-only now, and what is Pending can't be Committed.
-    LeaseLost,
-    /// Renewing the Writer Lease failed; the mount tries again.
-    RenewFailed {
-        /// Why, in the engine's own words.
-        why: String,
     },
     /// The Drive was unmounted from `mountpoint`, and what is Pending is being Committed.
     Unmounted {
@@ -229,18 +182,12 @@ pub enum MountEvent {
     },
     /// Everything that was Pending when the Drive was unmounted is Committed.
     AllCommitted,
-    /// The Writer Lease could not be let go, so another device waits until it expires
-    /// ([`LEASE_EXPIRY`](slashfs_core::lease::LEASE_EXPIRY)).
-    LeaseKept {
-        /// Why.
-        why: String,
-    },
 }
 
 /// Where a mount is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountPhase {
-    /// Claiming the Writer Lease, or waiting for a take-over, and mounting.
+    /// Reading the Drive's Head, and mounting.
     Starting,
     /// Mounted and served.
     Serving,
@@ -290,9 +237,6 @@ pub struct ChangesLost {
 pub enum LossReason {
     /// The user chose to discard it ([`MountControl::discard`]).
     Discarded,
-    /// Commits had stopped, because another writer moved the Head or took the Writer
-    /// Lease. Carries the engine's words for which.
-    Blocked(String),
     /// The deadline set with [`MountControl::quit_by`] passed. Carries why the latest try
     /// failed, if it did.
     OutOfTime(Option<String>),
@@ -302,7 +246,6 @@ impl std::fmt::Display for LossReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Discarded => f.write_str("they were discarded"),
-            Self::Blocked(why) => f.write_str(why),
             Self::OutOfTime(None) => f.write_str("there was no time left to finish"),
             Self::OutOfTime(Some(e)) => {
                 write!(
@@ -351,10 +294,6 @@ struct Control {
     cancelled: bool,
     discard: bool,
     deadline: Option<Instant>,
-    read_only: Option<ReadOnlyReason>,
-    take_over: Option<TakeOverPhase>,
-    /// When the mount read the Head it started from.
-    head_read_at: Option<SystemTime>,
 }
 
 /// What a mount's thread and its handles share.
@@ -388,29 +327,20 @@ impl Shared {
         // The view first, without holding the control lock.
         let view = self.view.get().map(|status| status());
         let control = self.control();
-        let state = match (control.phase, control.read_only) {
-            (MountPhase::Serving, Some(reason)) => MountState::ReadOnly(reason),
-            (MountPhase::Serving, None) => MountState::Writable,
+        let state = match control.phase {
+            MountPhase::Serving => MountState::Mounted,
             _ => MountState::NotMounted,
-        };
-        let last_commit = view
-            .as_ref()
-            .and_then(|s| s.last_commit.as_ref())
-            .map(LastCommit::from);
-        let head_as_of = match state {
-            MountState::ReadOnly(_) => last_commit.as_ref().map(|c| c.at).or(control.head_read_at),
-            _ => None,
         };
         DriveStatus {
             drive: self.drive.clone(),
             state,
-            take_over: control.take_over,
             pending_bytes: view.as_ref().map_or(0, |s| s.pending_bytes),
             pending: view.as_ref().is_some_and(|s| s.pending),
             committing: view.as_ref().is_some_and(|s| s.committing),
-            blocked: view.as_ref().is_some_and(|s| s.blocked),
-            last_commit,
-            head_as_of,
+            last_commit: view
+                .as_ref()
+                .and_then(|s| s.last_commit.as_ref())
+                .map(LastCommit::from),
             last_error: view.and_then(|s| s.last_error),
         }
     }
@@ -445,10 +375,9 @@ impl MountControl {
         self.shared.control().phase
     }
 
-    /// Stops a mount that is still starting, such as one waiting for a take-over. It stops
-    /// within one [`LeaseConfig::poll`], having mounted nothing, and
-    /// [`MountHandle::wait`] returns [`Cancelled`]. A take-over request it leaves behind
-    /// lapses on its own (SPEC §5.6). Once the Drive is mounted, this does nothing.
+    /// Stops a mount that is still starting. It stops before it mounts anything, and
+    /// [`MountHandle::wait`] returns [`Cancelled`]. Once the Drive is mounted, this does
+    /// nothing.
     pub fn cancel(&self) {
         self.shared.update(|c| c.cancelled = true);
     }
@@ -514,7 +443,7 @@ impl MountHandle {
     }
 
     /// Waits until the mount is over: unmounted, with everything that was Pending
-    /// Committed or given up on, and the Writer Lease let go.
+    /// Committed or given up on.
     ///
     /// # Errors
     ///
@@ -529,7 +458,7 @@ impl MountHandle {
 }
 
 /// Mounts `drive` on a thread of its own, as the module docs describe. `storage` is where
-/// its content lives, and `directory` the Coordinator that keeps its Head and Writer Lease.
+/// its content lives, and `directory` the Coordinator that keeps its Head.
 /// `events` hears what happens to the mount, on the mount's own threads.
 ///
 /// # Errors
@@ -560,9 +489,6 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
             cancelled: false,
             discard: false,
             deadline: None,
-            read_only: None,
-            take_over: None,
-            head_read_at: None,
         }),
         changed: Condvar::new(),
         view: OnceLock::new(),
@@ -609,8 +535,8 @@ impl<A: MountAdapter> Mount<'_, A> {
         let (env, name) = (self.env, &self.drive.name);
         let tag = drive_tag(&self.drive.drive.id);
         let socket = status::socket_path(&env.status_dir, &tag);
-        // Two mounts of one Drive would be two writers racing for its Head. The status
-        // socket refuses a second one again, in case one starts in the meantime.
+        // A device mounts a Drive once: its status socket is named after the Drive, and
+        // refuses a second mount again, in case one starts in the meantime.
         let answering = status::query(&socket)
             .with_context(|| format!("checking whether Drive {name:?} is mounted"))?;
         if answering.is_some() {
@@ -624,61 +550,29 @@ impl<A: MountAdapter> Mount<'_, A> {
         }
         let mountpoint = prepare_mountpoint(&env.adapter, &options.mountpoint)?;
 
-        // Claimed last before mounting, so the Head it reads is the one the mount starts
-        // from.
-        let lease = Arc::new(DriveLease::with_holder(
-            directory,
-            self.drive.drive.id,
-            options.holder,
-        ));
-        let claim = self.claim_writer_lease(lease.as_ref(), options.take_over)?;
-        let writable = matches!(claim.status, LeaseStatus::Held { .. });
-        let view = Arc::new(DriveView::new(
-            storage,
-            &self.drive.drive,
-            claim.head,
-            env.reader,
-        ));
-        if !writable {
-            view.set_read_only();
-        }
+        // Read last before mounting, so the mount starts from the latest Head.
+        let head = directory
+            .head(&self.drive.drive.id)
+            .with_context(|| format!("reading the Head of Drive {name:?}"))?;
+        let view = Arc::new(DriveView::new(storage, &self.drive.drive, head, env.reader));
         self.shared.view.get_or_init(|| {
             let view = Arc::clone(&view);
             Box::new(move || view.status())
         });
-        self.shared.update(|c| {
-            c.head_read_at = Some(SystemTime::now());
-            c.read_only = (!writable).then_some(ReadOnlyReason::HeldElsewhere);
-        });
         memory::watch(&view, Arc::clone(&env.memory), env.timings.memory_poll);
-
-        let (committer, keeper) = match self.start_background(&view, &lease, writable) {
-            Ok(started) => started,
-            Err(e) => {
-                // Nothing was saved yet, so another device may have the Drive at once.
-                if writable && let Err(released) = lease.release() {
-                    self.lease_kept(&released.into());
-                }
-                return Err(e);
-            }
-        };
-        let (status_server, mut served) =
-            match self.serve(&view, &tag, socket, &mountpoint, writable) {
-                Ok(serving) => serving,
-                Err(e) => {
-                    // Nothing is mounted, so nothing was saved: let another device have it.
-                    drop(committer);
-                    self.release(keeper);
-                    return Err(e);
-                }
-            };
+        let committer = Committer::start(
+            Arc::clone(&view),
+            Arc::new(DriveHeads::new(directory)) as Arc<dyn HeadStore>,
+            env.timings.commit,
+        )?;
+        // If this fails, nothing is mounted, so nothing was saved.
+        let (status_server, mut served) = self.serve(&view, &tag, socket, &mountpoint)?;
         self.shared.update(|c| {
             c.phase = MountPhase::Serving;
             c.mountpoint = Some(mountpoint.clone());
         });
         (self.events)(MountEvent::Mounted {
             mountpoint: mountpoint.clone(),
-            read_only: !writable,
         });
 
         let served_ok = self.watch(&mut served, &mountpoint);
@@ -710,9 +604,6 @@ impl<A: MountAdapter> Mount<'_, A> {
             committer.stop();
         }
         drop(status_server);
-        // Last, once what was saved is Committed (or given up on), so another device can
-        // write at once. If it fails, the lease expires on its own.
-        self.release(keeper);
         outcome
     }
 
@@ -738,89 +629,6 @@ impl<A: MountAdapter> Mount<'_, A> {
         Ok(())
     }
 
-    /// Claims the Writer Lease, waiting for the holder to hand it over if `take_over`, until
-    /// the front end cancels.
-    fn claim_writer_lease(&self, lease: &dyn LeaseStore, take_over: bool) -> Result<LeaseClaim> {
-        let claim = lease::acquire_unless(
-            lease,
-            take_over,
-            &self.env.timings.lease,
-            |lease_expires_in| {
-                self.shared.update(|c| {
-                    c.take_over = Some(TakeOverPhase::Waiting { lease_expires_in });
-                });
-                (self.events)(MountEvent::TakeOverWaiting { lease_expires_in });
-            },
-            || self.shared.control().cancelled,
-        )
-        .with_context(|| format!("claiming the Writer Lease of Drive {:?}", self.drive.name));
-        self.shared.update(|c| c.take_over = None);
-        let Some(claim) = claim? else {
-            return Err(Cancelled.into());
-        };
-        match claim.status {
-            LeaseStatus::Held { .. } if take_over => (self.events)(MountEvent::TookOver),
-            LeaseStatus::Held { .. } => {}
-            LeaseStatus::Elsewhere { expires_in } | LeaseStatus::Waiting { expires_in } => {
-                (self.events)(MountEvent::HeldElsewhere {
-                    lease_expires_in: expires_in,
-                });
-            }
-        }
-        Ok(claim)
-    }
-
-    /// Starts Committing the mount's changes and, if it holds the Writer Lease, renewing
-    /// the lease.
-    fn start_background<S: Storage + Send + Sync + 'static>(
-        &self,
-        view: &Arc<DriveView<S>>,
-        lease: &Arc<DriveLease<dyn DriveDirectory>>,
-        writable: bool,
-    ) -> Result<(Committer<S>, Option<LeaseKeeper>)> {
-        let committer = Committer::start(
-            Arc::clone(view),
-            Arc::clone(lease) as Arc<dyn HeadStore>,
-            self.env.timings.commit,
-        )?;
-        if !writable {
-            return Ok((committer, None));
-        }
-        let (shared, events) = (Arc::clone(self.shared), Arc::clone(self.events));
-        let keeper = LeaseKeeper::start(
-            Arc::clone(view),
-            Arc::clone(lease) as Arc<dyn LeaseStore>,
-            self.env.timings.lease,
-            move |event| {
-                let event = match event {
-                    LeaseEvent::HandingOver => {
-                        // The view takes no changes from here on.
-                        shared.update(|c| {
-                            c.take_over = Some(TakeOverPhase::HandingOver);
-                            c.read_only = Some(ReadOnlyReason::HeldElsewhere);
-                        });
-                        MountEvent::HandingOver
-                    }
-                    LeaseEvent::HandedOver => {
-                        shared.update(|c| c.take_over = None);
-                        MountEvent::HandedOver
-                    }
-                    LeaseEvent::Lost => {
-                        shared.update(|c| {
-                            c.take_over = None;
-                            c.read_only = Some(ReadOnlyReason::LeaseLost);
-                        });
-                        MountEvent::LeaseLost
-                    }
-                    LeaseEvent::RenewFailed(why) => MountEvent::RenewFailed { why },
-                    _ => return,
-                };
-                events(event);
-            },
-        )?;
-        Ok((committer, Some(keeper)))
-    }
-
     /// Starts answering on the status socket, then serves and mounts the Drive, unless the
     /// front end cancelled the mount first.
     fn serve<S: Storage + Send + Sync + 'static>(
@@ -829,7 +637,6 @@ impl<A: MountAdapter> Mount<'_, A> {
         tag: &str,
         socket: PathBuf,
         mountpoint: &Path,
-        writable: bool,
     ) -> Result<(status::StatusServer, A::Served)> {
         if self.shared.control().cancelled {
             return Err(Cancelled.into());
@@ -841,7 +648,7 @@ impl<A: MountAdapter> Mount<'_, A> {
         let served = self
             .env
             .adapter
-            .serve(Arc::clone(view), tag, mountpoint, !writable)
+            .serve(Arc::clone(view), tag, mountpoint)
             .with_context(|| format!("mounting the Drive at {}", mountpoint.display()))?;
         Ok((status_server, served))
     }
@@ -908,14 +715,7 @@ impl<A: MountAdapter> Mount<'_, A> {
                 let control = self.shared.control();
                 (control.discard, control.deadline)
             };
-            let gave_up = if status.blocked {
-                Some(LossReason::Blocked(
-                    status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "another Commit moved the Drive's Head".to_string()),
-                ))
-            } else if discard {
+            let gave_up = if discard {
                 // The user chose this, so there is nothing to tell them at the next start.
                 clear_record();
                 Some(LossReason::Discarded)
@@ -940,21 +740,6 @@ impl<A: MountAdapter> Mount<'_, A> {
             }
             self.shared.wait(self.env.timings.drain_poll);
         }
-    }
-
-    /// Lets go of the Writer Lease, if the mount holds it.
-    fn release(&self, keeper: Option<LeaseKeeper>) {
-        if let Some(keeper) = keeper
-            && let Err(e) = keeper.release()
-        {
-            self.lease_kept(&e.into());
-        }
-    }
-
-    fn lease_kept(&self, error: &anyhow::Error) {
-        (self.events)(MountEvent::LeaseKept {
-            why: format!("{error:#}"),
-        });
     }
 }
 

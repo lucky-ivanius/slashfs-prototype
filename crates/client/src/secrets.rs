@@ -17,9 +17,6 @@ pub enum SecretKind {
     Session,
     /// A Master Key, one per account.
     MasterKey,
-    /// A Writer Lease holder ID kept across restarts, one per Drive (ADR-0012). Together
-    /// with the session, it lets a mount move the Drive's Head.
-    LeaseHolder,
 }
 
 /// A platform's secure storage for secrets.
@@ -48,8 +45,8 @@ pub trait SecretStore: Send + Sync {
     /// Returns an error if the store can't be written.
     fn delete(&self, kind: SecretKind, account: &str) -> Result<()>;
 
-    /// Deletes every secret of `kind`, under any account, as signing out does with the
-    /// Writer Lease holder IDs. Deleting none succeeds.
+    /// Deletes every secret of `kind`, under any account, as removing the device does with
+    /// the Master Keys. Deleting none succeeds.
     ///
     /// # Errors
     ///

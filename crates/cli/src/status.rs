@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use slashfs_client::mount::{DriveStatus, MountState};
+use slashfs_client::mount::DriveStatus;
 
 /// `status` as `slashfs status` shows it, under a heading naming the mountpoint.
 pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> String {
@@ -34,18 +34,7 @@ pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> Str
         }
     };
     out.push_str(&format!("  Last Commit: {last}\n"));
-    if matches!(status.state, MountState::ReadOnly(_)) {
-        out.push_str("  Read-only:   another Mac holds the Drive's Writer Lease\n");
-    }
-    if status.blocked {
-        let why = status
-            .last_error
-            .as_deref()
-            .unwrap_or("another Commit moved the Drive's Head");
-        out.push_str(&format!(
-            "  Commits stopped: {why}, so what is Pending here cannot be Committed\n"
-        ));
-    } else if let Some(error) = &status.last_error {
+    if let Some(error) = &status.last_error {
         out.push_str(&format!("  Last try failed, trying again: {error}\n"));
     }
     out
@@ -85,26 +74,23 @@ pub fn human_duration(d: Duration) -> String {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use slashfs_client::mount::{LastCommit, ReadOnlyReason};
+    use slashfs_client::mount::{LastCommit, MountState};
 
     use super::*;
 
     fn status() -> DriveStatus {
         DriveStatus {
             drive: "Drive".to_string(),
-            state: MountState::Writable,
-            take_over: None,
+            state: MountState::Mounted,
             pending_bytes: 3 * 1024 * 1024 / 2,
             pending: true,
             committing: true,
-            blocked: false,
             last_commit: Some(LastCommit {
                 at: UNIX_EPOCH + Duration::from_secs(1_000),
                 took: Duration::from_millis(4_200),
                 packs: 1,
                 pack_bytes: 256 * 1024,
             }),
-            head_as_of: None,
             last_error: None,
         }
     }
@@ -138,37 +124,6 @@ mod tests {
         assert!(shown.contains("none since this mount started"), "{shown}");
         assert!(
             shown.contains("trying again: storage error: offline"),
-            "{shown}"
-        );
-    }
-
-    #[test]
-    fn status_says_a_drive_is_read_only_because_another_mac_holds_the_writer_lease() {
-        let mut s = status();
-        s.state = MountState::ReadOnly(ReadOnlyReason::HeldElsewhere);
-
-        let shown = describe(&s, Path::new("/m"), SystemTime::now());
-
-        assert!(
-            shown.contains("  Read-only:   another Mac holds the Drive's Writer Lease\n"),
-            "{shown}"
-        );
-        assert!(!describe(&status(), Path::new("/m"), SystemTime::now()).contains("Read-only"));
-    }
-
-    #[test]
-    fn status_says_why_commits_stopped() {
-        let mut s = status();
-        s.blocked = true;
-        s.last_error = Some("this device no longer holds the Drive's Writer Lease".to_string());
-
-        let shown = describe(&s, Path::new("/m"), SystemTime::now());
-
-        assert!(
-            shown.contains(
-                "  Commits stopped: this device no longer holds the Drive's Writer Lease, so \
-                 what is Pending here cannot be Committed\n"
-            ),
             "{shown}"
         );
     }

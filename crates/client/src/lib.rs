@@ -6,10 +6,10 @@
 //! - [`drives`] sets up the account's personal Workspace, and creates, lists, opens and
 //!   recovers its Drives by name, through the Coordinator, with the Master Key kept by
 //!   [`keys`].
-//! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, takes the Writer
-//!   Lease over from another device, and reports each mount's state as a
-//!   [`mount::DriveStatus`] and [`mount::MountEvent`]s. [`holder`] keeps the lease holder
-//!   ID a restart claims with (ADR-0012), and [`records`] the lost-Pending record.
+//! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, and reports each
+//!   mount's state as a [`mount::DriveStatus`] and [`mount::MountEvent`]s. Several mounts,
+//!   on this device or others, may write to one Drive at once (SPEC §5.6). [`records`]
+//!   keeps the lost-Pending record.
 //! - [`network`] says which Coordinator and Clerk app each 0G network uses, and connects to 0G.
 //!
 //! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
@@ -22,7 +22,6 @@
 //! [`testing`] has in-memory stand-ins for the Coordinator, the stores and the mount adapter.
 
 pub mod drives;
-pub mod holder;
 pub mod keys;
 pub mod login;
 #[cfg(target_os = "macos")]

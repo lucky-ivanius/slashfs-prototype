@@ -9,24 +9,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slashfs_client::drives::{self, DriveDirectory, NamedDrive};
-use slashfs_client::holder::kept_holder;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{
-    self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountEnv, MountEvent, MountHandle,
-    MountOptions, MountPhase, MountState, ReadOnlyReason, TakeOverPhase, Timings,
+    self, AlreadyMounted, ChangesLost, LossReason, MountEnv, MountEvent, MountHandle, MountOptions,
+    MountPhase, MountState, Timings,
 };
 use slashfs_client::records::{DirRecords, RecordStore, take_lost_pending};
 use slashfs_client::testing::{
     FakeDirectory, FakeMemoryPressure, FakeMounts, MemoryRecords, MemorySecrets,
 };
-use slashfs_core::lease::LeaseConfig;
 use slashfs_core::storage::TxSeq;
 use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 use slashfs_core::{CommitConfig, Storage};
 
 /// Mount timings fast enough for tests. Commits wait a minute for changes to go idle, so
-/// what is saved stays Pending until the Drive is unmounted, or handed over.
+/// what is saved stays Pending until the Drive is unmounted.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -36,10 +34,6 @@ fn quick() -> Timings {
         drain_note: Duration::from_secs(60),
         linger: Duration::from_millis(30),
         memory_poll: Duration::from_millis(50),
-        lease: LeaseConfig {
-            renew_every: Duration::from_millis(20),
-            poll: Duration::from_millis(10),
-        },
         commit: CommitConfig {
             idle: Duration::from_secs(60),
             retry: Duration::from_millis(10),
@@ -183,10 +177,6 @@ impl Events {
     fn all(&self) -> Vec<MountEvent> {
         self.0.lock().unwrap().clone()
     }
-
-    fn saw(&self, wanted: &MountEvent) -> bool {
-        self.all().contains(wanted)
-    }
 }
 
 /// Waits up to 5 s for `done`.
@@ -206,11 +196,11 @@ fn serving(handle: &MountHandle) {
 }
 
 #[test]
-fn a_drive_mounts_writable_and_unmounting_waits_until_what_was_saved_is_committed() {
+fn a_drive_mounts_and_unmounting_waits_until_what_was_saved_is_committed() {
     let (world, mac) = (World::new(), Mac::new());
     let (handle, events) = world.mount(&mac, mac.options());
     serving(&handle);
-    assert_eq!(handle.status().state, MountState::Writable);
+    assert_eq!(handle.status().state, MountState::Mounted);
     mac.mounts
         .save(&mac.mountpoint(), "a.txt", b"hello")
         .unwrap();
@@ -220,8 +210,7 @@ fn a_drive_mounts_writable_and_unmounting_waits_until_what_was_saved_is_committe
     handle.wait().unwrap();
 
     assert!(world.head().is_some(), "the save was Committed");
-    assert_eq!(world.directory.lease_holder(&world.id()), None);
-    assert_eq!(mac.mounts.read_only(&mac.mountpoint()), None);
+    assert!(!mac.mounts.is_mounted(&mac.mountpoint()));
     let events = events.all();
     assert!(events.contains(&MountEvent::Unmounted {
         mountpoint: mac.mountpoint().canonicalize().unwrap()
@@ -253,184 +242,108 @@ fn a_new_accounts_first_drive_reads_its_files_back_after_a_remount() {
     handle.wait().unwrap();
 }
 
-#[test]
-fn a_drive_another_mac_writes_to_mounts_read_only_and_says_as_of_when() {
-    let (world, mac) = (World::new(), Mac::new());
-    world.directory.lease_to_another_device(&world.id());
-    let (handle, events) = world.mount(&mac, mac.options());
-    serving(&handle);
-
-    let status = handle.status();
-
-    assert_eq!(
-        status.state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
-    assert!(status.head_as_of.is_some());
-    assert_eq!(mac.mounts.read_only(&mac.mountpoint()), Some(true));
-    assert!(
-        mac.mounts
-            .save(&mac.mountpoint(), "a.txt", b"hello")
-            .is_err()
-    );
-    assert!(matches!(
-        events.all().first(),
-        Some(MountEvent::HeldElsewhere { .. })
-    ));
+/// Unmounts `handle` and waits until what it saved is Committed.
+fn unmount(handle: MountHandle) {
     handle.control().unmount(false).unwrap();
     handle.wait().unwrap();
 }
 
 #[test]
-fn a_take_over_waits_for_the_writing_mac_to_commit_then_mounts_writable_from_its_head() {
+fn two_macs_write_different_files_to_one_drive_at_once_and_a_third_sees_both() {
     let world = World::new();
-    let (first, second) = (Mac::new(), Mac::new());
-    let (writing, writing_events) = world.mount(&first, first.options());
-    serving(&writing);
+    let (first, second, third) = (Mac::new(), Mac::new(), Mac::new());
+    let (a, _) = world.mount(&first, first.options());
+    let (b, _) = world.mount(&second, second.options());
+    serving(&a);
+    serving(&b);
+    assert_eq!(b.status().state, MountState::Mounted);
+
     first
         .mounts
-        .save(&first.mountpoint(), "a.txt", b"hello")
+        .save(&first.mountpoint(), "from-first.txt", b"first")
         .unwrap();
-
-    let (taking, taking_events) = world.mount(
-        &second,
-        MountOptions {
-            take_over: true,
-            ..second.options()
-        },
-    );
-    serving(&taking);
-    let status = writing.status();
-
-    assert_eq!(taking.status().state, MountState::Writable);
-    assert!(matches!(
-        taking_events.all()[..],
-        [
-            MountEvent::TakeOverWaiting { .. },
-            MountEvent::TookOver,
-            MountEvent::Mounted {
-                read_only: false,
-                ..
-            }
-        ]
-    ));
-    // The first Mac Committed what it had saved before it let go.
-    let handed_over = writing_events.all();
-    assert!(handed_over.contains(&MountEvent::HandingOver));
-    assert!(handed_over.contains(&MountEvent::HandedOver));
-    assert_eq!(
-        status.state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
-    assert!(!status.pending);
-    let committed = status.last_commit.expect("the save was Committed");
-    assert_eq!(status.head_as_of, Some(committed.at));
-    assert!(world.head().is_some());
-    for (mac, handle) in [(&first, writing), (&second, taking)] {
-        handle.control().unmount(false).unwrap();
-        handle.wait().unwrap();
-        assert_eq!(mac.mounts.read_only(&mac.mountpoint()), None);
-    }
-}
-
-#[test]
-fn a_mac_handing_the_drive_over_is_read_only_while_it_still_commits() {
-    let world = World::new();
-    let (first, second) = (Mac::new(), Mac::new());
-    let (writing, writing_events) = world.mount(&first, first.options());
-    serving(&writing);
-    world.net.go_down();
-    first
+    second
         .mounts
-        .save(&first.mountpoint(), "a.txt", b"hello")
+        .save(&second.mountpoint(), "from-second.txt", b"second")
         .unwrap();
+    unmount(a);
+    unmount(b);
 
-    let (taking, _) = world.mount(
-        &second,
-        MountOptions {
-            take_over: true,
-            ..second.options()
-        },
-    );
-    eventually("the first Mac starts handing over", || {
-        writing_events.saw(&MountEvent::HandingOver)
-    });
-    let status = writing.status();
-
+    let reopened = drives::open(world.directory.as_ref(), &world.keys, "Drive").unwrap();
+    let (c, _) = world.mount_drive(&third, reopened, third.options());
+    serving(&c);
     assert_eq!(
-        status.state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
-    assert_eq!(status.take_over, Some(TakeOverPhase::HandingOver));
-    assert_eq!(status.pending_bytes, 5);
-    assert!(
-        first
+        third
             .mounts
-            .save(&first.mountpoint(), "b.txt", b"no")
-            .is_err()
+            .read(&third.mountpoint(), "from-first.txt")
+            .unwrap(),
+        b"first"
     );
-    taking.control().cancel();
-    assert!(taking.wait().is_err());
-    writing.control().unmount(false).unwrap();
-    writing.control().discard();
-    assert!(writing.wait().is_err());
-}
-
-#[test]
-fn a_cancelled_take_over_mounts_nothing_and_leaves_the_drive_to_its_writer() {
-    let (world, mac) = (World::new(), Mac::new());
-    world.directory.lease_to_another_device(&world.id());
-    let writer = world.directory.lease_holder(&world.id());
-    let (handle, _) = world.mount(
-        &mac,
-        MountOptions {
-            take_over: true,
-            ..mac.options()
-        },
-    );
-    eventually("the take-over waits", || {
-        matches!(
-            handle.status().take_over,
-            Some(TakeOverPhase::Waiting { .. })
-        )
-    });
-    assert_eq!(handle.status().state, MountState::NotMounted);
-
-    handle.control().cancel();
-    let err = handle.wait().unwrap_err();
-
-    assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
-    assert_eq!(mac.mounts.read_only(&mac.mountpoint()), None);
-    assert_eq!(world.directory.lease_holder(&world.id()), writer);
-}
-
-#[test]
-fn a_mount_that_lost_its_lease_while_offline_turns_read_only_and_cannot_commit_what_is_pending() {
-    let (world, mac) = (World::new(), Mac::new());
-    let (handle, events) = world.mount(&mac, mac.options());
-    serving(&handle);
-    mac.mounts
-        .save(&mac.mountpoint(), "a.txt", b"hello")
-        .unwrap();
-
-    // Its lease ran out while it could not renew, and another Mac took the Drive.
-    world.directory.lease_to_another_device(&world.id());
-    eventually("the mount sees the lease is gone", || {
-        events.saw(&MountEvent::LeaseLost)
-    });
-
-    let status = handle.status();
     assert_eq!(
-        status.state,
-        MountState::ReadOnly(ReadOnlyReason::LeaseLost)
+        third
+            .mounts
+            .read(&third.mountpoint(), "from-second.txt")
+            .unwrap(),
+        b"second"
     );
-    assert!(status.blocked);
-    handle.control().unmount(false).unwrap();
-    let err = handle.wait().unwrap_err();
-    let lost = err.downcast_ref::<ChangesLost>().expect("a ChangesLost");
-    assert_eq!(lost.pending_bytes, 5);
-    assert!(matches!(lost.reason, LossReason::Blocked(_)), "{lost}");
-    assert_eq!(world.head(), None);
+    unmount(c);
+}
+
+#[test]
+fn when_two_macs_save_one_file_the_later_commit_is_the_one_in_the_head() {
+    let world = World::new();
+    let (first, second, third) = (Mac::new(), Mac::new(), Mac::new());
+    let (a, _) = world.mount(&first, first.options());
+    let (b, _) = world.mount(&second, second.options());
+    serving(&a);
+    serving(&b);
+
+    first
+        .mounts
+        .save(&first.mountpoint(), "notes.md", b"from the first Mac")
+        .unwrap();
+    unmount(a);
+    second
+        .mounts
+        .save(
+            &second.mountpoint(),
+            "notes.md",
+            b"from the second Mac, later",
+        )
+        .unwrap();
+    unmount(b);
+
+    let (c, _) = world.mount(&third, third.options());
+    serving(&c);
+    assert_eq!(
+        third.mounts.read(&third.mountpoint(), "notes.md").unwrap(),
+        b"from the second Mac, later"
+    );
+    unmount(c);
+}
+
+#[test]
+fn a_mount_starts_from_the_head_the_drive_has_now_not_the_one_it_was_listed_with() {
+    let world = World::new();
+    let (first, second) = (Mac::new(), Mac::new());
+    // Listed before the first Mac Committed anything, so it carries no Head.
+    let listed = world.drive.clone();
+    let (a, _) = world.mount(&first, first.options());
+    serving(&a);
+    first
+        .mounts
+        .save(&first.mountpoint(), "a.txt", b"hello")
+        .unwrap();
+    unmount(a);
+
+    let (b, _) = world.mount_drive(&second, listed, second.options());
+    serving(&b);
+
+    assert_eq!(
+        second.mounts.read(&second.mountpoint(), "a.txt").unwrap(),
+        b"hello"
+    );
+    unmount(b);
 }
 
 /// Saves `hello` into the Drive mounted on `mac` while 0G can't be reached, then unmounts
@@ -473,7 +386,6 @@ fn quit_anyway_discards_what_is_pending_and_leaves_nothing_to_report() {
         take_lost_pending(records.as_ref(), &world.id()).unwrap(),
         None
     );
-    assert_eq!(world.directory.lease_holder(&world.id()), None);
 }
 
 #[test]
@@ -541,34 +453,28 @@ fn a_quit_that_commits_in_time_leaves_nothing_to_report() {
 }
 
 /// Leaves the Drive on `mac` as a Client killed while serving it does: mounted with no
-/// server, and its Writer Lease held by `holder`.
-fn crash(world: &World, mac: &Mac, holder: &slashfs_core::lease::LeaseHolder) {
-    world
-        .directory
-        .claim_lease(&world.id(), holder, false)
-        .unwrap();
+/// server.
+fn crash(world: &World, mac: &Mac) {
     std::fs::create_dir_all(mac.mountpoint()).unwrap();
     mac.mounts
         .leave_dead_mount(&mac.mountpoint(), &mount::drive_tag(&world.id()));
 }
 
 #[test]
-fn a_restart_clears_the_dead_mount_and_claims_its_lease_back_with_the_kept_holder() {
+fn a_restart_clears_the_dead_mount_and_mounts_the_drive_again() {
     let (world, mac) = (World::new(), Mac::new());
-    let secrets = MemorySecrets::default();
-    crash(&world, &mac, &kept_holder(&secrets, &world.id()).unwrap());
+    crash(&world, &mac);
 
     let (handle, events) = world.mount(
         &mac,
         MountOptions {
-            holder: kept_holder(&secrets, &world.id()).unwrap(),
             clear_dead_mount: true,
             ..mac.options()
         },
     );
     serving(&handle);
 
-    assert_eq!(handle.status().state, MountState::Writable);
+    assert_eq!(handle.status().state, MountState::Mounted);
     assert!(matches!(
         events.all().first(),
         Some(MountEvent::DeadMountCleared { .. })
@@ -576,30 +482,7 @@ fn a_restart_clears_the_dead_mount_and_claims_its_lease_back_with_the_kept_holde
     mac.mounts
         .save(&mac.mountpoint(), "a.txt", b"hello")
         .unwrap();
-    handle.control().unmount(false).unwrap();
-    handle.wait().unwrap();
-}
-
-#[test]
-fn a_restart_without_the_kept_holder_mounts_read_only_while_the_old_lease_lasts() {
-    let (world, mac) = (World::new(), Mac::new());
-    crash(&world, &mac, &slashfs_core::lease::LeaseHolder::generate());
-
-    let (handle, _) = world.mount(
-        &mac,
-        MountOptions {
-            clear_dead_mount: true,
-            ..mac.options()
-        },
-    );
-    serving(&handle);
-
-    assert_eq!(
-        handle.status().state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
-    handle.control().unmount(false).unwrap();
-    handle.wait().unwrap();
+    unmount(handle);
 }
 
 #[test]
@@ -627,7 +510,7 @@ fn a_start_force_unmounts_every_dead_mount_and_leaves_served_ones() {
 #[test]
 fn a_mountpoint_left_with_a_dead_mount_is_refused_unless_it_is_cleared() {
     let (world, mac) = (World::new(), Mac::new());
-    crash(&world, &mac, &slashfs_core::lease::LeaseHolder::generate());
+    crash(&world, &mac);
 
     let (handle, _) = world.mount(&mac, mac.options());
 
