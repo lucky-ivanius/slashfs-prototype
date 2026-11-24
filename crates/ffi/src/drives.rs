@@ -426,14 +426,14 @@ impl Client {
         Ok(on_thread(move || state.create(&name)).await??)
     }
 
-    /// Keeps the Master Key `phrase` spells on this Mac, once it opens at least one of the
-    /// account's Drives, and returns the Drives as this Mac now sees them.
+    /// Keeps the Master Key `phrase` spells on this Mac, once it opens the account's
+    /// personal Workspace, and returns the Drives as this Mac now sees them.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::RecoveryPhraseInvalid`] if `phrase` is not a Recovery Phrase,
-    /// [`ClientError::NothingToRecover`] if the account has no Drives, and
-    /// [`ClientError::RecoveryPhraseOpensNoDrives`] if it opens none of them; nothing is kept
+    /// [`ClientError::NothingToRecover`] if the account is not set up yet, and
+    /// [`ClientError::RecoveryPhraseOpensNoDrives`] if it does not open it; nothing is kept
     /// then. Returns [`ClientError::Failed`] if nobody is signed in or the Coordinator or the
     /// Keychain fails.
     pub async fn recover(&self, phrase: String) -> Result<DriveList, ClientError> {

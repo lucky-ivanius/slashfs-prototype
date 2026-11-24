@@ -65,6 +65,16 @@ impl MasterKeys {
             .save(SecretKind::MasterKey, &self.item(user_id), &key.to_bytes())
     }
 
+    /// Takes the account's Master Key off the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store fails.
+    pub fn delete(&self, user_id: &str) -> Result<()> {
+        self.secrets
+            .delete(SecretKind::MasterKey, &self.item(user_id))
+    }
+
     /// The account an account's Master Key is kept under in the store.
     fn item(&self, user_id: &str) -> String {
         format!("{} {user_id}", self.app)

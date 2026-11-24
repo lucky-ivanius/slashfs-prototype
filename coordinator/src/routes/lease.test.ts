@@ -184,15 +184,16 @@ describe("a Writer Lease over time", () => {
   async function drive(n: number) {
     const alice = await newUser();
     await createDrive(alice.authorization, driveId(n));
-    const owner = alice.id;
+    // Alice reaches her personal Workspace, whose ID is her user ID.
+    const reachable = [alice.id];
     const state = env.DRIVE_STATE.getByName(driveId(n));
     return {
       claim: ({ by, at, takeOver = false }: { by: number; at: number; takeOver?: boolean }) =>
-        state.claimLease(owner, { holder: holder(by), takeOver }, at),
+        state.claimLease(reachable, { holder: holder(by), takeOver }, at),
       release: ({ by, at }: { by: number; at: number }) =>
-        state.releaseLease(owner, holder(by), at),
+        state.releaseLease(reachable, holder(by), at),
       firstCommit: ({ by, txSeq }: { by: number; txSeq: number }) =>
-        state.moveHead(owner, { holder: holder(by), expected: null, head: head(txSeq) }),
+        state.moveHead(reachable, { holder: holder(by), expected: null, head: head(txSeq) }),
     };
   }
 

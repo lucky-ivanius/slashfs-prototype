@@ -3,8 +3,9 @@
 //!
 //! - [`sign_in`] signs the user in with Clerk in the system browser, and hands out the
 //!   access token every Coordinator call carries, refreshed when it is about to expire.
-//! - [`drives`] creates, lists, opens and recovers the user's Drives by name, through the
-//!   Coordinator, with the Master Key kept by [`keys`].
+//! - [`drives`] sets up the account's personal Workspace, and creates, lists, opens and
+//!   recovers its Drives by name, through the Coordinator, with the Master Key kept by
+//!   [`keys`].
 //! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, takes the Writer
 //!   Lease over from another device, and reports each mount's state as a
 //!   [`mount::DriveStatus`] and [`mount::MountEvent`]s. [`holder`] keeps the lease holder

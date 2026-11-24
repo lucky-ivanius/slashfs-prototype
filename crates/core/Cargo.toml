@@ -16,6 +16,9 @@ chacha20poly1305 = "0.10"
 # HKDF subkey derivation from the Drive Key (SPEC §5.1).
 hkdf = "0.12"
 sha2 = "0.10"
+# The account's X25519 key pair, derived from the Master Key (SPEC §5.1, ADR-0016). Built
+# from derived bytes, so no RNG feature; `static_secrets` makes a secret from those bytes.
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 # Randomness for nonces and Drive IDs.
 rand = "0.8"
 # Serialization of encrypted Manifest nodes.

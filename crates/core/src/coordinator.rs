@@ -7,13 +7,18 @@
 //! and answers with the transaction hash and each Pack's sequence number, read from the
 //! transaction's `Submit` events. The client never parses a receipt.
 //!
-//! The Coordinator also keeps each Drive's state in its Durable Object (SPEC §4.2): the Drive
-//! Key wrapped under the owner's Master Key, the Head, and the Writer Lease (SPEC §5.6).
-//! [`CoordinatorClient::list_drives`] reads the user's Drives, [`CoordinatorClient::create_drive`]
-//! makes one, and [`CoordinatorClient::move_head`] moves a Head by compare-and-swap, for the
-//! device holding the Writer Lease. [`CoordinatorClient::claim_lease`] claims, renews or asks
-//! to take over the lease, and [`CoordinatorClient::release_lease`] lets it go. Only the
-//! owner's account can see or change a Drive.
+//! The Coordinator also keeps each account's public key, each Workspace's state and each
+//! Drive's state (SPEC §4.2, ADR-0016). [`CoordinatorClient::set_account_key`] stores the
+//! account's X25519 public key. [`CoordinatorClient::list_workspaces`] reads the user's
+//! Workspaces, each with its Workspace Key as the Coordinator keeps it, and
+//! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. A Drive's
+//! state is its Drive Key wrapped under its Workspace Key, its Head, and its Writer Lease
+//! (SPEC §5.6). [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,
+//! [`CoordinatorClient::create_drive`] makes one, and [`CoordinatorClient::move_head`] moves a
+//! Head by compare-and-swap, for the device holding the Writer Lease.
+//! [`CoordinatorClient::claim_lease`] claims, renews or asks to take over the lease, and
+//! [`CoordinatorClient::release_lease`] lets it go. Only the Members of a Drive's Workspace
+//! can see or change it.
 //!
 //! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
 //! token. The client asks an [`AccessToken`] for it before each call, so a client that
@@ -75,24 +80,64 @@ pub struct CommitReceipt {
     pub tx_seqs: Vec<TxSeq>,
 }
 
-/// A Drive as the Coordinator keeps it for its owner.
+/// A Drive as the Coordinator keeps it for the Members of its Workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveRecord {
+    /// The ID of the Workspace the Drive belongs to.
+    pub workspace_id: String,
     /// The Drive ID.
     pub drive_id: [u8; 32],
-    /// The Drive Key wrapped under the owner's Master Key, as the owner's Mac sealed it.
+    /// The Drive Key Generation `wrapped_key` holds, from 1.
+    pub generation: u32,
+    /// The Drive Key, with the Drive's name, wrapped under the Workspace Key, as a Member's
+    /// Mac sealed it.
     pub wrapped_key: Vec<u8>,
     /// The Head, or `None` before the Drive's first Commit.
     pub head: Option<Head>,
 }
 
-/// The signed-in user's Drives, as the Coordinator lists them.
+/// A Drive to create, with no Head yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDrive {
+    /// The ID of the Workspace to create it in.
+    pub workspace_id: String,
+    /// The new Drive's ID.
+    pub drive_id: [u8; 32],
+    /// The Workspace's current Drive Key Generation, which `wrapped_key` was wrapped for.
+    pub generation: u32,
+    /// The Drive Key, with the Drive's name, wrapped under the Workspace Key.
+    pub wrapped_key: Vec<u8>,
+}
+
+/// The Drives of the signed-in user's Workspaces, as the Coordinator lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveListing {
     /// The user's Clerk user ID, which names their account.
     pub user_id: String,
-    /// Every Drive they own.
+    /// Every Drive in their Workspaces.
     pub drives: Vec<DriveRecord>,
+}
+
+/// A Workspace as the Coordinator keeps it for its Members (ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRecord {
+    /// The Workspace ID: the account's Clerk user ID for a personal Workspace.
+    pub workspace_id: String,
+    /// Whether it is the user's personal Workspace.
+    pub personal: bool,
+    /// The current Drive Key Generation, from 1.
+    pub generation: u32,
+    /// The Workspace Key, wrapped under the account's Master Key.
+    pub wrapped_key: Vec<u8>,
+}
+
+/// The signed-in user's Workspaces that are set up, as the Coordinator lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceListing {
+    /// The user's Clerk user ID, which names their account.
+    pub user_id: String,
+    /// Every Workspace they are a Member of that is set up.
+    pub workspaces: Vec<WorkspaceRecord>,
 }
 
 /// Why the Coordinator refused or failed a call.
@@ -112,6 +157,15 @@ pub enum CoordinatorError {
     /// A new Drive's ID is already in use.
     #[error("{0}")]
     DriveExists(String),
+
+    /// The user's personal Workspace was set up already, with another Workspace Key.
+    #[error("{0}")]
+    WorkspaceExists(String),
+
+    /// The account was set up already with another Master Key, whose public key the
+    /// Coordinator keeps.
+    #[error("{0}")]
+    AccountKeyExists(String),
 
     /// The Head is no longer the one the Commit started from, so it was not moved.
     #[error("the Drive's Head moved since this Commit started")]
@@ -246,7 +300,7 @@ impl CoordinatorClient {
         })
     }
 
-    /// Every Drive the user owns, and which account they are signed in as.
+    /// Every Drive in the user's Workspaces, and which account they are signed in as.
     ///
     /// # Errors
     ///
@@ -266,26 +320,87 @@ impl CoordinatorClient {
         })
     }
 
-    /// Creates a Drive owned by the user, with its Drive Key wrapped under their Master
-    /// Key. It has no Head until its first Commit.
+    /// Creates a Drive in one of the user's Workspaces, with its Drive Key wrapped under the
+    /// Workspace Key. It has no Head until its first Commit.
     ///
     /// # Errors
     ///
     /// Returns [`CoordinatorError::DriveExists`] if the ID is taken, or another
     /// [`CoordinatorError`] if the call fails.
-    pub async fn create_drive(
-        &self,
-        drive_id: &[u8; 32],
-        wrapped_key: &[u8],
-    ) -> Result<DriveRecord, CoordinatorError> {
-        let body = NewDrive {
-            drive_id: hex_bytes(drive_id),
-            wrapped_key: hex_bytes(wrapped_key),
+    pub async fn create_drive(&self, drive: &NewDrive) -> Result<DriveRecord, CoordinatorError> {
+        let body = NewDriveBody {
+            workspace_id: &drive.workspace_id,
+            drive_id: hex_bytes(&drive.drive_id),
+            generation: drive.generation,
+            wrapped_key: hex_bytes(&drive.wrapped_key),
         };
         let created: DriveBody = self
             .call(Method::POST, "/v1/drives", Some(&body), DRIVE_TIMEOUT)
             .await?;
         created.parse()
+    }
+
+    /// Every Workspace the user is a Member of that is set up, and which account they are
+    /// signed in as.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoordinatorError`] if the user is not signed in, the Coordinator cannot be
+    /// reached, or its answer is malformed.
+    pub async fn list_workspaces(&self) -> Result<WorkspaceListing, CoordinatorError> {
+        let listed: WorkspaceList = self
+            .call(Method::GET, "/v1/workspaces", None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        Ok(WorkspaceListing {
+            user_id: listed.user_id,
+            workspaces: listed
+                .workspaces
+                .into_iter()
+                .map(WorkspaceBody::parse)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Sets up the user's personal Workspace, at the first Drive Key Generation, with its
+    /// Workspace Key wrapped under their Master Key. The same key again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::WorkspaceExists`] if it was set up with another key, or
+    /// another [`CoordinatorError`] if the call fails.
+    pub async fn create_personal_workspace(
+        &self,
+        wrapped_key: &[u8],
+    ) -> Result<WorkspaceRecord, CoordinatorError> {
+        let body = NewWorkspace {
+            wrapped_key: hex_bytes(wrapped_key),
+        };
+        let created: WorkspaceBody = self
+            .call(
+                Method::PUT,
+                "/v1/workspaces/personal",
+                Some(&body),
+                DRIVE_TIMEOUT,
+            )
+            .await?;
+        created.parse()
+    }
+
+    /// Stores the account's X25519 public key, at its first sign-in with a Master Key. The
+    /// same key again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::AccountKeyExists`] if the account was set up with another
+    /// Master Key, or another [`CoordinatorError`] if the call fails.
+    pub async fn set_account_key(&self, public_key: &[u8; 32]) -> Result<(), CoordinatorError> {
+        let body = AccountKey {
+            public_key: hex_bytes(public_key),
+        };
+        let _: AccountBody = self
+            .call(Method::PUT, "/v1/account/key", Some(&body), DRIVE_TIMEOUT)
+            .await?;
+        Ok(())
     }
 
     /// Moves the Drive's Head to `head`, if it is still `expected`, the Head the Commit
@@ -418,6 +533,8 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "not_signed_in" => CoordinatorError::NotSignedIn(refusal.message),
         "drive_not_found" => CoordinatorError::DriveNotFound(refusal.message),
         "drive_exists" => CoordinatorError::DriveExists(refusal.message),
+        "workspace_exists" => CoordinatorError::WorkspaceExists(refusal.message),
+        "account_key_exists" => CoordinatorError::AccountKeyExists(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },
@@ -466,9 +583,57 @@ struct ErrorResponse {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct NewDrive {
+struct NewDriveBody<'a> {
+    workspace_id: &'a str,
     drive_id: String,
+    generation: u32,
     wrapped_key: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewWorkspace {
+    wrapped_key: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountKey {
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountBody {
+    #[allow(dead_code, reason = "the answer is read only to check its shape")]
+    public_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceList {
+    user_id: String,
+    workspaces: Vec<WorkspaceBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceBody {
+    workspace_id: String,
+    personal: bool,
+    generation: u32,
+    wrapped_key: String,
+}
+
+impl WorkspaceBody {
+    fn parse(self) -> Result<WorkspaceRecord, CoordinatorError> {
+        Ok(WorkspaceRecord {
+            wrapped_key: from_hex(&self.wrapped_key)?,
+            workspace_id: self.workspace_id,
+            personal: self.personal,
+            generation: self.generation,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -481,7 +646,9 @@ struct DriveList {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveBody {
+    workspace_id: String,
     drive_id: String,
+    generation: u32,
     wrapped_key: String,
     head: Option<HeadBody>,
 }
@@ -492,7 +659,9 @@ impl DriveBody {
             CoordinatorError::BadResponse(format!("{} is not a Drive ID", self.drive_id))
         })?;
         Ok(DriveRecord {
+            workspace_id: self.workspace_id,
             drive_id,
+            generation: self.generation,
             wrapped_key: from_hex(&self.wrapped_key)?,
             head: self.head.map(Head::from),
         })
@@ -759,25 +928,40 @@ mod tests {
         }
     }
 
+    fn new_drive(wrapped_key: &[u8]) -> NewDrive {
+        NewDrive {
+            workspace_id: "user_alice".to_string(),
+            drive_id: drive(),
+            generation: 1,
+            wrapped_key: wrapped_key.to_vec(),
+        }
+    }
+
     #[tokio::test]
-    async fn creating_a_drive_sends_its_id_and_wrapped_key() {
+    async fn creating_a_drive_sends_its_workspace_id_generation_and_wrapped_key() {
         let mut coordinator = mockito::Server::new_async().await;
         let drive_id = format!("0xab{}01", "00".repeat(30));
+        let sent = json!({
+            "workspaceId": "user_alice",
+            "driveId": drive_id,
+            "generation": 1,
+            "wrappedKey": "0x0102ff",
+        });
         let call = coordinator
             .mock("POST", "/v1/drives")
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
-            .match_body(Matcher::Json(
-                json!({ "driveId": drive_id, "wrappedKey": "0x0102ff" }),
-            ))
+            .match_body(Matcher::Json(sent))
             .with_status(201)
             .with_body(
-                json!({ "driveId": drive_id, "wrappedKey": "0x0102ff", "head": null }).to_string(),
+                json!({ "workspaceId": "user_alice", "driveId": drive_id, "generation": 1,
+                        "wrappedKey": "0x0102ff", "head": null })
+                .to_string(),
             )
             .create_async()
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        client.create_drive(&drive(), &[1, 2, 255]).await.unwrap();
+        client.create_drive(&new_drive(&[1, 2, 255])).await.unwrap();
 
         call.assert_async().await;
     }
@@ -796,21 +980,23 @@ mod tests {
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client.create_drive(&drive(), &[1]).await.unwrap_err();
+        let err = client.create_drive(&new_drive(&[1])).await.unwrap_err();
 
         assert!(matches!(err, CoordinatorError::DriveExists(_)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn listing_drives_reads_each_wrapped_key_and_head() {
+    async fn listing_drives_reads_each_workspace_generation_wrapped_key_and_head() {
         let mut coordinator = mockito::Server::new_async().await;
         coordinator
             .mock("GET", "/v1/drives")
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .with_body(
                 json!({ "userId": "user_alice", "drives": [
-                    { "driveId": format!("0xab{}01", "00".repeat(30)), "wrappedKey": "0xaabb", "head": null },
-                    { "driveId": format!("0x{}", "cd".repeat(32)), "wrappedKey": "0x01",
+                    { "workspaceId": "user_alice", "driveId": format!("0xab{}01", "00".repeat(30)),
+                      "generation": 1, "wrappedKey": "0xaabb", "head": null },
+                    { "workspaceId": "org_team", "driveId": format!("0x{}", "cd".repeat(32)),
+                      "generation": 3, "wrappedKey": "0x01",
                       "head": { "txSeq": 42, "offset": 4096, "length": 120 } },
                 ] })
                 .to_string(),
@@ -826,16 +1012,139 @@ mod tests {
             listed.drives,
             vec![
                 DriveRecord {
+                    workspace_id: "user_alice".to_string(),
                     drive_id: drive(),
+                    generation: 1,
                     wrapped_key: vec![0xaa, 0xbb],
                     head: None,
                 },
                 DriveRecord {
+                    workspace_id: "org_team".to_string(),
                     drive_id: [0xcd; 32],
+                    generation: 3,
                     wrapped_key: vec![1],
                     head: Some(head(42)),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_workspaces_reads_each_generation_and_wrapped_key() {
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
+            .mock("GET", "/v1/workspaces")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .with_body(
+                json!({ "userId": "user_alice", "workspaces": [
+                    { "workspaceId": "user_alice", "personal": true, "generation": 1,
+                      "wrappedKey": "0xaabb" },
+                ] })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let listed = client.list_workspaces().await.unwrap();
+
+        assert_eq!(listed.user_id, "user_alice");
+        assert_eq!(
+            listed.workspaces,
+            vec![WorkspaceRecord {
+                workspace_id: "user_alice".to_string(),
+                personal: true,
+                generation: 1,
+                wrapped_key: vec![0xaa, 0xbb],
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_up_the_personal_workspace_sends_its_wrapped_key() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let call = coordinator
+            .mock("PUT", "/v1/workspaces/personal")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .match_body(Matcher::Json(json!({ "wrappedKey": "0x0102ff" })))
+            .with_status(201)
+            .with_body(
+                json!({ "workspaceId": "user_alice", "personal": true, "generation": 1,
+                        "wrappedKey": "0x0102ff" })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let made = client
+            .create_personal_workspace(&[1, 2, 255])
+            .await
+            .unwrap();
+
+        call.assert_async().await;
+        assert_eq!(made.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn a_personal_workspace_set_up_with_another_key_is_its_own_error() {
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
+            .mock("PUT", "/v1/workspaces/personal")
+            .with_status(409)
+            .with_body(
+                json!({ "error": "workspace_exists", "message": "set up with another key" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let err = client.create_personal_workspace(&[1]).await.unwrap_err();
+
+        assert!(
+            matches!(err, CoordinatorError::WorkspaceExists(_)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_the_account_key_sends_the_public_key() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let public_key = format!("0x{}", "5a".repeat(32));
+        let call = coordinator
+            .mock("PUT", "/v1/account/key")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .match_body(Matcher::Json(json!({ "publicKey": public_key })))
+            .with_body(json!({ "userId": "user_alice", "publicKey": public_key }).to_string())
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        client.set_account_key(&[0x5a; 32]).await.unwrap();
+
+        call.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_account_set_up_with_another_key_is_its_own_error() {
+        let mut coordinator = mockito::Server::new_async().await;
+        coordinator
+            .mock("PUT", "/v1/account/key")
+            .with_status(409)
+            .with_body(
+                json!({ "error": "account_key_exists", "message": "another Master Key" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let err = client.set_account_key(&[1; 32]).await.unwrap_err();
+
+        assert!(
+            matches!(err, CoordinatorError::AccountKeyExists(_)),
+            "{err:?}"
         );
     }
 
@@ -845,8 +1154,9 @@ mod tests {
         coordinator
             .mock("GET", "/v1/drives")
             .with_body(
-                json!({ "userId": "user_alice", "drives": [{ "driveId": "0x1234", "wrappedKey": "0x01", "head": null }] })
-                    .to_string(),
+                json!({ "userId": "user_alice", "drives": [{ "workspaceId": "user_alice",
+                    "driveId": "0x1234", "generation": 1, "wrappedKey": "0x01", "head": null }] })
+                .to_string(),
             )
             .create_async()
             .await;

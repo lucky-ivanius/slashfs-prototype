@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use slashfs_client::drives::{
-    DriveError, NameProblem, check_name, init, list, open, open_by_id, recover, recovery_phrase,
+    DriveDirectory, DriveError, NameProblem, check_name, init, list, open, open_by_id, recover,
+    recovery_phrase,
 };
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::testing::{FakeDirectory, MemorySecrets, TEST_USER};
 use slashfs_core::Head;
-use slashfs_core::crypto::MasterKey;
+use slashfs_core::coordinator::DriveRecord;
+use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::manifest::Location;
 use slashfs_core::storage::TxSeq;
 
@@ -36,6 +38,107 @@ fn head(tx_seq: u64) -> Head {
 
 fn message(result: Result<impl std::fmt::Debug>) -> String {
     format!("{:#}", result.unwrap_err())
+}
+
+/// Where the personal Workspace of [`TEST_USER`] keeps its keys, at its first generation.
+const PERSONAL: KeyBinding<'static> = KeyBinding {
+    workspace_id: TEST_USER,
+    generation: 1,
+};
+
+/// The Workspace Key of `directory`'s personal Workspace, unwrapped with `master`.
+fn workspace_key(directory: &FakeDirectory, master: &MasterKey) -> WorkspaceKey {
+    let workspaces = directory.workspaces();
+    master
+        .unwrap_workspace_key(TEST_USER, &workspaces[0].wrapped_key)
+        .expect("the Master Key opens the personal Workspace")
+}
+
+#[test]
+fn a_new_account_gets_its_key_pair_a_personal_workspace_and_a_first_drive_in_it() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+
+    let made = init(&directory, &keys, "Drive").unwrap();
+
+    let master = MasterKey::from_bytes(stored(&keys).unwrap());
+    assert_eq!(directory.account_key(), Some(master.account_public_key()));
+    let workspaces = directory.workspaces();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].workspace_id, TEST_USER);
+    assert!(workspaces[0].personal);
+    assert_eq!(workspaces[0].generation, 1);
+    let drive = &directory.drives()[0];
+    assert_eq!(drive.workspace_id, TEST_USER);
+    assert_eq!(drive.generation, 1);
+    let unwrapped = workspace_key(&directory, &master)
+        .unwrap_drive_key(&PERSONAL, &drive.drive_id, &drive.wrapped_key)
+        .unwrap();
+    assert_eq!(unwrapped.key.to_bytes(), made.drive.drive.key.to_bytes());
+    assert_eq!(unwrapped.name, "Drive");
+}
+
+#[test]
+fn a_drive_key_the_coordinator_hands_out_for_another_drive_does_not_open() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    let made = init(&directory, &keys, "Drive").unwrap();
+    let real = directory.drives()[0].clone();
+    // The same wrapped key, passed off as another Drive's, and as a Drive of another
+    // Workspace.
+    directory.plant(DriveRecord {
+        drive_id: [9; 32],
+        ..real.clone()
+    });
+    directory.plant(DriveRecord {
+        workspace_id: "user_mallory".to_string(),
+        ..real
+    });
+
+    let listed = list(&directory, &keys).unwrap();
+
+    let ids: Vec<_> = listed.drives.iter().map(|d| d.drive.id).collect();
+    assert_eq!(ids, vec![made.drive.drive.id]);
+    assert_eq!(listed.unopened, 2);
+    assert!(open_by_id(&directory, &keys, &[9; 32]).is_err());
+}
+
+#[test]
+fn a_mac_that_sets_up_an_account_another_mac_set_up_first_is_told_to_recover() {
+    // Two Macs set up a new account at once, each with a Master Key of its own. The other
+    // Mac's public key reached the Coordinator first.
+    let directory = FakeDirectory::default();
+    let other = MasterKey::generate().account_public_key();
+    directory.set_account_key(&other).unwrap();
+
+    let keys = new_mac();
+
+    let error = drive_error(init(&directory, &keys, "Drive"));
+
+    assert!(
+        matches!(error, DriveError::NeedsRecoveryPhrase { .. }),
+        "{error:?}"
+    );
+    // The Master Key it made opens nothing, so it isn't kept, or shown as a Recovery Phrase.
+    assert_eq!(stored(&keys), None);
+    assert_eq!(recovery_phrase(&directory, &keys).unwrap(), None);
+    assert_eq!(directory.account_key(), Some(other));
+    assert!(directory.workspaces().is_empty());
+    assert!(directory.drives().is_empty());
+}
+
+#[test]
+fn init_with_a_master_key_that_does_not_open_the_workspace_says_to_recover() {
+    let directory = FakeDirectory::default();
+    init(&directory, &new_mac(), "Drive").unwrap();
+    let keys = new_mac();
+    keys.save(TEST_USER, &MasterKey::generate()).unwrap();
+
+    let error = drive_error(init(&directory, &keys, "Photos"));
+
+    assert!(
+        matches!(error, DriveError::NeedsRecoveryPhrase { .. }),
+        "{error:?}"
+    );
+    assert_eq!(directory.drives().len(), 1);
 }
 
 #[test]
@@ -75,11 +178,11 @@ fn a_second_account_on_the_same_mac_gets_its_own_master_key_and_phrase() {
 
     let bobs = bobs.expect("Bob's first Drive shows Bob's phrase");
     assert_ne!(bobs, alices);
-    let wrapped = &bob.drives()[0];
+    let bobs_workspace = &bob.workspaces()[0];
     let alices_key = MasterKey::from_recovery_phrase(&alices).unwrap();
     assert!(
         alices_key
-            .unwrap(&wrapped.drive_id, &wrapped.wrapped_key)
+            .unwrap_workspace_key("user_bob", &bobs_workspace.wrapped_key)
             .is_err()
     );
     assert_eq!(
@@ -98,6 +201,7 @@ fn a_later_init_makes_another_drive_under_the_same_master_key_without_the_phrase
 
     assert!(made.recovery_phrase.is_none());
     assert_eq!(stored(&keys), master);
+    assert_eq!(directory.workspaces().len(), 1);
     assert_eq!(directory.drives().len(), 2);
     assert_ne!(
         directory.drives()[0].drive_id,
@@ -106,19 +210,23 @@ fn a_later_init_makes_another_drive_under_the_same_master_key_without_the_phrase
 }
 
 #[test]
-fn the_coordinator_gets_the_drive_key_and_name_only_wrapped_under_the_master_key() {
+fn the_coordinator_gets_the_keys_and_the_drive_name_only_wrapped() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
 
     let made = init(&directory, &keys, "Tax returns").unwrap();
 
-    let sent = &directory.drives()[0];
-    let contains = |needle: &[u8]| sent.wrapped_key.windows(needle.len()).any(|w| w == needle);
-    assert!(!contains(&made.drive.drive.key.to_bytes()));
-    assert!(!contains(b"Tax returns"));
     let master = MasterKey::from_bytes(stored(&keys).unwrap());
-    let unwrapped = master.unwrap(&sent.drive_id, &sent.wrapped_key).unwrap();
-    assert_eq!(unwrapped.key.to_bytes(), made.drive.drive.key.to_bytes());
-    assert_eq!(unwrapped.name, "Tax returns");
+    let workspace = workspace_key(&directory, &master);
+    let sent = [
+        directory.drives()[0].wrapped_key.clone(),
+        directory.workspaces()[0].wrapped_key.clone(),
+    ]
+    .concat();
+    let contains = |needle: &[u8]| sent.windows(needle.len()).any(|w| w == needle);
+    assert!(!contains(&made.drive.drive.key.to_bytes()));
+    assert!(!contains(&workspace.to_bytes()));
+    assert!(!contains(&master.to_bytes()));
+    assert!(!contains(b"Tax returns"));
 }
 
 #[test]
@@ -163,6 +271,19 @@ fn init_on_a_mac_without_the_accounts_master_key_says_to_recover_and_changes_not
 
     assert!(err.contains("slashfs recover"), "{err}");
     assert_eq!(stored(&new_mac), None);
+    assert_eq!(directory.drives().len(), 1);
+}
+
+#[test]
+fn if_making_the_first_drive_fails_the_retry_makes_it_in_the_same_workspace() {
+    let (directory, keys) = (FakeDirectory::default(), new_mac());
+    *directory.failing_creates.lock().unwrap() = 1;
+    assert!(init(&directory, &keys, "Drive").is_err());
+    let workspaces = directory.workspaces();
+
+    init(&directory, &keys, "Drive").unwrap();
+
+    assert_eq!(directory.workspaces(), workspaces);
     assert_eq!(directory.drives().len(), 1);
 }
 
@@ -302,6 +423,7 @@ fn after_the_stored_master_key_is_deleted_the_recovery_phrase_gives_access_again
 fn a_recovery_phrase_for_another_master_key_is_refused_and_nothing_is_saved() {
     let directory = FakeDirectory::default();
     init(&directory, &new_mac(), "Drive").unwrap();
+    let (account_key, workspaces) = (directory.account_key(), directory.workspaces());
     let new_mac = new_mac();
     let someone_elses = MasterKey::generate().recovery_phrase();
 
@@ -309,6 +431,8 @@ fn a_recovery_phrase_for_another_master_key_is_refused_and_nothing_is_saved() {
 
     assert!(err.contains("does not open any of your Drives"), "{err}");
     assert_eq!(stored(&new_mac), None);
+    assert_eq!(directory.account_key(), account_key);
+    assert_eq!(directory.workspaces(), workspaces);
 }
 
 #[test]

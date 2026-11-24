@@ -636,12 +636,20 @@ mod tests {
     }
 
     impl DriveDirectory for RacedDirectory<'_> {
-        fn list(&self) -> anyhow::Result<slashfs_core::coordinator::DriveListing> {
+        fn list(&self) -> anyhow::Result<slashfs_client::drives::Listing> {
             self.inner.list()
         }
 
-        fn create(&self, drive_id: &[u8; 32], wrapped_key: &[u8]) -> anyhow::Result<()> {
-            self.inner.create(drive_id, wrapped_key)
+        fn set_account_key(&self, public_key: &[u8; 32]) -> anyhow::Result<()> {
+            self.inner.set_account_key(public_key)
+        }
+
+        fn create_personal_workspace(&self, wrapped_key: &[u8]) -> anyhow::Result<()> {
+            self.inner.create_personal_workspace(wrapped_key)
+        }
+
+        fn create(&self, drive: &slashfs_core::coordinator::NewDrive) -> anyhow::Result<()> {
+            self.inner.create(drive)
         }
 
         fn move_head(

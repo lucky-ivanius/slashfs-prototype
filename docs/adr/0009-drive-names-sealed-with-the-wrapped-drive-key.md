@@ -1,5 +1,7 @@
 # Drive names are sealed with the wrapped Drive Key, and ownership lives in the Drive's Durable Object
 
+Partly superseded by [ADR-0016](0016-workspaces-are-clerk-organizations-with-keys-in-the-coordinator.md): the wrapped Drive Key still seals the Drive's name, but it is wrapped under its Workspace Key, bound to the Workspace, the Drive ID and the Drive Key Generation. A Drive belongs to a Workspace rather than to the user who made it, and the Workspace's Durable Object lists its Drives in place of the per-user one.
+
 `slashfs seed` and `slashfs mount` open a Drive by its name, so the client must turn a name into a Drive ID, a Drive Key and a Head. That must also work after the Keychain loses the Master Key and on a new Mac, so the name can't live only on the Mac. It can't reach the Relayer in plaintext either (SPEC §10).
 
 So the wrapped Drive Key seals the name too: `XChaCha20-Poly1305(HKDF(Master Key, "slashfs/v1/drive-key-wrap"), Drive Key || name)`, with the Drive ID as associated data. To open a Drive by name, the client lists the account's Drives, unwraps each one, and picks the name. The Relayer only ever holds the sealed bytes and the Head.
