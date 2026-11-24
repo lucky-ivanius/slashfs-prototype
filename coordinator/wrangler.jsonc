@@ -56,9 +56,6 @@
     "DriveState": { "type": "durable-object", "storage": "sqlite" },
     "WorkspaceState": { "type": "durable-object", "storage": "sqlite" },
     "AccountState": { "type": "durable-object", "storage": "sqlite" },
-    // Listed each user's Drive IDs before Workspaces did. Those Drives aren't migrated
-    // (ADR-0016), so deploying this deletes its data.
-    "UserDrives": { "type": "durable-object", "state": "deleted" },
   },
   "env": {
     "production": {
