@@ -27,14 +27,19 @@
 //! - **Commits** run in the background on a [`Committer`](crate::commit::Committer).
 //!   Changes carry on while one runs, and collect for the next.
 //! - **Several writers.** Other writers may Commit to the Drive at the same time. A Commit
-//!   that finds the Head moved is merged with theirs (SPEC §5.6, [`crate::merge`]). The view
-//!   keeps showing the Head it started from with its own changes on top; other writers'
-//!   changes show after a remount.
+//!   that finds the Head moved is merged with theirs (SPEC §5.6, [`crate::merge`]).
+//! - **Live Sync.** The view follows each Head it hears of through
+//!   [`follow`](DriveView::follow): every path it has nothing Pending for switches to the
+//!   new Head, and node numbers stay the same for paths that are still there (see
+//!   [`follow`](self::follow)). Without Live Sync the view keeps showing the Head it started
+//!   from, with its own changes and Commits on top.
 //!
 //! Timestamps live in RAM only, because the Manifest stores none: after a remount every
 //! node shows the time the view was made.
 //!
 //! Nothing here touches local disk (SPEC §1).
+
+mod follow;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -194,6 +199,17 @@ pub struct DirEntry {
     pub attr: Attr,
 }
 
+/// What a Drive's Durable Object says about its Head over Live Sync (SPEC §5.6). It says
+/// it in the order the Head moved, so a view takes each in the order it was said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// The Head moved to this.
+    Moved(Head),
+    /// The Head is this now (`None` before the Drive's first Commit). Said when the
+    /// connection opens, and when the view asks ([`DriveView::take_head_request`]).
+    Current(Option<Head>),
+}
+
 /// A lazily loaded, writable view of one Drive. See the module docs.
 pub struct DriveView<S> {
     fetcher: Fetcher<S>,
@@ -208,6 +224,8 @@ pub struct DriveView<S> {
     /// Every Chunk this view knows is in the Drive, with where it lives, so a Commit does
     /// not upload a Chunk the Drive already holds (ADR-0002).
     known: Mutex<HashMap<ChunkId, Location>>,
+    /// Held while a Head heard over Live Sync is being followed, so only one is at a time.
+    following: Mutex<()>,
 }
 
 /// The tree and the Commit bookkeeping, under one lock.
@@ -224,14 +242,27 @@ struct State {
     pressure: MemoryPressure,
     /// When something last became Pending.
     last_change: Instant,
-    /// The latest Head the view knows the Drive had: the one it started from, or where
-    /// its last Commit moved it.
+    /// The latest Head the view knows the Drive had: the one it started from, the latest it
+    /// followed, or where its last Commit moved it.
     head: Option<Head>,
-    /// The Manifest the tree is a version of: the Head the view started from, or its last
-    /// Commit's own Manifest. It differs from `head` once a Commit was merged with another
-    /// writer's.
+    /// The Manifest the tree is a version of: the Head the view started from or last
+    /// followed, or its last Commit's own Manifest. It differs from `head` once a Commit was
+    /// merged with another writer's.
     base: Option<Head>,
     commit: CommitState,
+    sync: SyncState,
+}
+
+/// Where the view is with Live Sync.
+#[derive(Default)]
+struct SyncState {
+    /// A Head is being followed, so no Commit may start until it is done.
+    following: bool,
+    /// Heads that moved are ignored until the Durable Object says what the Head is now. Set
+    /// once a Commit ends: a move heard by then may be older than the view's own Commit.
+    awaiting_current: bool,
+    /// Whether to ask the Durable Object what the Head is now.
+    ask: bool,
 }
 
 #[derive(Default)]
@@ -251,6 +282,11 @@ struct Node {
     name: String,
     /// Where the node's committed Manifest node lives; `None` before its first Commit.
     at: Option<Location>,
+    /// For a folder, where the version of it that its unchanged children come from lives:
+    /// `at`, while the folder is unchanged, else the folder as of the Head last followed.
+    /// `None` for a folder no Head has. Live Sync compares the children with it to tell
+    /// which of them this view changed.
+    synced: Option<Location>,
     /// The generation of the latest change not yet committed, if any.
     dirty: Option<u64>,
     mtime: SystemTime,
@@ -279,6 +315,7 @@ impl Node {
             parent,
             name,
             at: None,
+            synced: None,
             dirty: None,
             mtime,
             body,
@@ -307,6 +344,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         };
         let mut root = Node::new(ROOT, String::new(), started, Body::Dir(children));
         root.at = head.map(|h| h.root);
+        root.synced = root.at;
         Self {
             fetcher: Fetcher::new(
                 storage,
@@ -328,9 +366,11 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 head,
                 base: head,
                 commit: CommitState::default(),
+                sync: SyncState::default(),
             }),
             changed: Condvar::new(),
             known: Mutex::new(HashMap::new()),
+            following: Mutex::new(()),
         }
     }
 
@@ -714,8 +754,8 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         }
     }
 
-    /// The latest Head the view knows the Drive had: the one it started from, or where its
-    /// last Commit moved it.
+    /// The latest Head the view knows the Drive had: the one it started from, the latest it
+    /// followed, or where its last Commit moved it.
     #[must_use]
     pub fn head(&self) -> Option<Head> {
         lock(&self.state).head
@@ -783,6 +823,9 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             let mut dropped = 0;
             if let Some(Some(node)) = state.nodes.get_mut(index(done.id)) {
                 node.at = Some(done.at);
+                if matches!(node.body, Body::Dir(_)) {
+                    node.synced = Some(done.at);
+                }
                 let changed_since = node
                     .dirty
                     .is_some_and(|generation| generation > landed.generation);
@@ -810,6 +853,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         }
         state.head = Some(landed.head);
         state.base = Some(landed.base);
+        state.sync.commit_ended();
         let commit = &mut state.commit;
         commit.in_flight = false;
         commit.last = Some(landed.record);
@@ -828,6 +872,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         if let Error::HeadMoved { current } = err {
             state.head = *current;
         }
+        state.sync.commit_ended();
         let commit = &mut state.commit;
         commit.in_flight = false;
         commit.last_error = Some(crate::commit::describe(err));
@@ -1067,90 +1112,106 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
 
     /// Makes sure folder `dir` has its children loaded, fetching its node on first use.
     fn load_dir(&self, dir: NodeId, deadline: Instant) -> Result<()> {
-        let at = {
-            let state = lock(&self.state);
-            let node = state.node(dir)?;
-            match &node.body {
-                Body::File(_) => {
-                    return Err(Error::WrongKind {
-                        expected: "directory",
-                        path: node.name.clone(),
-                    });
+        loop {
+            let at = {
+                let state = lock(&self.state);
+                let node = state.node(dir)?;
+                match &node.body {
+                    Body::File(_) => {
+                        return Err(Error::WrongKind {
+                            expected: "directory",
+                            path: node.name.clone(),
+                        });
+                    }
+                    Body::Dir(Some(_)) => return Ok(()),
+                    Body::Dir(None) => node
+                        .at
+                        .ok_or(Error::Internal("an unloaded folder has no location"))?,
                 }
-                Body::Dir(Some(_)) => return Ok(()),
-                Body::Dir(None) => node
-                    .at
-                    .ok_or(Error::Internal("an unloaded folder has no location"))?,
-            }
-        };
-        let plain = self
-            .fetcher
-            .manifest_node(at)
-            .wait(deadline, self.config.fetch_timeout)?;
-        let folder = FolderNode::decode(&plain)?;
-        let entries = folder
-            .entries
-            .into_iter()
-            .map(|entry| Ok((entry.node.resolve(at.tx_seq)?, entry)))
-            .collect::<Result<Vec<_>>>()?;
+            };
+            let plain = self
+                .fetcher
+                .manifest_node(at)
+                .wait(deadline, self.config.fetch_timeout)?;
+            let folder = FolderNode::decode(&plain)?;
+            let entries = folder
+                .entries
+                .into_iter()
+                .map(|entry| Ok((entry.node.resolve(at.tx_seq)?, entry)))
+                .collect::<Result<Vec<_>>>()?;
 
-        let mut state = lock(&self.state);
-        if !matches!(state.node(dir)?.body, Body::Dir(None)) {
-            // Another caller installed it while this one was fetching.
+            let mut state = lock(&self.state);
+            let node = state.node(dir)?;
+            if !matches!(node.body, Body::Dir(None)) {
+                // Another caller installed it while this one was fetching.
+                return Ok(());
+            }
+            if node.at != Some(at) {
+                // Live Sync moved the folder to another Head's version meanwhile.
+                continue;
+            }
+            let mut children = BTreeMap::new();
+            for (child_at, entry) in entries {
+                let body = match entry.kind {
+                    Kind::Dir => Body::Dir(None),
+                    Kind::File => Body::File(None),
+                };
+                let mut node = Node::new(dir, entry.name.clone(), self.started, body);
+                node.at = Some(child_at);
+                if entry.kind == Kind::Dir {
+                    node.synced = Some(child_at);
+                }
+                children.insert(entry.name, state.push(node));
+            }
+            state.node_mut(dir)?.body = Body::Dir(Some(children));
             return Ok(());
         }
-        let mut children = BTreeMap::new();
-        for (child_at, entry) in entries {
-            let body = match entry.kind {
-                Kind::Dir => Body::Dir(None),
-                Kind::File => Body::File(None),
-            };
-            let mut node = Node::new(dir, entry.name.clone(), self.started, body);
-            node.at = Some(child_at);
-            children.insert(entry.name, state.push(node));
-        }
-        state.node_mut(dir)?.body = Body::Dir(Some(children));
-        Ok(())
     }
 
     /// Makes sure every file among `ids` has its Chunk-list node loaded. Folders are
     /// skipped. All missing nodes are fetched at once and share one deadline.
     fn load_files(&self, ids: &[NodeId], deadline: Instant) -> Result<()> {
-        let missing: Vec<(NodeId, Location)> = {
-            let state = lock(&self.state);
-            let mut missing = Vec::new();
-            for &id in ids {
-                let node = state.node(id)?;
-                if let Body::File(None) = node.body {
-                    let at = node
-                        .at
-                        .ok_or(Error::Internal("an unloaded file has no location"))?;
-                    missing.push((id, at));
+        loop {
+            let missing: Vec<(NodeId, Location)> = {
+                let state = lock(&self.state);
+                let mut missing = Vec::new();
+                for &id in ids {
+                    let node = state.node(id)?;
+                    if let Body::File(None) = node.body {
+                        let at = node
+                            .at
+                            .ok_or(Error::Internal("an unloaded file has no location"))?;
+                        missing.push((id, at));
+                    }
+                }
+                missing
+            };
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let wants: Vec<_> = missing
+                .into_iter()
+                .map(|(id, at)| (id, at, self.fetcher.manifest_node(at)))
+                .collect();
+            for (id, at, want) in wants {
+                let file = FileNode::decode(&want.wait(deadline, self.config.fetch_timeout)?)?;
+                self.learn_chunks(&file, at)?;
+                let mut state = lock(&self.state);
+                // A file Live Sync moved to another location meanwhile is fetched again.
+                if let Ok(node) = state.node_mut(id)
+                    && node.at == Some(at)
+                    && let Body::File(slot @ None) = &mut node.body
+                {
+                    *slot = Some(FileState {
+                        content: Content::committed(Base {
+                            node: Arc::new(file),
+                            holder: at.tx_seq,
+                        }),
+                        cut_since_snapshot: None,
+                    });
                 }
             }
-            missing
-        };
-        let wants: Vec<_> = missing
-            .into_iter()
-            .map(|(id, at)| (id, at, self.fetcher.manifest_node(at)))
-            .collect();
-        for (id, at, want) in wants {
-            let file = FileNode::decode(&want.wait(deadline, self.config.fetch_timeout)?)?;
-            self.learn_chunks(&file, at)?;
-            let mut state = lock(&self.state);
-            if let Ok(node) = state.node_mut(id)
-                && let Body::File(slot @ None) = &mut node.body
-            {
-                *slot = Some(FileState {
-                    content: Content::committed(Base {
-                        node: Arc::new(file),
-                        holder: at.tx_seq,
-                    }),
-                    cut_since_snapshot: None,
-                });
-            }
         }
-        Ok(())
     }
 
     /// Notes every Chunk of a committed file node read from `at`, for dedup.
@@ -1335,7 +1396,7 @@ impl State {
     /// for `config.idle`, or straight away if enough is Pending or the view is draining,
     /// but never before a failed Commit's retry time.
     fn commit_due(&self, config: &CommitConfig) -> Option<Instant> {
-        if !self.pending() || self.commit.in_flight {
+        if !self.pending() || self.commit.in_flight || self.sync.following {
             return None;
         }
         let earliest = if self.commit.draining

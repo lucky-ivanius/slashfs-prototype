@@ -489,6 +489,13 @@ mod tests {
             }
             self.inner.move_head(drive_id, expected, head)
         }
+
+        fn live_sync(
+            &self,
+            drive_id: &[u8; 32],
+        ) -> anyhow::Result<Box<dyn slashfs_client::drives::LiveConnection>> {
+            self.inner.live_sync(drive_id)
+        }
     }
 
     #[test]

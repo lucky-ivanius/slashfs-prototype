@@ -18,18 +18,21 @@
 //!   Drive on the account.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
 //!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
+//!   [`DriveDirectory::live_sync`] hears each move, for a mount to follow.
 //!
 //! The failures a front end words itself come as a [`DriveError`] inside the
 //! [`anyhow::Error`]; a phrase that isn't a Recovery Phrase at all is
 //! [`slashfs_core::Error::RecoveryPhrase`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
-    CoordinatorClient, CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord,
+    CoordinatorClient, CoordinatorError, DriveRecord, LiveSync, NewDrive, WorkspaceRecord,
 };
 use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
+use slashfs_core::view::Heard;
 use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::keys::MasterKeys;
@@ -82,6 +85,28 @@ pub trait DriveDirectory: Send + Sync {
     /// Moves a Drive's Head from `expected` to `head` by compare-and-swap. Fails with
     /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`.
     fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
+    /// Opens Live Sync for a Drive: a connection on which its Durable Object says what the
+    /// Head is now, then each Head move, in the order the Head moved (SPEC §5.6).
+    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>>;
+}
+
+/// One Live Sync connection to a Drive's Durable Object, as a mount follows it. The first
+/// thing it hears is [`Heard::Current`].
+pub trait LiveConnection: Send {
+    /// What the Durable Object says next, waiting up to `wait`. `Ok(None)` if it said
+    /// nothing in that time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error once the connection is lost.
+    fn next(&mut self, wait: Duration) -> Result<Option<Heard>>;
+    /// Asks what the Head is now. The answer comes from [`next`](Self::next), after
+    /// everything said before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection is lost.
+    fn ask_current(&mut self) -> Result<()>;
 }
 
 /// The user's Drives on one network's Coordinator, signed in with their Clerk session.
@@ -162,6 +187,33 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(self
             .runtime
             .block_on(self.client.move_head(drive_id, expected, head))?)
+    }
+
+    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
+        // A runtime of its own, so a connection waiting for its next word holds up no
+        // other call.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting Live Sync")?;
+        let live = runtime.block_on(self.client.live_sync(drive_id))?;
+        Ok(Box::new(CoordinatorLive { runtime, live }))
+    }
+}
+
+/// Live Sync through the Coordinator, on its own runtime.
+struct CoordinatorLive {
+    runtime: tokio::runtime::Runtime,
+    live: LiveSync,
+}
+
+impl LiveConnection for CoordinatorLive {
+    fn next(&mut self, wait: Duration) -> Result<Option<Heard>> {
+        Ok(self.runtime.block_on(self.live.next(wait))?)
+    }
+
+    fn ask_current(&mut self) -> Result<()> {
+        Ok(self.runtime.block_on(self.live.ask_current())?)
     }
 }
 

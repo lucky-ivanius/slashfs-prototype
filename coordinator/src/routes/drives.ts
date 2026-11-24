@@ -9,6 +9,9 @@
  * - `GET /v1/drives/:driveId`: one of those Drives.
  * - `PUT /v1/drives/:driveId/head`: moves a Drive's Head by compare-and-swap. Several
  *   writers may Commit to one Drive (ADR-0014).
+ * - `GET /v1/drives/:driveId/live`: Live Sync, a WebSocket on which the Drive's Durable
+ *   Object pushes every Head move (SPEC §5.6). See `durable-objects/drive-state.ts` for the
+ *   messages. 426 without `Upgrade: websocket`.
  *
  * A Drive is `{ "workspaceId": "user_…", "driveId": "0x…", "generation": 1,
  * "wrappedKey": "0x…", "head": { txSeq, offset, length } }`, with a `null` head until its
@@ -20,7 +23,7 @@ import { Hono } from "hono";
 import { parseCreateDrive, parseDriveId, parseMoveHead } from "../lib/drive-request.ts";
 import { readJson } from "../lib/validate.ts";
 import { requireSignIn } from "../middleware/auth.ts";
-import { createDrive, getDrive, listDrives, moveHead } from "../services/drives.ts";
+import { createDrive, getDrive, listDrives, moveHead, openLiveSync } from "../services/drives.ts";
 import type { AppEnv } from "../types.ts";
 
 export const drives = new Hono<AppEnv>()
@@ -43,4 +46,8 @@ export const drives = new Hono<AppEnv>()
     const driveId = parseDriveId(c.req.param("driveId"));
     const request = parseMoveHead(await readJson(c.req));
     return c.json({ head: await moveHead(c.env, c.var.userId, driveId, request) });
+  })
+  .get("/v1/drives/:driveId/live", async (c) => {
+    const driveId = parseDriveId(c.req.param("driveId"));
+    return openLiveSync(c.env, c.var.userId, driveId, c.req.raw);
   });

@@ -40,6 +40,12 @@ anyhow = "1"
 # The Coordinator client (SPEC §4.2). The same release and features as `slashfs-zg`, so there
 # is one HTTP stack.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# Live Sync (SPEC §5.6): the WebSocket each mount keeps to its Drive's Durable Object. It
+# runs over the rustls, aws-lc-rs and platform certificate checks that reqwest uses; the
+# roots feature only satisfies the crate, since the connection passes its own config.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde_json = "1"
 hex = "0.4"
 bip39 = { version = "3", default-features = false, features = ["std"] }
@@ -50,6 +56,6 @@ tracing = "0.1"
 tempfile = "3"
 # A local fake Coordinator, and fake storage nodes, for the clients' tests.
 mockito = "1.7"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 # Segment data in the fake storage nodes' answers, as storage nodes send it.
 base64 = "0.23"

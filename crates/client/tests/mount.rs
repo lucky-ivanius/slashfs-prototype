@@ -40,6 +40,20 @@ fn quick() -> Timings {
             max_retry: Duration::from_millis(10),
             ..CommitConfig::default()
         },
+        live_poll: Duration::from_millis(5),
+        live_retry: Duration::from_millis(5),
+        live_max_retry: Duration::from_millis(20),
+    }
+}
+
+/// [`quick`], with Commits that start 20 ms after the last change.
+fn eager() -> Timings {
+    Timings {
+        commit: CommitConfig {
+            idle: Duration::from_millis(20),
+            ..quick().commit
+        },
+        ..quick()
     }
 }
 
@@ -83,6 +97,10 @@ struct Mac {
 
 impl Mac {
     fn new() -> Self {
+        Self::with(quick())
+    }
+
+    fn with(timings: Timings) -> Self {
         let mounts = Arc::new(FakeMounts::default());
         let sockets = tempfile::tempdir().unwrap();
         let env = Arc::new(MountEnv {
@@ -90,7 +108,7 @@ impl Mac {
             status_dir: sockets.path().join("slashfs"),
             memory: Arc::new(FakeMemoryPressure::default()),
             reader: ReaderConfig::default(),
-            timings: quick(),
+            timings,
         });
         Self {
             env,
@@ -346,7 +364,102 @@ fn a_mount_starts_from_the_head_the_drive_has_now_not_the_one_it_was_listed_with
     unmount(b);
 }
 
-/// Saves `hello` into the Drive mounted on `mac` while 0G can't be reached, then unmounts
+/// The content of `name` on the Drive mounted on `mac`, if it has such a file.
+fn read(mac: &Mac, name: &str) -> Option<Vec<u8>> {
+    mac.mounts.read(&mac.mountpoint(), name).ok()
+}
+
+#[test]
+fn a_file_saved_on_one_mac_shows_on_another_within_seconds_without_a_remount() {
+    let world = World::new();
+    let (first, second) = (Mac::with(eager()), Mac::new());
+    let (a, _) = world.mount(&first, first.options());
+    let (b, _) = world.mount(&second, second.options());
+    serving(&a);
+    serving(&b);
+
+    first
+        .mounts
+        .save(&first.mountpoint(), "notes.md", b"from the first Mac")
+        .unwrap();
+
+    eventually("the first Mac's save shows on the second", || {
+        read(&second, "notes.md").as_deref() == Some(b"from the first Mac")
+    });
+    unmount(a);
+    unmount(b);
+}
+
+#[test]
+fn a_file_with_pending_changes_on_the_second_mac_keeps_them_and_they_merge_when_it_commits() {
+    let world = World::new();
+    let (first, second, third) = (Mac::with(eager()), Mac::new(), Mac::new());
+    let (a, _) = world.mount(&first, first.options());
+    let (b, _) = world.mount(&second, second.options());
+    serving(&a);
+    serving(&b);
+    second
+        .mounts
+        .save(&second.mountpoint(), "notes.md", b"the second Mac's")
+        .unwrap();
+
+    first
+        .mounts
+        .save(&first.mountpoint(), "notes.md", b"the first Mac's")
+        .unwrap();
+    first
+        .mounts
+        .save(&first.mountpoint(), "todo.txt", b"the first Mac's todo")
+        .unwrap();
+    eventually("the first Mac's other file shows on the second", || {
+        read(&second, "todo.txt").is_some()
+    });
+    assert_eq!(
+        read(&second, "notes.md").as_deref(),
+        Some(&b"the second Mac's"[..])
+    );
+    assert!(b.status().pending, "the second Mac's save is still Pending");
+
+    unmount(a);
+    unmount(b);
+    let (c, _) = world.mount(&third, third.options());
+    serving(&c);
+    assert_eq!(
+        read(&third, "notes.md").as_deref(),
+        Some(&b"the second Mac's"[..])
+    );
+    assert_eq!(
+        read(&third, "todo.txt").as_deref(),
+        Some(&b"the first Mac's todo"[..])
+    );
+    unmount(c);
+}
+
+#[test]
+fn a_mount_that_lost_live_sync_shows_the_latest_head_once_it_reconnects() {
+    let world = World::new();
+    let (first, second) = (Mac::with(eager()), Mac::new());
+    let (a, _) = world.mount(&first, first.options());
+    let (b, _) = world.mount(&second, second.options());
+    serving(&a);
+    serving(&b);
+
+    world.directory.cut_live_sync();
+    first
+        .mounts
+        .save(&first.mountpoint(), "late.txt", b"saved while cut off")
+        .unwrap();
+    eventually("the first Mac Commits", || world.head().is_some());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(read(&second, "late.txt"), None, "nothing reached it");
+    world.directory.restore_live_sync();
+
+    eventually("the second Mac shows the latest Head", || {
+        read(&second, "late.txt").as_deref() == Some(b"saved while cut off")
+    });
+    unmount(a);
+    unmount(b);
+}
 /// it, so the mount quits with 5 bytes it can't Commit.
 fn quit_with_hello_stuck(world: &World, mac: &Mac, handle: &MountHandle) {
     serving(handle);

@@ -23,6 +23,11 @@
 //! token. The client asks an [`AccessToken`] for it before each call, so a client that
 //! lives for hours, like a mount's, keeps working as tokens expire. Getting and refreshing
 //! the token is the [`AccessToken`]'s job.
+//!
+//! [`CoordinatorClient::live_sync`] opens Live Sync, the WebSocket on which a Drive's
+//! Durable Object pushes each Head move to a mount (SPEC §5.6, [`LiveSync`]).
+
+mod live;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +35,8 @@ use std::time::Duration;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+pub use live::LiveSync;
 
 use crate::engine::Head;
 use crate::manifest::Location;
@@ -194,6 +201,10 @@ pub enum CoordinatorError {
     /// The Coordinator answered with something this client cannot read.
     #[error("the Coordinator sent an answer slashfs cannot read: {0}")]
     BadResponse(String),
+
+    /// The Live Sync connection could not open, or it was lost (SPEC §5.6).
+    #[error("the Live Sync connection to the Coordinator failed: {0}")]
+    LiveSync(String),
 }
 
 /// Where a [`CoordinatorClient`] gets the user's sign-in token, once per call.
@@ -449,14 +460,7 @@ impl CoordinatorClient {
             url: url.clone(),
             source,
         };
-        // The token source may block on the Keychain or a refresh.
-        let token = Arc::clone(&self.token);
-        let access_token = tokio::task::spawn_blocking(move || token.access_token())
-            .await
-            .map_err(|_| {
-                CoordinatorError::NotSignedIn("reading the sign-in session failed".into())
-            })?
-            .map_err(CoordinatorError::NotSignedIn)?;
+        let access_token = self.access_token().await?;
         let mut request = self
             .http
             .request(method, &url)
@@ -473,6 +477,18 @@ impl CoordinatorClient {
                 .map_err(|e| CoordinatorError::BadResponse(e.to_string()));
         }
         Err(refusal(status, &text))
+    }
+
+    /// The sign-in token for one call.
+    async fn access_token(&self) -> Result<String, CoordinatorError> {
+        // The token source may block on the Keychain or a refresh.
+        let token = Arc::clone(&self.token);
+        tokio::task::spawn_blocking(move || token.access_token())
+            .await
+            .map_err(|_| {
+                CoordinatorError::NotSignedIn("reading the sign-in session failed".into())
+            })?
+            .map_err(CoordinatorError::NotSignedIn)
     }
 }
 

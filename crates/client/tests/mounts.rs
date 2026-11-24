@@ -37,6 +37,9 @@ fn quick() -> Timings {
             max_retry: Duration::from_millis(10),
             ..CommitConfig::default()
         },
+        live_poll: Duration::from_millis(5),
+        live_retry: Duration::from_millis(5),
+        live_max_retry: Duration::from_millis(20),
     }
 }
 
