@@ -1,8 +1,8 @@
 /**
  * The Drives of the Workspaces an account can reach (SPEC §4.2): creating them, listing them,
- * moving their Heads, and their Writer Leases (SPEC §5.6). Each Drive's state lives in its
- * own {@link DriveState}, which only acts for callers who reach the Drive's Workspace, and
- * each Workspace lists its Drives in its {@link WorkspaceState}.
+ * and moving their Heads (SPEC §5.6). Each Drive's state lives in its own {@link DriveState},
+ * which only acts for callers who reach the Drive's Workspace, and each Workspace lists its
+ * Drives in its {@link WorkspaceState}.
  *
  * A Drive in a Workspace the caller can't reach answers exactly like a Drive that doesn't
  * exist, so nobody learns anything about Drives that aren't theirs.
@@ -10,15 +10,9 @@
 
 import type { Hex } from "viem";
 
-import type { DriveRecord, LeaseClaim, ReleaseResult } from "../durable-objects/drive-state.ts";
+import type { DriveRecord } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_WORKSPACE } from "../durable-objects/workspace-state.ts";
-import type {
-  ClaimLeaseRequest,
-  CreateDriveRequest,
-  Head,
-  LeaseHolder,
-  MoveHeadRequest,
-} from "../lib/drive-request.ts";
+import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import { reachableWorkspaces } from "./membership.ts";
 import { workspaceNotFound } from "./workspaces.ts";
@@ -116,11 +110,11 @@ export async function getDrive(
 }
 
 /**
- * Moves the Head of `driveId` by compare-and-swap, for the device holding its Writer Lease.
+ * Moves the Head of `driveId` by compare-and-swap. Several writers may Commit to one Drive;
+ * one whose swap loses merges and tries again (ADR-0014).
  *
- * @throws {CoordinatorError} 404 if `userId` reaches no such Drive; 409 `not_lease_holder` if the
- *   request's holder does not hold the Writer Lease; 409 `head_moved`, with the current
- *   Head, if the Head is no longer the one the request expected.
+ * @throws {CoordinatorError} 404 if `userId` reaches no such Drive; 409 `head_moved`, with
+ *   the current Head, if the Head is no longer the one the request expected.
  */
 export async function moveHead(
   env: CloudflareBindings,
@@ -142,13 +136,6 @@ export async function moveHead(
         "the Drive's Head moved since this Commit started; nothing was changed",
         { head: result.head },
       );
-    case "not_holder":
-      throw new CoordinatorError(
-        409,
-        "not_lease_holder",
-        "this device does not hold the Drive's Writer Lease, so it can't move the Head; " +
-          "nothing was changed",
-      );
     case "not_found":
       throw driveNotFound(driveId);
     default: {
@@ -156,64 +143,6 @@ export async function moveHead(
       return _exhaustive;
     }
   }
-}
-
-/** The answer to a Writer Lease claim, as the client sees it. */
-export type LeaseAnswer = {
-  status: Exclude<LeaseClaim["outcome"], "not_found">;
-  /** Whether another device asked the caller, who holds the lease, to hand it over. */
-  handOver: boolean;
-  /** How long the current holder's lease has left. */
-  expiresInMs: number;
-  /** The Head as of the claim. */
-  head: Head | null;
-};
-
-/**
- * Claims or renews the Writer Lease of `driveId`, or asks for a take-over.
- *
- * @throws {CoordinatorError} 404 if `userId` reaches no such Drive.
- */
-export async function claimLease(
-  env: CloudflareBindings,
-  userId: string,
-  driveId: Hex,
-  request: ClaimLeaseRequest,
-): Promise<LeaseAnswer> {
-  const claim = await env.DRIVE_STATE.getByName(driveId).claimLease(
-    reachableWorkspaces(userId),
-    request,
-  );
-  if (claim.outcome === "not_found") {
-    throw driveNotFound(driveId);
-  }
-  return {
-    status: claim.outcome,
-    handOver: claim.outcome === "held" && claim.handOver,
-    expiresInMs: claim.expiresInMs,
-    head: claim.head,
-  };
-}
-
-/**
- * Lets go of the Writer Lease of `driveId`, if `holder` holds it.
- *
- * @throws {CoordinatorError} 404 if `userId` reaches no such Drive.
- */
-export async function releaseLease(
-  env: CloudflareBindings,
-  userId: string,
-  driveId: Hex,
-  holder: LeaseHolder,
-): Promise<Exclude<ReleaseResult["outcome"], "not_found">> {
-  const { outcome } = await env.DRIVE_STATE.getByName(driveId).releaseLease(
-    reachableWorkspaces(userId),
-    holder,
-  );
-  if (outcome === "not_found") {
-    throw driveNotFound(driveId);
-  }
-  return outcome;
 }
 
 function driveNotFound(driveId: Hex): CoordinatorError {

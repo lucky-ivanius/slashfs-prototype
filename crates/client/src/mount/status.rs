@@ -1,8 +1,7 @@
 //! What a mount says about itself, and the socket it says it on (SPEC §5.5).
 //!
-//! [`DriveStatus`] is a mount's state for a front end to word: whether it is writable, how
-//! much is Pending, when it last Committed, and how a take-over is going. It carries no
-//! wording for a UI.
+//! [`DriveStatus`] is a mount's state for a front end to word: whether it is mounted, how
+//! much is Pending, and when it last Committed. It carries no wording for a UI.
 //!
 //! A mount also answers on a Unix socket in a folder only the user can open, named after
 //! the Drive's tag. Whoever connects gets one line of JSON, a [`DriveStatus`], and the
@@ -31,25 +30,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct DriveStatus {
     /// The Drive's name.
     pub drive: String,
-    /// Whether the Drive is mounted, and whether it takes changes.
+    /// Whether the Drive is mounted.
     pub state: MountState,
-    /// How a take-over of the Drive is going, if one is.
-    pub take_over: Option<TakeOverPhase>,
     /// The Pending bytes of file content: what is not yet uploaded.
     pub pending_bytes: u64,
     /// Whether anything at all is Pending, file content or not.
     pub pending: bool,
     /// Whether a Commit is running.
     pub committing: bool,
-    /// Whether Commits have stopped, because another writer moved the Head or took the
-    /// Writer Lease. What is Pending can't be Committed then.
-    pub blocked: bool,
     /// The latest Commit of this mount that landed.
     pub last_commit: Option<LastCommit>,
-    /// On a read-only mount, since when the Head it shows is known to have been the
-    /// Drive's latest: when the mount read it, or when its own last Commit landed. The
-    /// Coordinator keeps no time for a Head, so this is not when the Head was made.
-    pub head_as_of: Option<SystemTime>,
     /// Why the latest Commit failed, if it did: the engine's own words, for diagnostics.
     pub last_error: Option<String>,
 }
@@ -62,43 +52,14 @@ impl DriveStatus {
     }
 }
 
-/// Whether a Drive is mounted, and whether it takes changes.
+/// Whether a Drive is mounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MountState {
     /// Mounted, and changes are Committed.
-    Writable,
-    /// Mounted, but it takes no changes.
-    ReadOnly(ReadOnlyReason),
+    Mounted,
     /// Not mounted (yet, or any more). What it still has Pending is being Committed.
     NotMounted,
-}
-
-/// Why a mount takes no changes (SPEC §5.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadOnlyReason {
-    /// Another holder has the Writer Lease: it was mounted for writing elsewhere when this
-    /// mount started, or this mount handed the lease over.
-    HeldElsewhere,
-    /// This mount lost the Writer Lease while it could not renew it, as when offline.
-    /// What it has Pending can't be Committed.
-    LeaseLost,
-}
-
-/// How a take-over is going (SPEC §5.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TakeOverPhase {
-    /// This device asked for the Writer Lease, and waits while the holder Commits what it
-    /// has Pending. If the holder has stopped, its lease runs out in `lease_expires_in`.
-    Waiting {
-        /// How long the holder's lease had left when this device asked.
-        lease_expires_in: Duration,
-    },
-    /// Another device asked for the Writer Lease. This mount is read-only from now on, and
-    /// Commits what it has Pending before it lets go.
-    HandingOver,
 }
 
 /// The latest Commit that landed.

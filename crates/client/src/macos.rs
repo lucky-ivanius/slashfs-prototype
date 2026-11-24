@@ -229,7 +229,6 @@ impl MountAdapter for NfsMounts {
         view: Arc<DriveView<S>>,
         tag: &str,
         mountpoint: &Path,
-        read_only: bool,
     ) -> Result<NfsServed> {
         let export = mount::export_name(tag);
         let source = mount::source(&export);
@@ -248,7 +247,7 @@ impl MountAdapter for NfsMounts {
             let port = listener.get_listen_port();
             let server = tokio::spawn(async move { listener.handle_forever().await });
             // The server must be accepting before `mount_nfs` runs: it talks to it.
-            if let Err(e) = mount::mount(&source, port, mountpoint, read_only).await {
+            if let Err(e) = mount::mount(&source, port, mountpoint).await {
                 server.abort();
                 return Err(anyhow::Error::from(e));
             }

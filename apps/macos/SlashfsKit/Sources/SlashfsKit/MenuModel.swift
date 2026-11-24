@@ -16,9 +16,6 @@ public final class MenuModel {
     public internal(set) var mounts: [String: MountReport] = [:]
     /// Why the Client refused to mount a Drive, by Drive ID, until it is mounted again.
     public internal(set) var mountFailures: [String: String] = [:]
-    /// Why the Client refused to make a Drive writable, by Drive ID, until it is asked
-    /// again.
-    public internal(set) var takeOverFailures: [String: String] = [:]
     /// Whether the app is quitting, once every Drive has uploaded what it had left.
     public internal(set) var isQuitting = false
     /// The wait while every Drive uploads what it had left, before the app quits, signs out
@@ -203,7 +200,7 @@ public final class MenuModel {
     }
 
     /// Signs this Mac out, once every Drive is unmounted and has uploaded what it had left
-    /// or the user signs out anyway. The session and the holder IDs go, and the Master Key
+    /// or the user signs out anyway. The session goes, and the Master Key
     /// stays in the Keychain, so signing back in needs no Recovery Phrase. The toggles stay
     /// for the next sign-in.
     public func signOut() async {

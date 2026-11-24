@@ -5,8 +5,9 @@
 >
 > v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
-> Until #75 lands, the code still has the Writer Lease (ADR-0011). The Coordinator was called
-> the Relayer (`relayer/`) until #76 renamed it.
+> Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
+> Lease (ADR-0011) in #79, but a mount shows other writers' Commits only after a remount until
+> Live Sync arrives, and there is no "Restore mine" notice yet. The Coordinator was called the Relayer (`relayer/`) until #76 renamed it.
 
 ---
 

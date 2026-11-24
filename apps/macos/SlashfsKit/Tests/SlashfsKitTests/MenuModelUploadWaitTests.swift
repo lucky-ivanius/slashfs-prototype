@@ -24,8 +24,8 @@ struct MenuModelUploadWaitTests {
             format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
             openURL: { _ in })
         await model.start()
-        client.report("work", .writable, pendingBytes: 12_400_000, pending: true)
-        client.report("photos", .writable)
+        client.report("work", .mounted, pendingBytes: 12_400_000, pending: true)
+        client.report("photos", .mounted)
         try await waitUntil { model.showsBadge }
         return model
     }
@@ -42,7 +42,7 @@ struct MenuModelUploadWaitTests {
 
     @Test func quittingWithNothingLeftToUploadNeverShowsTheWaitWindow() async throws {
         let model = try await uploading()
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { !model.showsBadge }
 
         await model.quit()
@@ -87,7 +87,7 @@ struct MenuModelUploadWaitTests {
         let model = try await uploading()
         let quitting = try await waiting { await model.quit() }
 
-        client.report("work", .failed(detail: "another Mac took the Writer Lease"), pendingBytes: 5)
+        client.report("work", .failed(detail: "the Coordinator refused the upload"), pendingBytes: 5)
 
         try await waitUntil { model.uploadWaitRows.last?.state == .notUploaded }
         #expect(model.uploadWaitRows.last?.detail == "Couldn’t upload its changes")
@@ -97,7 +97,7 @@ struct MenuModelUploadWaitTests {
 
     @Test func theWaitWindowOpensOnceAnUploadBeginsDuringTheWait() async throws {
         let model = try await uploading()
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { !model.showsBadge }
         let quitting = try await waiting { await model.quit() }
         #expect(model.uploadWaitWindowRequests == 0)
@@ -162,7 +162,7 @@ struct MenuModelUploadWaitTests {
 
     @Test func theWarningNamesEveryDriveWithChangesLeft() async throws {
         let model = try await uploading()
-        client.report("photos", .writable, pending: true)
+        client.report("photos", .mounted, pending: true)
         let quitting = try await waiting { await model.quit() }
 
         #expect(

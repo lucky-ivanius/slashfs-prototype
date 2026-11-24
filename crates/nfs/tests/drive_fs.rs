@@ -425,47 +425,6 @@ async fn listing_pages_skip_hidden_appledouble_files_without_losing_entries() {
 }
 
 #[tokio::test]
-async fn a_read_only_drive_reads_as_before_and_refuses_every_change_as_a_read_only_file_system() {
-    // SPEC §5.6: another Mac holds the Writer Lease, or took it over from this one.
-    let (_, view, fs) = drive_and_view();
-    let root = fs.root_dir();
-    let hello = fs.lookup(root, &name("hello.txt")).await.unwrap();
-    let docs = fs.lookup(root, &name("docs")).await.unwrap();
-
-    view.set_read_only();
-
-    assert!(matches!(fs.capabilities(), VFSCapabilities::ReadOnly));
-    assert_eq!(
-        fs.read(hello, 0, 100).await.unwrap(),
-        (HELLO.to_vec(), true)
-    );
-    let rofs = code(nfsstat3::NFS3ERR_ROFS);
-    let truncate = sattr3 {
-        size: set_size3::size(0),
-        ..sattr3::default()
-    };
-    assert_eq!(err(fs.write(hello, 0, b"x").await), rofs);
-    assert_eq!(err(fs.setattr(hello, truncate).await), rofs);
-    assert_eq!(
-        err(fs.create(root, &name("new.txt"), sattr3::default()).await),
-        rofs
-    );
-    assert_eq!(err(fs.create_exclusive(root, &name("new.txt")).await), rofs);
-    assert_eq!(err(fs.mkdir(root, &name("dir")).await), rofs);
-    assert_eq!(err(fs.remove(root, &name("hello.txt")).await), rofs);
-    assert_eq!(
-        err(fs
-            .rename(root, &name("hello.txt"), docs, &name("moved.txt"))
-            .await),
-        rofs
-    );
-    assert_eq!(
-        fs.read(hello, 0, 100).await.unwrap(),
-        (HELLO.to_vec(), true)
-    );
-}
-
-#[tokio::test]
 async fn fsinfo_advertises_one_mib_reads() {
     let (_, fs) = drive();
     let info = fs.fsinfo(fs.root_dir()).await.expect("fsinfo");

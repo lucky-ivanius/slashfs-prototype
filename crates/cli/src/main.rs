@@ -8,12 +8,12 @@
 //!   Durable Object on the Coordinator.
 //! - `slashfs recover` puts the Master Key back on a Mac from the Recovery Phrase.
 //! - `slashfs seed <drive> <dir>` commits a local folder as the whole content of a Drive,
-//!   reads every file back to prove the round-trip, and moves the Drive's Head.
+//!   reads every file back to prove the round-trip, and moves the Drive's Head. If another
+//!   writer Committed meanwhile, the seed is merged with theirs path by path (SPEC §5.6).
 //! - `slashfs cat <drive> <path>` reads a file back from a Drive and writes it to stdout.
 //! - `slashfs mount <drive> [mountpoint]` mounts a Drive over loopback NFS and serves it
 //!   until it is unmounted. Saved files are Committed a few seconds after the last change.
-//!   One Mac at a time holds a Drive's Writer Lease and writes to it; on any other it
-//!   mounts read-only. `--take-over` moves the lease to this Mac (SPEC §5.6).
+//!   Several Macs may mount and write to one Drive at once (SPEC §5.6).
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
 //!
@@ -40,14 +40,13 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use slashfs_client::Network;
+use slashfs_client::drives::DriveHeads;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::network::{Access, Services};
 use slashfs_client::sign_in;
-use slashfs_core::coordinator::CoordinatorError;
-use slashfs_core::lease::{LeaseConfig, LeaseHolder, LeaseStatus};
 use slashfs_core::{Head, SourceDir, Storage};
 
 use drives::DriveDirectory;
@@ -132,8 +131,9 @@ enum Command {
     /// from another terminal, by ejecting the Drive in Finder, or with Ctrl-C here; this
     /// then Commits whatever is still Pending before it quits.
     ///
-    /// One Mac at a time writes to a Drive. If it is mounted for writing on another Mac,
-    /// it mounts read-only here, as it is at that moment.
+    /// Several Macs may write to one Drive at once. Changes to different files all land;
+    /// when two Macs change the same file, the later Commit wins. Changes made on another
+    /// Mac show here after a remount.
     Mount {
         /// The Drive's name.
         drive: String,
@@ -145,12 +145,6 @@ enum Command {
         /// The network the Drive is on.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
         network: NetworkArg,
-
-        /// Take the Drive over from the Mac writing to it, and mount it for writing here.
-        /// That Mac Commits what it has Pending and turns read-only first; this waits for
-        /// it, or up to 2 minutes if that Mac has stopped.
-        #[arg(long)]
-        take_over: bool,
     },
 
     /// Unmount a mounted Drive, or every mounted Drive if no mountpoint is given.
@@ -190,10 +184,9 @@ fn main() -> ExitCode {
             drive,
             mountpoint,
             network,
-            take_over,
         }) => run(|| {
             init_logging();
-            mount_cmd::mount(&drive, mountpoint, network.into(), take_over)
+            mount_cmd::mount(&drive, mountpoint, network.into())
         }),
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
@@ -329,10 +322,11 @@ fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `seed` does once it is connected: claims the Drive's Writer Lease, commits
-/// `source` as the whole content of the Drive called `name`, reads every file back to
-/// check the round-trip, then moves the Drive's Head from the Head it started from, and
-/// lets go of the lease. Returns the new Head.
+/// What `seed` does once it is connected: commits `source` as the whole content of the
+/// Drive called `name`, reads every file back to check the round-trip, then moves the
+/// Drive's Head from the Head it started from. If another writer Committed meanwhile, the
+/// seed is merged with theirs path by path, and what they changed that the seed did not
+/// stays (SPEC §5.6). Returns the new Head.
 fn seed_into<S: Storage>(
     store: &S,
     directory: &(dyn DriveDirectory + Sync),
@@ -340,70 +334,8 @@ fn seed_into<S: Storage>(
     name: &str,
     source: &SourceDir,
 ) -> anyhow::Result<Head> {
-    seed_renewing_every(
-        store,
-        directory,
-        keys,
-        name,
-        source,
-        &LeaseConfig::default(),
-    )
-}
-
-/// [`seed_into`], renewing the Writer Lease every `lease.renew_every` while it runs.
-fn seed_renewing_every<S: Storage>(
-    store: &S,
-    directory: &(dyn DriveDirectory + Sync),
-    keys: &MasterKeys,
-    name: &str,
-    source: &SourceDir,
-    lease: &LeaseConfig,
-) -> anyhow::Result<Head> {
     let target = drives::open(directory, keys, name)?;
-    let holder = LeaseHolder::generate();
-    let drive_id = &target.drive.id;
-    let claim = directory
-        .claim_lease(drive_id, &holder, false)
-        .with_context(|| format!("claiming the Writer Lease of Drive {name:?}"))?;
-    if !matches!(claim.status, LeaseStatus::Held { .. }) {
-        bail!(
-            "Drive {name:?} is mounted for writing somewhere else, so it can't be seeded now; \
-             unmount it there first"
-        );
-    }
-    let (done, stopped) = std::sync::mpsc::channel::<()>();
-    let seeded = std::thread::scope(|scope| {
-        // Renews until the seed is done. A take-over waits for the seed to let go, and a
-        // lease lost anyway shows when the seed moves the Head.
-        scope.spawn(move || {
-            while stopped.recv_timeout(lease.renew_every)
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                // A failed renewal is tried again at the next one.
-                let _ = directory.claim_lease(drive_id, &holder, false);
-            }
-        });
-        let seeded = seed_holding_lease(store, directory, &target, &holder, claim.head, source);
-        drop(done);
-        seeded
-    });
-    if let Err(e) = directory.release_lease(drive_id, &holder) {
-        drives::warn_lease_kept(name, &e);
-    }
-    seeded
-}
-
-/// The rest of [`seed_into`], once `holder` holds the Writer Lease and the Drive's Head is
-/// `start`.
-fn seed_holding_lease<S: Storage>(
-    store: &S,
-    directory: &dyn DriveDirectory,
-    target: &drives::NamedDrive,
-    holder: &LeaseHolder,
-    start: Option<Head>,
-    source: &SourceDir,
-) -> anyhow::Result<Head> {
-    let name = &target.name;
+    let start = target.head;
     eprintln!(
         "slashfs: committing {} file(s) to Drive {name:?}...",
         source_walk::file_count(source)
@@ -414,20 +346,14 @@ fn seed_holding_lease<S: Storage>(
     eprintln!("slashfs: reading every file back to verify...");
     source_walk::verify_round_trip(store, &target.drive, head, source)?;
 
-    directory
-        .move_head(&target.drive.id, holder, start, head)
-        .map_err(|e| match e.downcast_ref::<CoordinatorError>() {
-            Some(CoordinatorError::HeadMoved { .. }) => anyhow!(
-                "Drive {name:?} changed while this seed ran: another Commit moved its Head \
-                 first, so this one is not part of the Drive. Run `slashfs seed` again."
-            ),
-            Some(CoordinatorError::NotLeaseHolder(_)) => anyhow!(
-                "Drive {name:?} was mounted for writing somewhere else while this seed ran, so \
-                 this seed is not part of the Drive"
-            ),
-            _ => e.context(format!("moving the Head of Drive {name:?}")),
-        })?;
-    Ok(head)
+    slashfs_core::land(
+        store,
+        &target.drive,
+        &DriveHeads::new(directory),
+        start,
+        head,
+    )
+    .with_context(|| format!("moving the Head of Drive {name:?}"))
 }
 
 fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
@@ -444,11 +370,8 @@ fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use slashfs_core::lease::{LeaseClaim, LeaseConfig, LeaseHolder};
-    use slashfs_core::manifest::Location;
-    use slashfs_core::storage::TxSeq;
     use slashfs_core::storage::fake::FakeStorage;
 
     use slashfs_client::testing::{FakeDirectory, MemorySecrets};
@@ -520,119 +443,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_seed_while_another_mac_holds_the_writer_lease_is_refused_and_changes_nothing() {
-        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
-        let made = drives::init(&directory, &keys, "Drive").unwrap();
-        directory.lease_to_another_device(&made.drive.drive.id);
-
-        let err = seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"one")]),
-        )
-        .unwrap_err();
-
-        assert!(
-            format!("{err:#}").contains("mounted for writing"),
-            "{err:#}"
-        );
-        assert!(store.commits().is_empty(), "nothing was uploaded");
-        assert_eq!(directory.drives()[0].head, None);
-    }
-
-    /// The fake 0G, taking its time over each Commit as a large upload does: it lands only
-    /// once the seed has renewed its Writer Lease `renewals` times, or after 10 s. Waiting
-    /// on the renewals, not a fixed time, keeps a busy machine from making the test flaky.
-    struct SlowStorage<'a> {
-        store: FakeStorage,
-        directory: &'a FakeDirectory,
-        renewals: usize,
-    }
-
-    impl Storage for SlowStorage<'_> {
-        fn commit(
-            &self,
-            drive_id: &[u8; 32],
-            packs: &[slashfs_core::pack::Pack],
-        ) -> slashfs_core::Result<Vec<TxSeq>> {
-            let give_up = std::time::Instant::now() + Duration::from_secs(10);
-            // The first claim is the seed's own, before any renewal.
-            while self.directory.lease_claims() < 1 + self.renewals
-                && std::time::Instant::now() < give_up
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            self.store.commit(drive_id, packs)
-        }
-
-        fn read_range(
-            &self,
-            tx_seq: TxSeq,
-            offset: u64,
-            length: u64,
-        ) -> slashfs_core::Result<Vec<u8>> {
-            self.store.read_range(tx_seq, offset, length)
-        }
-    }
-
-    #[test]
-    fn a_seed_renews_its_writer_lease_for_as_long_as_it_runs() {
-        let (directory, keys) = (FakeDirectory::default(), new_mac());
-        drives::init(&directory, &keys, "Drive").unwrap();
-        let store = SlowStorage {
-            store: FakeStorage::new(),
-            directory: &directory,
-            renewals: 3,
-        };
-        let lease = LeaseConfig {
-            renew_every: Duration::from_millis(50),
-            ..LeaseConfig::default()
-        };
-
-        seed_renewing_every(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"one")]),
-            &lease,
-        )
-        .unwrap();
-
-        // The claim it started with, and the renewals the upload waited for. Without them it
-        // would have waited 10 s and landed with fewer.
-        assert!(
-            directory.lease_claims() >= 4,
-            "{}",
-            directory.lease_claims()
-        );
-    }
-
-    #[test]
-    fn a_seed_lets_go_of_the_writer_lease_once_it_is_done() {
-        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
-        let made = drives::init(&directory, &keys, "Drive").unwrap();
-
-        seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"one")]),
-        )
-        .unwrap();
-
-        assert_eq!(directory.lease_holder(&made.drive.drive.id), None);
-    }
-
-    /// The Coordinator as a seed sees it when another Commit moves the Head to `winner` right
-    /// after the seed claims the Writer Lease.
+    /// The Coordinator as a seed sees it when another Mac Commits to the Drive while the seed
+    /// runs: right before the seed's first Head move, another writer saves `theirs.txt`.
     struct RacedDirectory<'a> {
         inner: &'a FakeDirectory,
-        winner: Head,
+        store: &'a FakeStorage,
+        keys: &'a MasterKeys,
+        raced: AtomicBool,
     }
 
     impl DriveDirectory for RacedDirectory<'_> {
@@ -652,35 +469,30 @@ mod tests {
             self.inner.create(drive)
         }
 
+        fn head(&self, drive_id: &[u8; 32]) -> anyhow::Result<Option<Head>> {
+            self.inner.head(drive_id)
+        }
+
         fn move_head(
             &self,
             drive_id: &[u8; 32],
-            holder: &LeaseHolder,
             expected: Option<Head>,
             head: Head,
         ) -> anyhow::Result<()> {
-            self.inner.move_head(drive_id, holder, expected, head)
-        }
-
-        fn claim_lease(
-            &self,
-            drive_id: &[u8; 32],
-            holder: &LeaseHolder,
-            take_over: bool,
-        ) -> anyhow::Result<LeaseClaim> {
-            let claim = self.inner.claim_lease(drive_id, holder, take_over)?;
-            self.inner
-                .move_behind_the_clients_back(drive_id, self.winner);
-            Ok(claim)
-        }
-
-        fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> anyhow::Result<()> {
-            self.inner.release_lease(drive_id, holder)
+            if !self.raced.swap(true, Ordering::SeqCst) {
+                let other = drives::open(self.inner, self.keys, "Drive")?;
+                let mut saved = SourceDir::new();
+                saved.insert_file("a.txt", b"one".to_vec());
+                saved.insert_file("theirs.txt", b"saved on another Mac".to_vec());
+                let theirs = slashfs_core::seed(self.store, &other.drive, &saved, other.head)?;
+                self.inner.move_head(drive_id, other.head, theirs)?;
+            }
+            self.inner.move_head(drive_id, expected, head)
         }
     }
 
     #[test]
-    fn a_seed_that_another_commit_beat_to_the_head_is_refused_and_leaves_the_winner() {
+    fn a_seed_while_another_mac_writes_to_the_drive_merges_with_what_it_saved() {
         let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
         drives::init(&directory, &keys, "Drive").unwrap();
         seed_into(
@@ -691,32 +503,31 @@ mod tests {
             &folder(&[("a.txt", b"one")]),
         )
         .unwrap();
-        let winner = Head {
-            root: Location {
-                tx_seq: TxSeq(999),
-                offset: 0,
-                length: 120,
-            },
-        };
         let raced = RacedDirectory {
             inner: &directory,
-            winner,
+            store: &store,
+            keys: &keys,
+            raced: AtomicBool::new(false),
         };
 
-        let err = seed_into(
+        let head = seed_into(
             &store,
             &raced,
             &keys,
             "Drive",
             &folder(&[("a.txt", b"two")]),
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(
-            format!("{err:#}").contains("another Commit moved its Head"),
-            "{err:#}"
-        );
         let opened = drives::open(&directory, &keys, "Drive").unwrap();
-        assert_eq!(opened.head, Some(winner));
+        assert_eq!(opened.head, Some(head));
+        assert_eq!(
+            slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            slashfs_core::cat(&store, &opened.drive, head, "theirs.txt").unwrap(),
+            b"saved on another Mac"
+        );
     }
 }

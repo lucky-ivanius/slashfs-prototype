@@ -2,9 +2,7 @@
 //!
 //! Each [`SecretKind`] is its own Keychain service. The sign-in session is kept under
 //! `com.slashfs.session`, one item per Clerk app, the Master Key under
-//! `com.slashfs.master-key`, one item per account, and a kept Writer Lease holder ID under
-//! `com.slashfs.lease-holder`, one item per Drive. The CLI's own mounts claim the lease with
-//! a new holder each time, so it keeps none of those. The macOS app keeps its own secrets in
+//! `com.slashfs.master-key`, one item per account. The macOS app keeps its own secrets in
 //! the data protection keychain, so the two never share a sign-in or prompt for each other
 //! (ADR-0013).
 
@@ -21,7 +19,7 @@ use slashfs_client::{SecretKind, SecretStore};
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 /// How many deletions [`SecretStore::delete_all`] makes at most. Each deletes at least one
-/// item, and the Keychain keeps one holder ID per Drive, at most 100 (SPEC §4.2).
+/// item, and the Keychain keeps one Master Key per account.
 const DELETE_ALL_TRIES: usize = 1000;
 
 /// The macOS legacy Keychain.
@@ -39,7 +37,6 @@ impl Keychain {
         match kind {
             SecretKind::Session => "com.slashfs.session",
             SecretKind::MasterKey => "com.slashfs.master-key",
-            SecretKind::LeaseHolder => "com.slashfs.lease-holder",
         }
     }
 
@@ -48,7 +45,6 @@ impl Keychain {
         match kind {
             SecretKind::Session => "the sign-in session",
             SecretKind::MasterKey => "the Master Key",
-            SecretKind::LeaseHolder => "the Writer Lease holder ID",
         }
     }
 }

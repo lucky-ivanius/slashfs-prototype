@@ -10,15 +10,13 @@ use std::time::{Duration, Instant};
 use slashfs_client::drives::{self, DriveDirectory, NamedDrive};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{
-    AlreadyMounted, MountEnv, MountOptions, MountPhase, MountReport, MountState, Mounts,
-    NotReadOnly, ReadOnlyReason, TakeOverState, Timings,
+    AlreadyMounted, MountEnv, MountOptions, MountPhase, MountReport, MountState, Mounts, Timings,
 };
 use slashfs_client::records::{RecordStore, take_lost_pending};
 use slashfs_client::testing::{
     FakeDirectory, FakeMemoryPressure, FakeMounts, MemoryRecords, MemorySecrets,
 };
 use slashfs_core::CommitConfig;
-use slashfs_core::lease::LeaseConfig;
 use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::storage::{Storage, TxSeq};
 use slashfs_core::view::ReaderConfig;
@@ -33,10 +31,6 @@ fn quick() -> Timings {
         drain_note: Duration::from_secs(60),
         linger: Duration::from_millis(30),
         memory_poll: Duration::from_millis(50),
-        lease: LeaseConfig {
-            renew_every: Duration::from_millis(20),
-            poll: Duration::from_millis(10),
-        },
         commit: CommitConfig {
             idle: Duration::from_millis(50),
             retry: Duration::from_millis(10),
@@ -150,15 +144,6 @@ impl Mac {
         )
     }
 
-    fn take_over(&self, drive: &NamedDrive) -> anyhow::Result<()> {
-        self.mounts.take_over(
-            Arc::clone(&self.net),
-            Arc::clone(&self.directory) as Arc<dyn DriveDirectory>,
-            drive.clone(),
-            MountOptions::new(self.mountpoint(drive)),
-        )
-    }
-
     fn state(&self, drive: &NamedDrive) -> Option<MountState> {
         self.report(drive)
             .filter(|r| r.phase == MountPhase::Serving)
@@ -207,7 +192,7 @@ fn several_drives_mount_at_once_and_unmount_one_at_a_time() {
     });
     let report = mac.report(&work).unwrap();
     assert_eq!(report.mountpoint, mac.mountpoint(&work));
-    assert_eq!(report.status.state, MountState::Writable);
+    assert_eq!(report.status.state, MountState::Mounted);
     assert_eq!(report.failure, None);
 
     mac.mounts.unmount(&work.drive.id, false).unwrap();
@@ -217,26 +202,45 @@ fn several_drives_mount_at_once_and_unmount_one_at_a_time() {
 
     assert_eq!(mac.report(&work).unwrap().failure, None);
     assert_eq!(mac.phase(&photos), Some(MountPhase::Serving));
-    assert_eq!(mac.table.read_only(&mac.mountpoint(&work)), None);
+    assert!(!mac.table.is_mounted(&mac.mountpoint(&work)));
     mac.mounts.unmount_all(false);
 }
 
 #[test]
-fn a_drive_another_mac_writes_to_reports_read_only() {
+fn a_drive_another_mac_has_mounted_mounts_here_too_and_both_upload_what_they_save() {
     let mac = Mac::new();
+    let other = mac.another();
     let work = mac.make("Work");
-    mac.directory.lease_to_another_device(&work.drive.id);
+    for m in [&mac, &other] {
+        m.mount(&work).unwrap();
+        eventually("Work is mounted", || {
+            m.phase(&work) == Some(MountPhase::Serving)
+        });
+        assert_eq!(m.state(&work), Some(MountState::Mounted));
+    }
 
-    mac.mount(&work).unwrap();
-    eventually("Work is mounted", || {
-        mac.phase(&work) == Some(MountPhase::Serving)
-    });
-
-    assert_eq!(
-        mac.report(&work).unwrap().status.state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
+    mac.table
+        .save(&mac.mountpoint(&work), "here.txt", b"saved here")
+        .unwrap();
+    other
+        .table
+        .save(&other.mountpoint(&work), "there.txt", b"saved there")
+        .unwrap();
     mac.mounts.unmount_all(false);
+    other.mounts.unmount_all(false);
+
+    for m in [&mac, &other] {
+        assert_eq!(m.report(&work).unwrap().failure, None);
+    }
+    let third = mac.another();
+    third.mount(&work).unwrap();
+    eventually("Work is mounted", || {
+        third.phase(&work) == Some(MountPhase::Serving)
+    });
+    let at = third.mountpoint(&work);
+    assert_eq!(third.table.read(&at, "here.txt").unwrap(), b"saved here");
+    assert_eq!(third.table.read(&at, "there.txt").unwrap(), b"saved there");
+    third.mounts.unmount_all(false);
 }
 
 #[test]
@@ -324,7 +328,7 @@ fn unmounting_every_drive_waits_until_what_was_saved_on_each_is_uploaded() {
         let report = mac.report(drive).unwrap();
         assert_eq!(report.phase, MountPhase::Done);
         assert!(!report.status.busy());
-        assert_eq!(mac.table.read_only(&mac.mountpoint(drive)), None);
+        assert!(!mac.table.is_mounted(&mac.mountpoint(drive)));
     }
 }
 
@@ -363,7 +367,6 @@ fn discarding_ends_unmounting_every_drive_without_uploading_what_was_left() {
         report.failure
     );
     assert_eq!(mac.head(&work), None, "nothing was uploaded");
-    assert_eq!(mac.directory.lease_holder(&work.drive.id), None);
 }
 
 #[test]
@@ -458,134 +461,4 @@ fn the_watch_hears_a_save_and_then_its_upload() {
     );
     drop(heard);
     mac.mounts.unmount_all(false);
-}
-
-#[test]
-fn making_a_read_only_drive_writable_waits_for_the_other_mac_to_upload_then_writes_from_its_head() {
-    let writing = Mac::new();
-    let taking = writing.another();
-    let work = writing.make("Work");
-    writing.mount(&work).unwrap();
-    eventually("the first Mac writes", || {
-        writing.state(&work) == Some(MountState::Writable)
-    });
-    taking.mount(&work).unwrap();
-    eventually("the second Mac reads", || {
-        taking.state(&work) == Some(MountState::ReadOnly(ReadOnlyReason::HeldElsewhere))
-    });
-    writing
-        .table
-        .save(&writing.mountpoint(&work), "a.txt", b"hello")
-        .unwrap();
-
-    taking.take_over(&work).unwrap();
-    eventually("the second Mac writes", || {
-        taking.state(&work) == Some(MountState::Writable)
-    });
-
-    // The first Mac uploaded what it had saved before it let go, and reads from now on.
-    let handed = writing.report(&work).unwrap().status;
-    assert_eq!(
-        handed.state,
-        MountState::ReadOnly(ReadOnlyReason::HeldElsewhere)
-    );
-    assert!(!handed.busy());
-    assert!(handed.last_commit.is_some(), "a.txt was uploaded");
-    assert_eq!(taking.report(&work).unwrap().take_over, None);
-    // The second Mac starts from that Head: its own upload lands on top of it.
-    let handed_head = taking.head(&work);
-    taking
-        .table
-        .save(&taking.mountpoint(&work), "b.txt", b"mine")
-        .unwrap();
-    eventually("the second Mac's save is uploaded", || {
-        taking.head(&work) != handed_head
-            && taking
-                .report(&work)
-                .is_some_and(|r| r.status.last_commit.is_some() && !r.status.busy())
-    });
-    assert!(!taking.report(&work).unwrap().status.blocked);
-    taking.mounts.unmount_all(false);
-    writing.mounts.unmount_all(false);
-}
-
-#[test]
-fn a_cancelled_take_over_leaves_the_drive_mounted_read_only() {
-    let mac = Mac::new();
-    let work = mac.make("Work");
-    mac.directory.lease_to_another_device(&work.drive.id);
-    let writer = mac.directory.lease_holder(&work.drive.id);
-    mac.mount(&work).unwrap();
-    eventually("Work is mounted", || {
-        mac.state(&work) == Some(MountState::ReadOnly(ReadOnlyReason::HeldElsewhere))
-    });
-
-    mac.take_over(&work).unwrap();
-    assert_eq!(
-        mac.report(&work).unwrap().take_over,
-        Some(TakeOverState::Waiting)
-    );
-    // The read-only mount keeps serving while the take-over waits.
-    assert_eq!(mac.table.read_only(&mac.mountpoint(&work)), Some(true));
-    let claims = mac.directory.lease_claims();
-    eventually("the take-over asks again", || {
-        mac.directory.lease_claims() > claims + 1
-    });
-    mac.mounts.cancel_take_over(&work.drive.id);
-
-    assert_eq!(mac.report(&work).unwrap().take_over, None);
-    // It stops asking within one poll (10 ms here).
-    std::thread::sleep(Duration::from_millis(50));
-    let claims = mac.directory.lease_claims();
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(mac.directory.lease_claims(), claims);
-    assert_eq!(
-        mac.state(&work),
-        Some(MountState::ReadOnly(ReadOnlyReason::HeldElsewhere))
-    );
-    assert_eq!(mac.directory.lease_holder(&work.drive.id), writer);
-    mac.mounts.unmount_all(false);
-}
-
-#[test]
-fn only_a_drive_mounted_read_only_can_be_made_writable() {
-    let mac = Mac::new();
-    let (work, photos) = (mac.make("Work"), mac.make("Photos"));
-    mac.mount(&work).unwrap();
-    eventually("Work is mounted", || {
-        mac.state(&work) == Some(MountState::Writable)
-    });
-
-    for drive in [&work, &photos] {
-        let refused = mac.take_over(drive).unwrap_err();
-        assert!(
-            refused.downcast_ref::<NotReadOnly>().is_some(),
-            "{refused:#}"
-        );
-    }
-    assert_eq!(mac.report(&work).unwrap().take_over, None);
-    mac.mounts.unmount_all(false);
-}
-
-#[test]
-fn unmounting_a_drive_stops_its_take_over_and_nothing_mounts_again() {
-    let mac = Mac::new();
-    let work = mac.make("Work");
-    mac.directory.lease_to_another_device(&work.drive.id);
-    let writer = mac.directory.lease_holder(&work.drive.id);
-    mac.mount(&work).unwrap();
-    eventually("Work is mounted", || mac.state(&work).is_some());
-    mac.take_over(&work).unwrap();
-
-    mac.mounts.unmount_all(false);
-
-    // The take-over's thread is over too: it asks no more.
-    let claims = mac.directory.lease_claims();
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(mac.directory.lease_claims(), claims);
-    let report = mac.report(&work).unwrap();
-    assert_eq!(report.phase, MountPhase::Done);
-    assert_eq!(report.take_over, None);
-    assert_eq!(mac.table.read_only(&mac.mountpoint(&work)), None);
-    assert_eq!(mac.directory.lease_holder(&work.drive.id), writer);
 }

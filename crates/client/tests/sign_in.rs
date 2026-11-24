@@ -9,11 +9,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mockito::Matcher;
 use sha2::{Digest, Sha256};
-use slashfs_client::holder::kept_holder;
+use slashfs_client::SecretStore;
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::sign_in::{self, Account, ClerkApp, Session, SignIn, SignInError};
 use slashfs_client::testing::MemorySecrets;
-use slashfs_client::{SecretKind, SecretStore};
 use slashfs_core::crypto::MasterKey;
 
 fn app(clerk: &mockito::Server) -> ClerkApp {
@@ -244,9 +243,8 @@ fn a_session_is_kept_apart_for_each_clerk_app() {
     assert!(err.to_string().contains("slashfs login"), "{err}");
 }
 
-/// A store signed in to `app`, with a Master Key for `user_1` and a kept Writer Lease
-/// holder ID for each of two Drives, as a Mac that has mounted them keeps.
-fn signed_in_with_a_master_key_and_holders(app: &ClerkApp) -> (Arc<MemorySecrets>, MasterKey) {
+/// A store signed in to `app`, with a Master Key for `user_1`.
+fn signed_in_with_a_master_key(app: &ClerkApp) -> (Arc<MemorySecrets>, MasterKey) {
     let secrets = Arc::new(MemorySecrets::default());
     secrets.sign_in(
         app,
@@ -260,32 +258,18 @@ fn signed_in_with_a_master_key_and_holders(app: &ClerkApp) -> (Arc<MemorySecrets
     let keys = MasterKeys::for_app(app, Arc::clone(&secrets) as Arc<dyn SecretStore>);
     let key = MasterKey::generate();
     keys.save("user_1", &key).unwrap();
-    for drive_id in [[1u8; 32], [2u8; 32]] {
-        kept_holder(secrets.as_ref(), &drive_id).unwrap();
-    }
     (secrets, key)
 }
 
-/// The holder ID `secrets` keeps for Drive `drive_id`, read without making one.
-fn kept_holder_id(secrets: &MemorySecrets, drive_id: &[u8; 32]) -> Option<Vec<u8>> {
-    let account: String = drive_id.iter().map(|b| format!("{b:02x}")).collect();
-    secrets.load(SecretKind::LeaseHolder, &account).unwrap()
-}
-
 #[test]
-fn signing_out_deletes_the_session_and_the_holder_ids_and_keeps_the_master_key() {
+fn signing_out_deletes_the_session_and_keeps_the_master_key() {
     let clerk = mockito::Server::new();
     let app = app(&clerk);
-    let (secrets, key) = signed_in_with_a_master_key_and_holders(&app);
-    let holder = kept_holder(secrets.as_ref(), &[1u8; 32]).unwrap();
+    let (secrets, key) = signed_in_with_a_master_key(&app);
 
     sign_in::sign_out(&app, secrets.as_ref()).unwrap();
 
     assert_eq!(secrets.session(&app), None);
-    for drive_id in [[1u8; 32], [2u8; 32]] {
-        assert_eq!(kept_holder_id(&secrets, &drive_id), None);
-    }
-    assert_ne!(kept_holder(secrets.as_ref(), &[1u8; 32]).unwrap(), holder);
     let keys = MasterKeys::for_app(&app, Arc::clone(&secrets) as Arc<dyn SecretStore>);
     let kept = keys.load("user_1").unwrap().expect("the Master Key stays");
     assert_eq!(kept.to_bytes(), key.to_bytes());
@@ -302,7 +286,7 @@ fn signing_out_when_signed_out_does_nothing() {
 fn removing_this_device_signs_out_and_deletes_the_master_key_too() {
     let clerk = mockito::Server::new();
     let app = app(&clerk);
-    let (secrets, _) = signed_in_with_a_master_key_and_holders(&app);
+    let (secrets, _) = signed_in_with_a_master_key(&app);
 
     sign_in::remove_device(&app, secrets.as_ref()).unwrap();
 
@@ -312,7 +296,6 @@ fn removing_this_device_signs_out_and_deletes_the_master_key_too() {
         keys.load("user_1").unwrap().is_none(),
         "the Master Key is gone"
     );
-    assert_eq!(kept_holder_id(&secrets, &[1u8; 32]), None);
 }
 
 #[test]

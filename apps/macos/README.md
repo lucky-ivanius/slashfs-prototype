@@ -103,9 +103,8 @@ wait until each has uploaded what it had left. If anything is left, a window lis
 with what it has left to upload and closes by itself once nothing is; meanwhile the menu says
 "Quitting once everything is uploaded…" (or signing out, or removing this Mac) and reopens
 the window. "Quit Anyway…" ("Sign Out Anyway…", "Remove Anyway…") warns what is lost, then
-gives up on it, and goes on within 2 seconds even if the Writer Leases can't be let go of,
-as offline, since they expire by themselves. Sign Out then deletes the session and the Writer Lease holder IDs and keeps
-the Master Key, so signing back in on this Mac needs no Recovery Phrase. "Remove This Mac…"
+gives up on it, and goes on within 2 seconds even if the Client hasn't finished unmounting
+the Drives, as offline. Sign Out then deletes the session and keeps the Master Key, so signing back in on this Mac needs no Recovery Phrase. "Remove This Mac…"
 first warns that the Recovery Phrase is needed to come back, then deletes the Master Key too,
 and forgets the toggles and any setup progress. Quitting while Sign Out waits quits once
 signed out.
@@ -130,9 +129,8 @@ crash. If System Settings › Login Items has the app turned off, Settings says 
 it there.
 
 At every start the app first force-unmounts Drives a crash left on a dead server, whose
-calls would hang, then mounts the toggled Drives. Each mount claims its Writer Lease with
-the holder ID the app keeps for the Drive in its Keychain group (ADR-0012), so a restart
-after a crash gets the lease back and mounts writable.
+calls would hang, then mounts the toggled Drives again. Several Macs can write to one Drive
+at once (ADR-0014), so a Drive another Mac also has mounted mounts here as usual.
 
 While anything is not yet uploaded, the app shows a Dock icon, since loginwindow asks a menu
 bar-only app to quit too late to stop a logout. At logout, restart and shut down, loginwindow

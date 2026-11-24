@@ -25,8 +25,8 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = MenuModel.forThisBuild()
 
-    /// How long past the upload deadline the app waits for the Drives to let go of their
-    /// Writer Leases before it exits anyway. launchd kills it 50 s after a SIGTERM.
+    /// How long past the upload deadline the app gives the Client to finish unmounting the
+    /// Drives before it exits anyway. launchd kills it 50 s after a SIGTERM.
     private static let exitGrace = Duration.seconds(3)
 
     private var sigterm: DispatchSourceSignal?
@@ -119,10 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     /// Exits 0 once `budget` and the grace after it have passed from now, replacing an earlier
-    /// exit, if the app hasn't quit by then. Letting go of the Writer Leases waits for a
-    /// Coordinator that may not answer; the leases expire by themselves. Off the main queue,
-    /// so a busy main thread can't hold it up, and `_exit`, so no exit handler races the
-    /// Client's threads: it must be 0.
+    /// exit, if the app hasn't quit by then, so the Client gets that long to finish
+    /// unmounting the Drives. Off the main queue, so a busy main thread can't hold it up, and
+    /// `_exit`, so no exit handler races the Client's threads: it must be 0.
     private func exitOnceOverdue(after budget: Duration) {
         overdueExit?.cancel()
         let exit = DispatchWorkItem { _exit(0) }

@@ -15,8 +15,8 @@
  *   Workspaces.
  * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in.
  * - `/v1/workspaces`: lists the caller's Workspaces, and sets up their personal one.
- * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
- *   Heads, and claims, renews and releases their Writer Leases.
+ * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, and moves their
+ *   Heads by compare-and-swap.
  *
  * Every route but `/health` needs a Clerk sign-in token.
  *

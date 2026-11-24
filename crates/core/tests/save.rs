@@ -437,30 +437,6 @@ fn draining_commits_at_once_instead_of_waiting_for_idle() {
 }
 
 #[test]
-fn a_head_moved_by_another_writer_stops_commits_and_keeps_the_changes_pending() {
-    let m = mount_new(quick());
-    *m.heads.head.lock().unwrap() = Some(Head {
-        root: slashfs_core::manifest::Location {
-            tx_seq: TxSeq(999),
-            offset: 0,
-            length: 100,
-        },
-    });
-
-    m.save(ROOT, "a.txt", b"a");
-
-    assert!(eventually(Duration::from_secs(5), || m
-        .view
-        .status()
-        .blocked));
-    assert!(!m.view.wait_until_committed(Duration::from_millis(300)));
-    let status = m.view.status();
-    assert!(status.pending);
-    assert_eq!(status.pending_bytes, 1);
-    assert!(status.last_error.unwrap().contains("Head moved"));
-}
-
-#[test]
 fn a_safe_save_through_a_temporary_file_and_a_rename_survives_a_remount() {
     let m = mount_new(quick());
     m.save(ROOT, "letter.txt", b"first draft");
@@ -921,27 +897,26 @@ fn a_full_buffer_while_offline_pauses_the_write_and_it_resumes_when_the_network_
 }
 
 #[test]
-fn a_write_waiting_on_a_full_buffer_fails_once_another_writer_has_moved_the_head() {
+fn a_write_waiting_on_a_full_buffer_goes_through_once_its_commit_merges_with_another_writers() {
     let m = mount_capped(MIB as u64);
-    *m.heads.head.lock().unwrap() = Some(Head {
-        root: slashfs_core::manifest::Location {
-            tx_seq: TxSeq(999),
-            offset: 0,
-            length: 100,
-        },
-    });
+    let other = mount(
+        Arc::clone(&m.store),
+        Arc::clone(&m.heads),
+        m.drive.clone(),
+        quick(),
+    );
+    other.save(ROOT, "other.txt", b"from another writer");
+    assert!(other.view.wait_until_committed(Duration::from_secs(10)));
     let id = m.view.create_file(ROOT, "big.bin", false).unwrap().id;
     let piece = bytes(5, 256 * KIB);
-    for i in 0..4 {
+    for i in 0..5 {
         m.view.write(id, (i * 256 * KIB) as u64, &piece).unwrap();
     }
 
-    let err = m
-        .view
-        .write(id, (4 * 256 * KIB) as u64, &piece)
-        .expect_err("no Commit can ever make room");
-
-    assert!(matches!(err, Error::WritesStopped), "{err:?}");
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    let m = m.remount();
+    assert_eq!(m.names(ROOT), ["big.bin", "other.txt"]);
+    assert_eq!(m.contents("big.bin").len(), 5 * 256 * KIB);
 }
 
 #[test]

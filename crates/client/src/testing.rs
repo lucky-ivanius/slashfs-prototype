@@ -5,13 +5,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord};
-use slashfs_core::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
 use slashfs_core::view::{DriveView, ROOT};
 use slashfs_core::{Head, Storage};
 
@@ -92,25 +90,14 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// A Drive's Writer Lease, as the Coordinator keeps it.
-#[derive(Clone, Copy, Debug)]
-struct FakeLease {
-    holder: LeaseHolder,
-    /// The device waiting to take it over.
-    take_over: Option<LeaseHolder>,
-}
-
 /// One account's public key, personal Workspace and Drives, kept the way the Coordinator
-/// keeps them. Writer Leases never expire here.
+/// keeps them.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
     account_key: Mutex<Option<[u8; 32]>>,
     workspaces: Mutex<Vec<WorkspaceRecord>>,
     drives: Mutex<Vec<DriveRecord>>,
-    leases: Mutex<HashMap<[u8; 32], FakeLease>>,
-    /// How many claims of a Writer Lease there have been, renewals included.
-    claims: AtomicUsize,
     /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
 }
@@ -131,8 +118,6 @@ impl FakeDirectory {
             account_key: Mutex::default(),
             workspaces: Mutex::default(),
             drives: Mutex::default(),
-            leases: Mutex::default(),
-            claims: AtomicUsize::new(0),
             failing_creates: Mutex::new(0),
         }
     }
@@ -161,29 +146,7 @@ impl FakeDirectory {
         lock(&self.drives).push(record);
     }
 
-    /// Who holds a Drive's Writer Lease.
-    #[must_use]
-    pub fn lease_holder(&self, drive_id: &[u8; 32]) -> Option<LeaseHolder> {
-        lock(&self.leases).get(drive_id).map(|l| l.holder)
-    }
-
-    /// How many claims of a Writer Lease there have been, renewals included.
-    #[must_use]
-    pub fn lease_claims(&self) -> usize {
-        self.claims.load(Ordering::SeqCst)
-    }
-
-    /// Gives a Drive's Writer Lease to another device, as a mount on another Mac would
-    /// take it.
-    pub fn lease_to_another_device(&self, drive_id: &[u8; 32]) {
-        let lease = FakeLease {
-            holder: LeaseHolder::generate(),
-            take_over: None,
-        };
-        lock(&self.leases).insert(*drive_id, lease);
-    }
-
-    /// Moves a Drive's Head as another Commit would, whoever holds the Writer Lease.
+    /// Moves a Drive's Head as another writer's Commit would.
     ///
     /// # Panics
     ///
@@ -270,23 +233,21 @@ impl DriveDirectory for FakeDirectory {
         Ok(())
     }
 
-    fn move_head(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        expected: Option<Head>,
-        head: Head,
-    ) -> Result<()> {
+    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
+        Ok(self
+            .drives()
+            .into_iter()
+            .find(|d| d.drive_id == *drive_id)
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?
+            .head)
+    }
+
+    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
         let mut drives = lock(&self.drives);
         let drive = drives
             .iter_mut()
             .find(|d| d.drive_id == *drive_id)
             .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
-        if self.lease_holder(drive_id) != Some(*holder) {
-            return Err(
-                CoordinatorError::NotLeaseHolder("not the Writer Lease holder".into()).into(),
-            );
-        }
         if drive.head != expected {
             return Err(CoordinatorError::HeadMoved {
                 current: drive.head,
@@ -294,67 +255,6 @@ impl DriveDirectory for FakeDirectory {
             .into());
         }
         drive.head = Some(head);
-        Ok(())
-    }
-
-    fn claim_lease(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        take_over: bool,
-    ) -> Result<LeaseClaim> {
-        let head = self
-            .drives()
-            .into_iter()
-            .find(|d| d.drive_id == *drive_id)
-            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?
-            .head;
-        self.claims.fetch_add(1, Ordering::SeqCst);
-        // Leases never expire here, so the holder always has the full time left.
-        let expires_in = Duration::from_secs(120);
-        let mut leases = lock(&self.leases);
-        let status = match leases.get_mut(drive_id) {
-            Some(lease) if lease.holder != *holder => {
-                if take_over {
-                    lease.take_over = Some(*holder);
-                    LeaseStatus::Waiting { expires_in }
-                } else {
-                    LeaseStatus::Elsewhere { expires_in }
-                }
-            }
-            Some(lease) => LeaseStatus::Held {
-                hand_over: lease.take_over.is_some(),
-            },
-            None => {
-                let lease = FakeLease {
-                    holder: *holder,
-                    take_over: None,
-                };
-                leases.insert(*drive_id, lease);
-                LeaseStatus::Held { hand_over: false }
-            }
-        };
-        Ok(LeaseClaim { status, head })
-    }
-
-    fn release_lease(&self, drive_id: &[u8; 32], holder: &LeaseHolder) -> Result<()> {
-        let mut leases = lock(&self.leases);
-        if let Some(&lease) = leases.get(drive_id)
-            && lease.holder == *holder
-        {
-            match lease.take_over {
-                Some(next) => {
-                    let handed = FakeLease {
-                        holder: next,
-                        take_over: None,
-                    };
-                    leases.insert(*drive_id, handed);
-                }
-                None => {
-                    leases.remove(drive_id);
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -415,7 +315,6 @@ type Reader = Arc<dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync>;
 /// One mount the fake mount table lists.
 struct FakeMount {
     tag: String,
-    read_only: bool,
     /// How apps save into it, while a server serves it. `None` for a mount left by a
     /// server that stopped.
     saver: Option<Saver>,
@@ -447,8 +346,7 @@ impl FakeMounts {
     ///
     /// # Errors
     ///
-    /// Returns an error if nothing serves a Drive there, or the Drive refuses the save, as
-    /// a read-only one does.
+    /// Returns an error if nothing serves a Drive there, or the Drive refuses the save.
     pub fn save(&self, mountpoint: &Path, name: &str, content: &[u8]) -> Result<()> {
         let saver = lock(&self.mounts)
             .get(&canonical(mountpoint))
@@ -471,12 +369,10 @@ impl FakeMounts {
         reader(name)
     }
 
-    /// Whether a Drive is mounted at `mountpoint`, and if so whether it is read-only.
+    /// Whether a Drive is mounted at `mountpoint`.
     #[must_use]
-    pub fn read_only(&self, mountpoint: &Path) -> Option<bool> {
-        lock(&self.mounts)
-            .get(&canonical(mountpoint))
-            .map(|m| m.read_only)
+    pub fn is_mounted(&self, mountpoint: &Path) -> bool {
+        lock(&self.mounts).contains_key(&canonical(mountpoint))
     }
 
     /// Unmounts the Drive at `mountpoint` from outside slashfs, as Eject in Finder does.
@@ -489,7 +385,6 @@ impl FakeMounts {
     pub fn leave_dead_mount(&self, mountpoint: &Path, tag: &str) {
         let mount = FakeMount {
             tag: tag.to_string(),
-            read_only: false,
             saver: None,
             reader: None,
         };
@@ -553,7 +448,6 @@ impl MountAdapter for Arc<FakeMounts> {
         view: Arc<DriveView<S>>,
         tag: &str,
         mountpoint: &Path,
-        read_only: bool,
     ) -> Result<FakeServed> {
         let reader: Reader = {
             let view = Arc::clone(&view);
@@ -572,7 +466,6 @@ impl MountAdapter for Arc<FakeMounts> {
         let mountpoint = canonical(mountpoint);
         let mount = FakeMount {
             tag: tag.to_string(),
-            read_only,
             saver: Some(saver),
             reader: Some(reader),
         };

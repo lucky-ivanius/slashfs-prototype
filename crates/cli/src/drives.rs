@@ -6,10 +6,8 @@ use anyhow::{Context, Result};
 use slashfs_client::Network;
 use slashfs_client::keys::MasterKeys;
 use slashfs_core::Head;
-use slashfs_core::lease::LEASE_EXPIRY;
 
 use crate::keychain::Keychain;
-use crate::status::human_duration;
 
 pub use slashfs_client::drives::{
     CoordinatorDirectory, DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, check_name, init, open,
@@ -36,16 +34,6 @@ pub fn open_signed_in(network: Network, name: &str) -> Result<NamedDrive> {
     check_name(name)?;
     let (directory, keys) = signed_in(network)?;
     open(&directory, &keys, name)
-}
-
-/// Tells the user that the Writer Lease of Drive `name` could not be let go, so another Mac
-/// waits until it expires.
-pub fn warn_lease_kept(name: &str, err: &anyhow::Error) {
-    eprintln!(
-        "slashfs: could not let go of the Writer Lease of Drive {name:?} ({err:#}); another \
-         Mac can write to it within {}",
-        human_duration(LEASE_EXPIRY)
-    );
 }
 
 /// The Head of a Drive that has something in it.

@@ -12,13 +12,12 @@
 //! account's X25519 public key. [`CoordinatorClient::list_workspaces`] reads the user's
 //! Workspaces, each with its Workspace Key as the Coordinator keeps it, and
 //! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. A Drive's
-//! state is its Drive Key wrapped under its Workspace Key, its Head, and its Writer Lease
-//! (SPEC §5.6). [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,
-//! [`CoordinatorClient::create_drive`] makes one, and [`CoordinatorClient::move_head`] moves a
-//! Head by compare-and-swap, for the device holding the Writer Lease.
-//! [`CoordinatorClient::claim_lease`] claims, renews or asks to take over the lease, and
-//! [`CoordinatorClient::release_lease`] lets it go. Only the Members of a Drive's Workspace
-//! can see or change it.
+//! state is its Drive Key wrapped under its Workspace Key, and its Head.
+//! [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,
+//! [`CoordinatorClient::get_drive`] reads one, [`CoordinatorClient::create_drive`] makes one,
+//! and [`CoordinatorClient::move_head`] moves a Head by compare-and-swap. Several writers may
+//! move one Drive's Head; the one whose swap loses merges and tries again (SPEC §5.6). Only
+//! the Members of a Drive's Workspace can see or change it.
 //!
 //! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
 //! token. The client asks an [`AccessToken`] for it before each call, so a client that
@@ -33,7 +32,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Head;
-use crate::lease::{LeaseClaim, LeaseHolder, LeaseStatus};
 use crate::manifest::Location;
 use crate::storage::TxSeq;
 
@@ -173,11 +171,6 @@ pub enum CoordinatorError {
         /// Where the Head is now.
         current: Option<Head>,
     },
-
-    /// The device asking to move the Head does not hold the Drive's Writer Lease, so the
-    /// Head was not moved.
-    #[error("{0}")]
-    NotLeaseHolder(String),
 
     /// The Coordinator refused or failed the call for another reason.
     #[error("the Coordinator refused the call (HTTP {status}): {message}")]
@@ -403,79 +396,41 @@ impl CoordinatorClient {
         Ok(())
     }
 
+    /// One Drive of the user's Workspaces, with its Head now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::DriveNotFound`] if the user reaches no such Drive, or
+    /// another [`CoordinatorError`] if the call fails or its answer is malformed.
+    pub async fn get_drive(&self, drive_id: &[u8; 32]) -> Result<DriveRecord, CoordinatorError> {
+        let path = format!("/v1/drives/{}", hex_bytes(drive_id));
+        let drive: DriveBody = self
+            .call(Method::GET, &path, None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        drive.parse()
+    }
+
     /// Moves the Drive's Head to `head`, if it is still `expected`, the Head the Commit
-    /// started from (`None` before the Drive's first Commit), and `holder` holds the
-    /// Writer Lease.
+    /// started from (`None` before the Drive's first Commit).
     ///
     /// # Errors
     ///
     /// Returns [`CoordinatorError::HeadMoved`], with the current Head, if the Head moved in
-    /// the meantime; [`CoordinatorError::NotLeaseHolder`] if `holder` does not hold the Writer
-    /// Lease; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or another
-    /// [`CoordinatorError`] if the call fails.
+    /// the meantime; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or
+    /// another [`CoordinatorError`] if the call fails.
     pub async fn move_head(
         &self,
         drive_id: &[u8; 32],
-        holder: &LeaseHolder,
         expected: Option<Head>,
         head: Head,
     ) -> Result<(), CoordinatorError> {
         let body = MoveHead {
-            holder: hex_bytes(holder.as_bytes()),
             expected: expected.map(HeadBody::from),
             head: HeadBody::from(head),
         };
         let path = format!("/v1/drives/{}/head", hex_bytes(drive_id));
         let _: MovedHead = self
             .call(Method::PUT, &path, Some(&body), DRIVE_TIMEOUT)
-            .await?;
-        Ok(())
-    }
-
-    /// Claims the Drive's Writer Lease for `holder`, or renews it if `holder` holds it
-    /// already (SPEC §5.6). With `take_over`, asks the device that holds it to hand it
-    /// over. Returns who holds it, and the Head at that moment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::DriveNotFound`] if the user owns no such Drive, or another
-    /// [`CoordinatorError`] if the call fails.
-    pub async fn claim_lease(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-        take_over: bool,
-    ) -> Result<LeaseClaim, CoordinatorError> {
-        let body = ClaimLease {
-            holder: hex_bytes(holder.as_bytes()),
-            take_over,
-        };
-        let path = format!("/v1/drives/{}/lease", hex_bytes(drive_id));
-        let claim: LeaseBody = self
-            .call(Method::PUT, &path, Some(&body), DRIVE_TIMEOUT)
-            .await?;
-        Ok(claim.into())
-    }
-
-    /// Lets go of the Drive's Writer Lease, if `holder` holds it. A device waiting to take
-    /// it over gets it at once.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::DriveNotFound`] if the user owns no such Drive, or another
-    /// [`CoordinatorError`] if the call fails.
-    pub async fn release_lease(
-        &self,
-        drive_id: &[u8; 32],
-        holder: &LeaseHolder,
-    ) -> Result<(), CoordinatorError> {
-        let path = format!(
-            "/v1/drives/{}/lease/{}",
-            hex_bytes(drive_id),
-            hex_bytes(holder.as_bytes())
-        );
-        let _: Released = self
-            .call(Method::DELETE, &path, None::<&()>, DRIVE_TIMEOUT)
             .await?;
         Ok(())
     }
@@ -538,7 +493,6 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },
-        "not_lease_holder" => CoordinatorError::NotLeaseHolder(refusal.message),
         _ => CoordinatorError::Refused {
             status: status.as_u16(),
             message: refusal.message,
@@ -670,59 +624,8 @@ impl DriveBody {
 
 #[derive(Serialize)]
 struct MoveHead {
-    holder: String,
     expected: Option<HeadBody>,
     head: HeadBody,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaimLease {
-    holder: String,
-    take_over: bool,
-}
-
-/// The answer to a lease claim:
-/// `{ "status": "held" | "elsewhere" | "waiting", "handOver", "expiresInMs", "head" }`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LeaseBody {
-    status: LeaseStatusBody,
-    hand_over: bool,
-    expires_in_ms: u64,
-    head: Option<HeadBody>,
-}
-
-/// Who holds the lease, on the wire. Any other value is a bad response.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LeaseStatusBody {
-    Held,
-    Elsewhere,
-    Waiting,
-}
-
-impl From<LeaseBody> for LeaseClaim {
-    fn from(body: LeaseBody) -> Self {
-        let expires_in = Duration::from_millis(body.expires_in_ms);
-        let status = match body.status {
-            LeaseStatusBody::Held => LeaseStatus::Held {
-                hand_over: body.hand_over,
-            },
-            LeaseStatusBody::Elsewhere => LeaseStatus::Elsewhere { expires_in },
-            LeaseStatusBody::Waiting => LeaseStatus::Waiting { expires_in },
-        };
-        Self {
-            status,
-            head: body.head.map(Head::from),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Released {
-    #[allow(dead_code, reason = "the answer is read only to check its shape")]
-    status: String,
 }
 
 #[derive(Deserialize)]
@@ -1167,25 +1070,14 @@ mod tests {
         assert!(matches!(err, CoordinatorError::BadResponse(_)), "{err:?}");
     }
 
-    /// The holder the lease tests use, and its hex as the Coordinator sees it.
-    fn holder() -> (LeaseHolder, String) {
-        let bytes = [0x5a; 32];
-        (
-            LeaseHolder::from_bytes(bytes),
-            format!("0x{}", "5a".repeat(32)),
-        )
-    }
-
     #[tokio::test]
-    async fn moving_the_head_names_the_lease_holder_the_head_it_expects_and_the_new_one() {
+    async fn moving_the_head_names_the_head_it_expects_and_the_new_one() {
         let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
-        let (holder, holder_hex) = holder();
         let call = coordinator
             .mock("PUT", path.as_str())
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(json!({
-                "holder": holder_hex,
                 "expected": null,
                 "head": { "txSeq": 42, "offset": 4096, "length": 120 },
             })))
@@ -1196,137 +1088,31 @@ mod tests {
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        client
-            .move_head(&drive(), &holder, None, head(42))
-            .await
-            .unwrap();
+        client.move_head(&drive(), None, head(42)).await.unwrap();
 
         call.assert_async().await;
     }
 
     #[tokio::test]
-    async fn a_head_move_from_a_device_without_the_lease_is_its_own_error() {
+    async fn getting_a_drive_reads_its_head_now() {
         let mut coordinator = mockito::Server::new_async().await;
-        let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
-        coordinator
-            .mock("PUT", path.as_str())
-            .with_status(409)
-            .with_body(
-                json!({ "error": "not_lease_holder", "message": "this device does not hold the Drive's Writer Lease" })
-                    .to_string(),
-            )
-            .create_async()
-            .await;
-
-        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client
-            .move_head(&drive(), &holder().0, None, head(1))
-            .await
-            .unwrap_err();
-
-        assert!(
-            matches!(err, CoordinatorError::NotLeaseHolder(_)),
-            "{err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn claiming_the_lease_names_the_holder_and_reads_who_holds_it_and_the_head() {
-        let mut coordinator = mockito::Server::new_async().await;
-        let path = format!("/v1/drives/0xab{}01/lease", "00".repeat(30));
-        let (holder, holder_hex) = holder();
-        let answers = [
-            (
-                false,
-                json!({ "status": "held", "handOver": true, "expiresInMs": 120_000, "head": null }),
-                LeaseClaim {
-                    status: LeaseStatus::Held { hand_over: true },
-                    head: None,
-                },
-            ),
-            (
-                false,
-                json!({ "status": "elsewhere", "handOver": false, "expiresInMs": 61_500,
-                        "head": { "txSeq": 42, "offset": 4096, "length": 120 } }),
-                LeaseClaim {
-                    status: LeaseStatus::Elsewhere {
-                        expires_in: Duration::from_millis(61_500),
-                    },
-                    head: Some(head(42)),
-                },
-            ),
-            (
-                true,
-                json!({ "status": "waiting", "handOver": false, "expiresInMs": 5, "head": null }),
-                LeaseClaim {
-                    status: LeaseStatus::Waiting {
-                        expires_in: Duration::from_millis(5),
-                    },
-                    head: None,
-                },
-            ),
-        ];
-        for (take_over, answer, expected) in answers {
-            let call = coordinator
-                .mock("PUT", path.as_str())
-                .match_header("authorization", format!("Bearer {TOKEN}").as_str())
-                .match_body(Matcher::Json(
-                    json!({ "holder": holder_hex, "takeOver": take_over }),
-                ))
-                .with_body(answer.to_string())
-                .create_async()
-                .await;
-
-            let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-            let claim = client
-                .claim_lease(&drive(), &holder, take_over)
-                .await
-                .unwrap();
-
-            call.assert_async().await;
-            assert_eq!(claim, expected);
-            call.remove_async().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unknown_lease_status_is_a_bad_response() {
-        let mut coordinator = mockito::Server::new_async().await;
-        let path = format!("/v1/drives/0xab{}01/lease", "00".repeat(30));
-        coordinator
-            .mock("PUT", path.as_str())
-            .with_body(
-                json!({ "status": "borrowed", "handOver": false, "expiresInMs": 1, "head": null })
-                    .to_string(),
-            )
-            .create_async()
-            .await;
-
-        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client
-            .claim_lease(&drive(), &holder().0, false)
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, CoordinatorError::BadResponse(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn releasing_the_lease_names_the_holder() {
-        let mut coordinator = mockito::Server::new_async().await;
-        let (holder, holder_hex) = holder();
-        let path = format!("/v1/drives/0xab{}01/lease/{holder_hex}", "00".repeat(30));
+        let id = format!("0xab{}01", "00".repeat(30));
         let call = coordinator
-            .mock("DELETE", path.as_str())
+            .mock("GET", format!("/v1/drives/{id}").as_str())
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
-            .with_body(json!({ "status": "handed_over" }).to_string())
+            .with_body(
+                json!({ "workspaceId": "user_alice", "driveId": id, "generation": 1,
+                    "wrappedKey": "0x01", "head": { "txSeq": 42, "offset": 4096, "length": 120 } })
+                .to_string(),
+            )
             .create_async()
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        client.release_lease(&drive(), &holder).await.unwrap();
+        let drive = client.get_drive(&drive()).await.unwrap();
 
         call.assert_async().await;
+        assert_eq!(drive.head, Some(head(42)));
     }
 
     #[tokio::test]
@@ -1352,7 +1138,7 @@ mod tests {
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
-            .move_head(&drive(), &holder().0, Some(head(41)), head(42))
+            .move_head(&drive(), Some(head(41)), head(42))
             .await
             .unwrap_err();
 
@@ -1377,10 +1163,7 @@ mod tests {
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client
-            .move_head(&drive(), &holder().0, None, head(1))
-            .await
-            .unwrap_err();
+        let err = client.move_head(&drive(), None, head(1)).await.unwrap_err();
 
         assert!(matches!(err, CoordinatorError::DriveNotFound(_)), "{err:?}");
     }

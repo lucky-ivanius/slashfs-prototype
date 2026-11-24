@@ -93,8 +93,10 @@ The mount is read-write. A new Drive mounts empty, so you can fill it by saving 
 instead of seeding it. A save returns as soon as it is encrypted in RAM, and is Committed to 0G
 a few seconds after the last change. `slashfs status` shows how much is Pending and when the
 last Commit happened. `slashfs unmount`, or Ctrl-C in the mount's terminal, waits until
-everything saved is Committed; a second Ctrl-C gives up on it. `slashfs mount --take-over`
-takes a Drive over from the Mac writing to it, and Ctrl-C while it waits stops the take-over.
+everything saved is Committed; a second Ctrl-C gives up on it. Several Macs can mount and write
+to one Drive at once: changes to different files all land, and when two Macs change the same
+file, the later Commit wins (ADR-0014). Until Live Sync arrives, a mount shows what other Macs
+Commit only after a remount.
 Mounting at login belongs to the macOS app, not the CLI (ADR-0013).
 
 The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a

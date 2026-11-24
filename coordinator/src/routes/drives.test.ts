@@ -1,16 +1,7 @@
 import type { Hex } from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import {
-  call,
-  claimLease,
-  createDrive,
-  driveId,
-  head,
-  holder,
-  personalWorkspace,
-  wrappedKey,
-} from "../test/drives.ts";
+import { call, createDrive, driveId, head, personalWorkspace, wrappedKey } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
 beforeEach(() => {
@@ -147,13 +138,9 @@ describe("POST /v1/drives", () => {
   });
 });
 
-/** Moves a Head as the device `holder(1)`, which claims the Writer Lease first. */
-async function moveHead(authorization: string, id: Hex, body: object): Promise<Response> {
-  await claimLease(authorization, id, holder(1));
-  return call("PUT", `/v1/drives/${id}/head`, {
-    authorization,
-    body: { holder: holder(1), ...body },
-  });
+/** Moves a Head. Nothing else is needed first: several writers may Commit (ADR-0014). */
+function moveHead(authorization: string, id: Hex, body: object): Promise<Response> {
+  return call("PUT", `/v1/drives/${id}/head`, { authorization, body });
 }
 
 describe("PUT /v1/drives/:driveId/head", () => {
@@ -227,18 +214,25 @@ describe("PUT /v1/drives/:driveId/head", () => {
     expect(await response.json()).toMatchObject({ error: "bad_request" });
   });
 
-  it("refuses a body that names no Writer Lease holder", async () => {
-    const alice = await newUser();
-    await createDrive(alice, driveId(14));
-    await claimLease(alice, driveId(14), holder(1));
+  it("lets two writers Commit to one Drive, and the one whose swap loses sees the new Head", async () => {
+    const userId = `user_drives${(users += 1)}`;
+    // Two Macs signed in to one account, each with its own sign-in token.
+    const mac1 = await bearer(userId);
+    const mac2 = await bearer(userId);
+    await createDrive(mac1, driveId(15));
+    await moveHead(mac1, driveId(15), { expected: null, head: head(90) });
 
-    const response = await call("PUT", `/v1/drives/${driveId(14)}/head`, {
-      authorization: alice,
-      body: { expected: null, head: head(1) },
-    });
+    const first = await moveHead(mac1, driveId(15), { expected: head(90), head: head(91) });
+    const second = await moveHead(mac2, driveId(15), { expected: head(90), head: head(92) });
 
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "bad_request" });
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ error: "head_moved", head: head(91) });
+    // The loser merges onto Head 91 and tries again.
+    const merged = await moveHead(mac2, driveId(15), { expected: head(91), head: head(93) });
+    expect(merged.status).toBe(200);
+    const drive = await call("GET", `/v1/drives/${driveId(15)}`, { authorization: mac1 });
+    expect(await drive.json()).toMatchObject({ head: head(93) });
   });
 });
 
@@ -252,7 +246,7 @@ describe("a Drive in another user's Workspace", () => {
     const read = await call("GET", `/v1/drives/${driveId(20)}`, { authorization: bob });
     const moved = await call("PUT", `/v1/drives/${driveId(20)}/head`, {
       authorization: bob,
-      body: { holder: holder(1), expected: head(80), head: head(81) },
+      body: { expected: head(80), head: head(81) },
     });
     const missing = await call("GET", `/v1/drives/${driveId(21)}`, { authorization: bob });
 

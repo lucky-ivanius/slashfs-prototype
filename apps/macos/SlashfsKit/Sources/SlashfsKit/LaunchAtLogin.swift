@@ -80,8 +80,8 @@ public enum LaunchAtLoginState: Equatable, Sendable {
 
 /// How a copy of the app goes on as it launches (SPEC §5.7). Only one copy runs, and the
 /// job's copy is the one that should: launchd restarts it after a crash. A copy decides
-/// before it touches the Keychain, a mount or a Writer Lease, since it may run next to
-/// another for a moment.
+/// before it touches the Keychain or a mount, since it may run next to another for a
+/// moment.
 public enum LaunchDecision: Equatable, Sendable {
     /// This copy runs the app.
     case run

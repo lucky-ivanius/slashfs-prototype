@@ -103,8 +103,8 @@ struct MenuModelDrivesTests {
 
         #expect(client.mounts == ["work"])
         #expect(toggles.driveIDs == ["work"])
-        client.report("work", .writable)
-        try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
+        client.report("work", .mounted)
+        try await waitUntil { submenu("Work", in: model)?.subtitle == "Mounted" }
         #expect(
             submenu("Work", in: model)?.1 == [
                 .button("Open in Finder", .openInFinder("work")),
@@ -136,7 +136,7 @@ struct MenuModelDrivesTests {
     @Test func aDriveThatWontUnmountStaysToggledOnAndSaysWhy() async throws {
         let toggles = MemoryToggles(["work"])
         let model = await started(toggles: toggles)
-        client.report("work", .writable)
+        client.report("work", .mounted)
         client.failUnmounting("work", with: .Failed(detail: "umount failed: Resource busy"))
 
         await model.setMounted("work", false)
@@ -173,8 +173,8 @@ struct MenuModelDrivesTests {
     @Test func aDriveEjectedInFinderIsToggledOff() async throws {
         let toggles = MemoryToggles(["work"])
         let model = await started(toggles: toggles)
-        client.report("work", .writable)
-        try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
+        client.report("work", .mounted)
+        try await waitUntil { submenu("Work", in: model)?.subtitle == "Mounted" }
 
         client.report("work", .unmounted)
         try await waitUntil { toggles.driveIDs.isEmpty }
@@ -197,8 +197,8 @@ struct MenuModelDrivesTests {
 
     @Test func openInFinderOpensTheMountedDrive() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
-        client.report("work", .writable)
-        try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
+        client.report("work", .mounted)
+        try await waitUntil { submenu("Work", in: model)?.subtitle == "Mounted" }
 
         model.openInFinder("work")
 
@@ -212,232 +212,55 @@ struct MenuModelDrivesTests {
     {
         let model = await started(toggles: MemoryToggles(["work"]))
 
-        client.report("work", .writable, pendingBytes: 12_400_000, pending: true)
+        client.report("work", .mounted, pendingBytes: 12_400_000, pending: true)
         try await waitUntil { model.showsBadge }
 
         #expect(model.menu.first == .label("Uploading 12.4 MB…"))
-        #expect(submenu("Work", in: model)?.subtitle == "Writable · 12.4 MB not yet uploaded")
+        #expect(submenu("Work", in: model)?.subtitle == "12.4 MB not yet uploaded")
 
-        client.report("work", .writable, lastCommitAt: Self.tenFortyOne)
+        client.report("work", .mounted, lastCommitAt: Self.tenFortyOne)
         try await waitUntil { !model.showsBadge }
 
         #expect(model.menu.first == .label("All changes uploaded · 10:41"))
-        #expect(submenu("Work", in: model)?.subtitle == "Writable · Last uploaded 10:41")
+        #expect(submenu("Work", in: model)?.subtitle == "Last uploaded 10:41")
     }
 
     @Test func changesWithNoFileContentStillShowAsUploading() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
 
-        client.report("work", .writable, pending: true)
+        client.report("work", .mounted, pending: true)
         try await waitUntil { model.showsBadge }
 
         #expect(model.menu.first == .label("Uploading changes…"))
-        #expect(submenu("Work", in: model)?.subtitle == "Writable · Changes not yet uploaded")
+        #expect(submenu("Work", in: model)?.subtitle == "Changes not yet uploaded")
     }
 
     @Test func theTopLineAddsUpEveryDrive() async throws {
         let model = await started(toggles: MemoryToggles(["work", "photos"]))
 
-        client.report("work", .writable, pendingBytes: 2_000_000, pending: true)
+        client.report("work", .mounted, pendingBytes: 2_000_000, pending: true)
         client.report("photos", .unmounting, pendingBytes: 1_000_000, pending: true)
         try await waitUntil { model.menu.first == .label("Uploading 3 MB…") }
     }
 
     // MARK: Two Macs
 
-    @Test func aDriveAnotherMacWritesToSaysItIsReadOnly() async throws {
+    @Test func aDriveAnotherMacAlsoWritesToJustShowsAsMounted() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
 
-        client.report("work", .readOnly(reason: .heldElsewhere))
+        // Another Mac writing to Work changes nothing on this Mac's mount.
+        client.report("work", .mounted, lastCommitAt: Self.tenFortyOne)
+        try await waitUntil { submenu("Work", in: model)?.subtitle == "Last uploaded 10:41" }
 
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing"
-        }
-    }
-
-    @Test func aDriveThatLostItsLeaseSaysWhatCantBeUploaded() async throws {
-        let model = await started(toggles: MemoryToggles(["work"]))
-
-        client.report("work", .readOnly(reason: .leaseLost), pendingBytes: 5_000_000, pending: true)
-
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only · 5 MB can't be uploaded"
-        }
-    }
-
-    // MARK: Make writable here
-
-    /// 10:31 in the time zone the tests format in.
-    static let tenThirtyOne = ISO8601DateFormatter().date(from: "2026-11-02T10:31:00Z")!
-
-    /// Work, mounted read-only because another Mac writes to it, as of 10:31.
-    func readOnlyWork() async throws -> MenuModel {
-        let model = await started(toggles: MemoryToggles(["work"]))
-        client.report("work", .readOnly(reason: .heldElsewhere), headAsOf: Self.tenThirtyOne)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing"
-        }
-        return model
-    }
-
-    @Test func aReadOnlyDriveShowsWhenItsContentIsFromAndOffersMakeWritableHere() async throws {
-        let model = try await readOnlyWork()
-
-        #expect(
-            submenu("Work", in: model)?.1 == [
-                .label("Showing the Drive as of 10:31"),
-                .button("Open in Finder", .openInFinder("work")),
-                .button("Make writable here", .makeWritable("work")),
-                .toggle("Mounted", isOn: true, .setMounted("work", false)),
-            ])
-    }
-
-    @Test func makeWritableHereWaitsForTheOtherMacToUploadWithCancel() async throws {
-        let model = try await readOnlyWork()
-
-        await model.makeWritable("work")
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Waiting for the other Mac to upload…"
-        }
-
-        #expect(client.takeOvers == ["work"])
-        #expect(
-            submenu("Work", in: model)?.1 == [
-                .label("Showing the Drive as of 10:31"),
-                .button("Open in Finder", .openInFinder("work")),
-                .label("Waiting for the other Mac to upload…"),
-                .button("Cancel", .cancelMakingWritable("work")),
-                .toggle("Mounted", isOn: true, .setMounted("work", false)),
-            ])
-    }
-
-    @Test func cancelStopsTheTakeOverAndTheDriveStaysReadOnly() async throws {
-        let model = try await readOnlyWork()
-        await model.makeWritable("work")
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Waiting for the other Mac to upload…"
-        }
-
-        model.cancelMakingWritable("work")
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing"
-        }
-
-        #expect(client.takeOverCancels == ["work"])
-        #expect(client.unmounts.isEmpty)
-        #expect(
-            submenu("Work", in: model)?.1.contains(.button("Make writable here", .makeWritable("work")))
-                == true)
-    }
-
-    @Test func onceTheOtherMacHandsOverTheDriveIsWritableHere() async throws {
-        let toggles = MemoryToggles(["work"])
-        let model = await started(toggles: toggles)
-        client.report("work", .readOnly(reason: .heldElsewhere), headAsOf: Self.tenThirtyOne)
-        await model.makeWritable("work")
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Waiting for the other Mac to upload…"
-        }
-
-        // The read-only mount ends and a writable one starts, which is not an eject.
-        client.report("work", .mounting)
-        client.report("work", .writable)
-        try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
-
-        #expect(toggles.driveIDs == ["work"])
         #expect(
             submenu("Work", in: model)?.1 == [
                 .button("Open in Finder", .openInFinder("work")),
                 .toggle("Mounted", isOn: true, .setMounted("work", false)),
             ])
-    }
-
-    @Test func theMacHandingTheDriveOverSaysItUploadsBeforeAnotherMacWrites() async throws {
-        let model = await started(toggles: MemoryToggles(["work"]))
-
-        client.report("work", .handingOver, pendingBytes: 12_400_000, pending: true)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Uploading 12.4 MB before another Mac writes…"
+        let words = model.menu.flatMap(\.words).joined(separator: "\n").lowercased()
+        for banned in ["read-only", "writable"] {
+            #expect(!words.contains(banned), "the menu says \(banned):\n\(words)")
         }
-        #expect(
-            submenu("Work", in: model)?.1 == [
-                .button("Open in Finder", .openInFinder("work")),
-                .toggle("Mounted", isOn: true, .setMounted("work", false)),
-            ])
-
-        client.report("work", .handingOver, pending: true)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Uploading changes before another Mac writes…"
-        }
-
-        // Read-only only once everything is uploaded.
-        client.report(
-            "work", .readOnly(reason: .heldElsewhere), lastCommitAt: Self.tenFortyOne,
-            headAsOf: Self.tenFortyOne)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing"
-        }
-        #expect(submenu("Work", in: model)?.1.first == .label("Showing the Drive as of 10:41"))
-    }
-
-    @Test func aTakeOverThatFailsLaterSaysWhyAndTheDriveStaysReadOnly() async throws {
-        let model = try await readOnlyWork()
-
-        client.report(
-            "work", .readOnly(reason: .heldElsewhere), headAsOf: Self.tenThirtyOne,
-            takeOverFailure: "the Coordinator is down")
-        try await waitUntil { submenu("Work", in: model)?.1.first == .label("Couldn't make writable here") }
-
-        #expect(submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing")
-        #expect(
-            submenu("Work", in: model)?.1.prefix(2) == [
-                .label("Couldn't make writable here"), .label("the Coordinator is down"),
-            ])
-        #expect(
-            submenu("Work", in: model)?.1.contains(.button("Make writable here", .makeWritable("work")))
-                == true)
-    }
-
-    @Test func aTakeOverTheClientRefusesSaysWhy() async throws {
-        let model = try await readOnlyWork()
-        client.failTakingOver("work", with: .Failed(detail: "the Drive is not mounted read-only"))
-
-        await model.makeWritable("work")
-
-        #expect(
-            submenu("Work", in: model)?.1.prefix(2) == [
-                .label("Couldn't make writable here"), .label("the Drive is not mounted read-only"),
-            ])
-        #expect(submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing")
-    }
-
-    @Test func aMacThatLostTheDriveWhileOfflineSaysItsChangesCantBeUploaded() async throws {
-        let model = await started(toggles: MemoryToggles(["work"]))
-
-        client.report("work", .readOnly(reason: .leaseLost), pendingBytes: 5_000_000, pending: true)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only · 5 MB can't be uploaded"
-        }
-
-        #expect(
-            submenu("Work", in: model)?.1 == [
-                .label("Another Mac took over while this Mac was offline"),
-                .button("Open in Finder", .openInFinder("work")),
-                .toggle("Mounted", isOn: true, .setMounted("work", false)),
-            ])
-    }
-
-    @Test func aMacThatLostTheDriveWithNothingLeftToUploadCanTakeItBack() async throws {
-        let model = await started(toggles: MemoryToggles(["work"]))
-
-        client.report("work", .readOnly(reason: .leaseLost), headAsOf: Self.tenThirtyOne)
-        try await waitUntil {
-            submenu("Work", in: model)?.subtitle == "Read-only: another Mac is writing"
-        }
-
-        #expect(
-            submenu("Work", in: model)?.1.contains(.button("Make writable here", .makeWritable("work")))
-                == true)
     }
 
     // MARK: Quit and Sign Out
@@ -445,8 +268,8 @@ struct MenuModelDrivesTests {
     @Test func quitUnmountsEveryDriveAndKeepsTheToggles() async throws {
         let toggles = MemoryToggles(["work"])
         let model = await started(toggles: toggles)
-        client.report("work", .writable)
-        try await waitUntil { submenu("Work", in: model)?.subtitle == "Writable" }
+        client.report("work", .mounted)
+        try await waitUntil { submenu("Work", in: model)?.subtitle == "Mounted" }
 
         client.holdUnmountingAll()
         let quitting = Task { await model.quit() }
@@ -463,7 +286,7 @@ struct MenuModelDrivesTests {
     @Test func signOutUnmountsEveryDriveBeforeDeletingTheSession() async throws {
         let toggles = MemoryToggles(["work"])
         let model = await started(toggles: toggles)
-        client.report("work", .writable)
+        client.report("work", .mounted)
 
         await model.signOut()
         try await Task.sleep(for: .milliseconds(20))
@@ -475,7 +298,7 @@ struct MenuModelDrivesTests {
 
     @Test func noDriveMountsWhileSignOutUnmountsThemAll() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
-        client.report("work", .writable)
+        client.report("work", .mounted)
         client.holdUnmountingAll()
         let signingOut = Task { await model.signOut() }
         try await waitUntil { client.isUnmountingAll }
@@ -492,7 +315,7 @@ struct MenuModelDrivesTests {
         let model = await started(toggles: MemoryToggles(["work"]))
         #expect(model.iconDescription == "slashfs")
 
-        client.report("work", .writable, pendingBytes: 5, pending: true)
+        client.report("work", .mounted, pendingBytes: 5, pending: true)
 
         try await waitUntil { model.iconDescription == "slashfs, uploading" }
     }
@@ -516,8 +339,7 @@ struct MenuModelDrivesTests {
     // MARK: Wording
 
     nonisolated static let everyState: [MountState] = [
-        .mounting, .writable, .readOnly(reason: .heldElsewhere), .readOnly(reason: .leaseLost),
-        .takingOver, .handingOver, .unmounting, .unmounted, .failed(detail: "the mount failed"),
+        .mounting, .mounted, .unmounting, .unmounted, .failed(detail: "the mount failed"),
     ]
 
     @Test(arguments: everyState, [false, true])
@@ -527,14 +349,14 @@ struct MenuModelDrivesTests {
         let model = await started(toggles: MemoryToggles(["work"]))
         client.report(
             "work", state, pendingBytes: pending ? 1_000 : 0, pending: pending,
-            lastCommitAt: Self.tenFortyOne, headAsOf: Self.tenFortyOne)
+            lastCommitAt: Self.tenFortyOne)
         try await waitUntil { model.showsBadge == pending }
         try await Task.sleep(for: .milliseconds(20))
 
         let words = model.menu.flatMap(\.words).joined(separator: "\n").lowercased()
 
         #expect(words.contains("uploaded") || words.contains("uploading"))
-        for banned in ["saved", "save", "commit", "pending", "writer lease"] {
+        for banned in ["saved", "save", "commit", "pending", "writer lease", "writable", "read-only"] {
             #expect(!words.contains(banned), "the menu says \(banned):\n\(words)")
         }
     }

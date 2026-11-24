@@ -163,7 +163,7 @@ struct MenuModelOnboardingTests {
         #expect(model.toggledOn == ["work"])
         #expect(opened.urls.isEmpty)
 
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { model.onboarding == nil }
 
         #expect(opened.urls == [mountpoint("work")])
@@ -220,7 +220,7 @@ struct MenuModelOnboardingTests {
         model.confirmPicked()
         #expect(model.onboarding == .networkPrompt)
         await model.continuePastNetworkPrompt()
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { model.onboarding == nil }
 
         #expect(client.mounts == ["work"])
@@ -329,7 +329,7 @@ struct MenuModelOnboardingTests {
 
         let relaunched = await started()
         #expect(relaunched.onboarding == .opening)
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { relaunched.onboarding == nil }
 
         #expect(opened.urls.contains(mountpoint("work")))
@@ -368,7 +368,7 @@ struct MenuModelOnboardingTests {
         let model = await started()
         try await createdAndConfirmed(model)
         await model.continuePastNetworkPrompt()
-        client.report("work", .writable)
+        client.report("work", .mounted)
         try await waitUntil { model.onboarding == nil }
         let reads = client.phraseReads
 
@@ -411,7 +411,7 @@ struct MenuModelOnboardingTests {
         #expect(model.toggledOn == ["photos"])
         #expect(client.mounts == ["photos"])
         #expect(submenuNames(model).contains("Photos"))
-        client.report("photos", .writable)
+        client.report("photos", .mounted)
         try await waitUntil { !opened.urls.isEmpty }
         #expect(opened.urls == [mountpoint("photos")])
         #expect(model.onboarding == nil)

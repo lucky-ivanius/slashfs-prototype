@@ -2,8 +2,8 @@
 //!
 //! On macOS that is a loopback NFS server and `mount_nfs` (ADR-0001), in
 //! [`crate::macos::NfsMounts`]. The adapter serves a [`DriveView`] and mounts it, lists the
-//! Drives mounted on the device, and unmounts them. It knows nothing about leases, Commits
-//! or the status socket.
+//! Drives mounted on the device, and unmounts them. It knows nothing about Commits or the
+//! status socket.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ pub trait MountAdapter: Send + Sync + 'static {
     /// What [`serve`](Self::serve) returns.
     type Served: ServedMount;
 
-    /// Serves `view` and mounts it at `mountpoint`, read-only if `read_only`. `tag` names
+    /// Serves `view` and mounts it at `mountpoint`. `tag` names
     /// the Drive's export, so the mount can be found again in the mount table.
     ///
     /// # Errors
@@ -70,7 +70,6 @@ pub trait MountAdapter: Send + Sync + 'static {
         view: Arc<DriveView<S>>,
         tag: &str,
         mountpoint: &Path,
-        read_only: bool,
     ) -> Result<Self::Served>;
 
     /// Unmounts whatever is mounted at `mountpoint`. With `force`, it unmounts even if

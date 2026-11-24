@@ -41,8 +41,8 @@ struct MenuModelLogoutTests {
             format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
             openURL: { _ in })
         await model.start()
-        client.report("work", .writable)
-        client.report("photos", .writable)
+        client.report("work", .mounted)
+        client.report("photos", .mounted)
         try await waitUntil { model.mounts.count == 2 }
         return model
     }
@@ -50,7 +50,7 @@ struct MenuModelLogoutTests {
     /// A signed-in model with Work uploading 12.4 MB and Photos all uploaded.
     func uploading() async throws -> MenuModel {
         let model = try await uploaded()
-        client.report("work", .writable, pendingBytes: 12_400_000, pending: true)
+        client.report("work", .mounted, pendingBytes: 12_400_000, pending: true)
         try await waitUntil { model.showsBadge }
         return model
     }
@@ -165,7 +165,7 @@ struct MenuModelLogoutTests {
     @Test func logOutAnywayGivesUpOnWhatIsLeftWithinMomentsEvenOffline() async throws {
         let model = try await uploading()
         client.holdUnmountingAll()
-        // Offline, letting go of the Writer Leases waits for a Coordinator it can't reach.
+        // Offline, the Client may be slow to finish unmounting.
         client.holdUnmountingAllAfterDiscarding()
         #expect(model.answer(.logOut) == .stop)
         try await waitUntil { client.isUnmountingAll }
@@ -253,7 +253,7 @@ struct MenuModelLogoutTests {
         let model = try await uploaded()
         #expect(!model.needsDockIcon)
 
-        client.report("work", .writable, pendingBytes: 5, pending: true)
+        client.report("work", .mounted, pendingBytes: 5, pending: true)
         try await waitUntil { model.needsDockIcon }
         client.holdUnmountingAll()
         #expect(model.answer(.logOut) == .stop)

@@ -13,7 +13,7 @@ For the MVP, a Drive is mounted on macOS by running an NFSv3 server inside the R
 
 macOS treats the Drive as a network volume. The server has to work around the client's locking (mount with `locallocks`, since `nfsserve` has no lock manager), its extended-attribute traffic and `.DS_Store` writes, and its "server not responding" state. In the spike, macOS never set that state for a stall of 8 s or less.
 
-The mount is `hard`, so if the client process dies every call on the Drive hangs until it comes back or the Drive is force-unmounted (`umount -f`, 1 s, calls fail with `EIO`). The launchd agent must restart the client quickly. With `locallocks`, file locks stay in each Mac's kernel and never reach the server; that is fine while one Writer Lease per Drive allows only one Mac to write.
+The mount is `hard`, so if the client process dies every call on the Drive hangs until it comes back or the Drive is force-unmounted (`umount -f`, 1 s, calls fail with `EIO`). The launchd agent must restart the client quickly. With `locallocks`, file locks stay in each Mac's kernel and never reach the server; that was fine while one Writer Lease per Drive allowed only one Mac to write. Since ADR-0014 several Macs write at once, and a lock on one Mac is not seen on another: the per-path merge, not locks, decides between them.
 
 ## Spike findings (issue #1)
 
