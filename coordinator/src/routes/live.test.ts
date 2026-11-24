@@ -106,14 +106,14 @@ describe("GET /v1/drives/:driveId/live", () => {
     second.close();
   });
 
-  it("answers a sync with the Head now", async () => {
+  it("answers an ask with the Head now", async () => {
     const alice = await newUser();
     await createDrive(alice, driveId(2));
     await moveHead(alice, driveId(2), { expected: null, head: head(50) });
     const socket = await connect(alice, driveId(2));
     expect(await socket.next()).toEqual({ type: "current", head: head(50) });
 
-    socket.send({ type: "sync" });
+    socket.send({ type: "ask" });
 
     expect(await socket.next()).toEqual({ type: "current", head: head(50) });
     socket.close();
@@ -132,8 +132,8 @@ describe("GET /v1/drives/:driveId/live", () => {
     await moveHead(alice, driveId(3), { expected: null, head: head(61) });
 
     expect(await socket.next()).toEqual({ type: "head", head: head(61) });
-    // The sync answer comes after anything that was sent before it.
-    other.send({ type: "sync" });
+    // The answer comes after anything that was sent before it.
+    other.send({ type: "ask" });
     expect(await other.next()).toEqual({ type: "current", head: null });
     expect(socket.waiting()).toBe(false);
     socket.close();

@@ -18,8 +18,8 @@ use slashfs_core::view::DriveView;
 use super::{Timings, lock};
 use crate::drives::{DriveDirectory, LiveConnection};
 
-/// A mount's Live Sync thread. Dropping it stops the thread and waits for it.
-pub(super) struct LiveSync {
+/// A mount's Live Sync thread, which has its view follow the Drive's Head. Dropping it stops the thread and waits for it.
+pub(super) struct Follower {
     stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
@@ -47,7 +47,7 @@ impl Stop {
     }
 }
 
-impl LiveSync {
+impl Follower {
     /// Starts following Drive `drive_id`'s Head into `view`.
     pub(super) fn start<S: Storage + Send + Sync + 'static>(
         view: Arc<DriveView<S>>,
@@ -70,7 +70,7 @@ impl LiveSync {
     }
 }
 
-impl Drop for LiveSync {
+impl Drop for Follower {
     fn drop(&mut self) {
         *lock(&self.stop.stopped) = true;
         self.stop.woken.notify_all();
@@ -92,10 +92,11 @@ fn run<S: Storage + Send + Sync + 'static>(
 ) {
     let mut delay = timings.live_retry;
     while !stop.is_set() {
+        view.connecting();
+        let mut heard = false;
         match directory.live_sync(drive_id) {
             Ok(mut connection) => {
-                delay = timings.live_retry;
-                if let Err(error) = follow(view, connection.as_mut(), stop, timings) {
+                if let Err(error) = follow(view, connection.as_mut(), stop, timings, &mut heard) {
                     tracing::debug!(
                         error = format!("{error:#}"),
                         "Live Sync lost its connection; reconnecting"
@@ -107,31 +108,40 @@ fn run<S: Storage + Send + Sync + 'static>(
                     error = format!("{error:#}"),
                     "Live Sync could not connect; trying again"
                 );
-                if stop.wait(delay) {
-                    return;
-                }
-                delay = (delay * 2).min(timings.live_max_retry);
             }
+        }
+        // A connection that said something worked, so the next try waits the least. One
+        // that didn't, or failed to open, waits twice as long as the last.
+        if heard {
+            delay = timings.live_retry;
+        }
+        if stop.wait(delay) {
+            return;
+        }
+        if !heard {
+            delay = (delay * 2).min(timings.live_max_retry);
         }
     }
 }
 
 /// Has `view` follow what `connection` hears, until it is lost or the thread is told to
-/// stop.
+/// stop. Sets `heard` once anything comes.
 fn follow<S: Storage + Send + Sync + 'static>(
     view: &DriveView<S>,
     connection: &mut dyn LiveConnection,
     stop: &Stop,
     timings: &Timings,
+    heard: &mut bool,
 ) -> Result<()> {
     while !stop.is_set() {
         if view.take_head_request() {
             connection.ask_current()?;
         }
-        let Some(heard) = connection.next(timings.live_poll)? else {
+        let Some(said) = connection.next(timings.live_poll)? else {
             continue;
         };
-        if let Err(error) = view.follow(heard) {
+        *heard = true;
+        if let Err(error) = view.follow(said) {
             // The view asks for the Head again; give 0G a moment first.
             tracing::warn!(
                 error = %error,

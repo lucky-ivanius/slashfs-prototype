@@ -460,6 +460,8 @@ fn a_mount_that_lost_live_sync_shows_the_latest_head_once_it_reconnects() {
     unmount(a);
     unmount(b);
 }
+
+/// Saves `hello` into the Drive mounted on `mac` while 0G can't be reached, then unmounts
 /// it, so the mount quits with 5 bytes it can't Commit.
 fn quit_with_hello_stuck(world: &World, mac: &Mac, handle: &MountHandle) {
     serving(handle);

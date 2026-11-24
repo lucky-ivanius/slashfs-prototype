@@ -206,7 +206,7 @@ unwrapped keys. It provides:
     `old_generation`. Either way it changes nothing. Each move is pushed to every mount
     connected to the Drive's Live Sync WebSocket.
   - `GET /v1/drives/:driveId/live` opens the Live Sync WebSocket. It sends
-    `{ "type": "current", "head": … }` first and in answer to `{ "type": "sync" }`, and
+    `{ "type": "current", "head": … }` first and in answer to `{ "type": "ask" }`, and
     `{ "type": "head", "head": … }` on every move, in the order the Head moved.
   - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
     sets the account up. The same key again changes nothing; another one is refused with

@@ -10,7 +10,7 @@
 //! { "type": "head", "head": { "txSeq": 42, "offset": 0, "length": 120 } }
 //! ```
 //!
-//! `{ "type": "sync" }` asks what the Head is now, and the answer comes in that same order.
+//! `{ "type": "ask" }` asks what the Head is now, and the answer comes in that same order.
 //! [`LiveSync`] turns these into [`Heard`]s for a [`DriveView`](crate::view::DriveView).
 //!
 //! The client pings after [`PING_EVERY`] without a word, and counts the connection as lost
@@ -158,7 +158,7 @@ impl LiveSync {
     /// Returns [`CoordinatorError::LiveSync`] if the connection is lost.
     pub async fn ask_current(&mut self) -> Result<(), CoordinatorError> {
         self.socket
-            .send(Message::text(r#"{"type":"sync"}"#))
+            .send(Message::text(r#"{"type":"ask"}"#))
             .await
             .map_err(lost)
     }
@@ -292,7 +292,7 @@ mod tests {
                 .await
                 .unwrap();
             let asked = socket.next().await.unwrap().unwrap();
-            assert_eq!(asked, text(r#"{"type":"sync"}"#));
+            assert_eq!(asked, text(r#"{"type":"ask"}"#));
             socket
                 .send(text(
                     r#"{"type":"current","head":{"txSeq":42,"offset":0,"length":120}}"#,

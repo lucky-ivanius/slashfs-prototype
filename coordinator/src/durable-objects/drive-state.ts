@@ -18,7 +18,7 @@
  * socket hears, in the order they happened:
  *
  * - `{ "type": "current", "head": <Head or null> }`: the Head now. Sent first on every
- *   socket, and again whenever the mount sends `{ "type": "sync" }`.
+ *   socket, and again whenever the mount sends `{ "type": "ask" }`.
  * - `{ "type": "head", "head": <Head> }`: the Head moved, sent on every move.
  *
  * Messages go out in the order the Head moved, so a mount that asks for the Head after its
@@ -32,7 +32,7 @@ import type { Hex } from "viem";
 import { type Head, type MoveHeadRequest, sameHead } from "../lib/drive-request.ts";
 
 /** What Live Sync sends a mount. */
-export type LiveMessage = { type: "current"; head: Head | null } | { type: "head"; head: Head };
+type LiveMessage = { type: "current"; head: Head | null } | { type: "head"; head: Head };
 
 /**
  * The header the Worker names the caller in when it hands the Durable Object a Live Sync
@@ -122,8 +122,7 @@ export class DriveState extends DurableObject<CloudflareBindings> {
    * {@link LIVE_USER_HEADER}; each socket is tagged with it.
    */
   override fetch(request: Request): Response {
-    const stored = this.#stored();
-    const drive = stored === undefined ? null : record(stored);
+    const drive = this.#drive();
     const userId = request.headers.get(LIVE_USER_HEADER);
     if (drive === null || userId === null) {
       return new Response(null, { status: 404 });
@@ -134,13 +133,12 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Answers `{ "type": "sync" }` with the Head now. Anything else is ignored. */
+  /** Answers `{ "type": "ask" }` with the Head now. Anything else is ignored. */
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    if (typeof message !== "string" || !isSync(message)) {
+    if (typeof message !== "string" || !isAsk(message)) {
       return;
     }
-    const stored = this.#stored();
-    const drive = stored === undefined ? null : record(stored);
+    const drive = this.#drive();
     if (drive !== null) {
       ws.send(JSON.stringify(current(drive)));
     }
@@ -168,9 +166,14 @@ export class DriveState extends DurableObject<CloudflareBindings> {
   }
 
   #reached(reachable: Reachable): DriveRecord | null {
-    const stored = this.#stored();
-    const drive = stored === undefined ? null : record(stored);
+    const drive = this.#drive();
     return drive !== null && reachable.includes(drive.workspaceId) ? drive : null;
+  }
+
+  /** The Drive as its Members see it, or null if it doesn't exist or was made before Workspaces. */
+  #drive(): DriveRecord | null {
+    const stored = this.#stored();
+    return stored === undefined ? null : record(stored);
   }
 
   #stored(): Stored | undefined {
@@ -182,11 +185,11 @@ function current(drive: DriveRecord): LiveMessage {
   return { type: "current", head: drive.head };
 }
 
-function isSync(message: string): boolean {
+function isAsk(message: string): boolean {
   try {
     const parsed: unknown = JSON.parse(message);
     return typeof parsed === "object" && parsed !== null && "type" in parsed
-      ? parsed.type === "sync"
+      ? parsed.type === "ask"
       : false;
   } catch {
     return false;

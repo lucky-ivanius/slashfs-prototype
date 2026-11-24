@@ -8,7 +8,9 @@
 //! - A path this view changed keeps this view's version, as the Commit that lands last
 //!   would: an edited or new file, a removed or renamed one. Inside a folder this view
 //!   changed, the other paths still follow. A folder this view removed comes back for what
-//!   another writer added to it meanwhile, as the merge keeps it ([`crate::merge`]).
+//!   another writer added to it meanwhile, as the merge keeps it ([`crate::merge`]). Where
+//!   both have a folder but this view's is another one, made anew or moved in, the two merge
+//!   child by child, as the merge does.
 //!
 //! A path counts as unchanged when its node is not Pending and is the same node as the
 //! folder's [`synced`](super::Node::synced) version lists under that name. Node numbers stay
@@ -21,7 +23,9 @@
 //! landed may be older than the view's own Commit, so the view ignores moves until the
 //! Durable Object says what the Head is now ([`DriveView::take_head_request`]). The
 //! Durable Object sends each socket its messages in the order the Head moved, so every
-//! message after that answer is newer.
+//! message after that answer is newer. An answer to an ask made before the latest Commit
+//! ended, or the first word of a connection opened before then, doesn't count
+//! ([`DriveView::connecting`]).
 //!
 //! The tree is then the new Head with this view's changes on top, which is what its next
 //! Commit is made from: the followed Head becomes the view's base, and a Commit from it
@@ -34,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{Body, DriveView, FileState, Heard, Node, NodeId, NodeKind, ROOT, State, SyncState};
+use super::{
+    Body, DriveView, FileState, Heard, LiveSyncState, Node, NodeId, NodeKind, ROOT, State,
+};
 use crate::engine::Head;
 use crate::error::{Error, Result};
 use crate::fetch::lock;
@@ -45,12 +51,13 @@ use crate::storage::Storage;
 /// The longest one follow may take, fetching the nodes it needs. Commits wait meanwhile.
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(30);
 
-impl SyncState {
+impl LiveSyncState {
     /// Notes that a Commit ended: moves heard from now on are ignored until the Durable
-    /// Object says what the Head is now, and the view asks it.
+    /// Object says what the Head is now, in answer to an ask made from now on.
     pub(super) fn commit_ended(&mut self) {
         self.awaiting_current = true;
         self.ask = true;
+        self.stale_answers = self.answers_due;
     }
 }
 
@@ -66,14 +73,21 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// be fetched. Nothing changes then, and [`take_head_request`](Self::take_head_request)
     /// asks for the Head again.
     pub fn follow(&self, heard: Heard) -> Result<()> {
-        let _one = lock(&self.following);
+        let _one = lock(&self.follow_lock);
         let target = {
             let mut state = lock(&self.state);
             let target = match heard {
-                Heard::Moved(_) if state.sync.awaiting_current => return Ok(()),
+                Heard::Moved(_) if state.live.awaiting_current => return Ok(()),
                 Heard::Moved(head) => Some(head),
+                Heard::Current(_) if state.live.stale_answers > 0 => {
+                    // Asked for before the latest Commit ended, so maybe older than it.
+                    state.live.stale_answers -= 1;
+                    state.live.answers_due = state.live.answers_due.saturating_sub(1);
+                    return Ok(());
+                }
                 Heard::Current(head) => {
-                    state.sync.awaiting_current = false;
+                    state.live.answers_due = state.live.answers_due.saturating_sub(1);
+                    state.live.awaiting_current = false;
                     head
                 }
             };
@@ -89,14 +103,14 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             if state.base == Some(target) {
                 return Ok(());
             }
-            state.sync.following = true;
+            state.live.following = true;
             target
         };
         let followed = self.switch_to(target);
         let mut state = lock(&self.state);
-        state.sync.following = false;
+        state.live.following = false;
         if followed.is_err() {
-            state.sync.commit_ended();
+            state.live.commit_ended();
         }
         drop(state);
         self.changed.notify_all();
@@ -108,11 +122,21 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     #[must_use]
     pub fn take_head_request(&self) -> bool {
         let mut state = lock(&self.state);
-        if state.sync.ask && !state.commit.in_flight {
-            state.sync.ask = false;
+        if state.live.ask && !state.commit.in_flight {
+            state.live.ask = false;
+            state.live.answers_due += 1;
             return true;
         }
         false
+    }
+
+    /// Notes that a new Live Sync connection is opening. Its first word says what the Head
+    /// is now, as if the view had asked this moment, and nothing asked on an earlier
+    /// connection will be answered.
+    pub fn connecting(&self) {
+        let mut state = lock(&self.state);
+        state.live.answers_due = 1;
+        state.live.stale_answers = 0;
     }
 
     /// Switches every unchanged path to `target`, fetching what that needs first.
@@ -192,12 +216,14 @@ enum Action {
     /// Points unchanged folder `id`, not loaded yet, at the folder node at `at`.
     Unloaded { id: NodeId, at: Location },
     /// Notes that loaded folder `id` now follows `synced`, and, if it is unchanged, that its
-    /// node is `at`. `listed` says whether its children changed.
+    /// node is `at`. `listed` says whether its children changed, and `changed` that the
+    /// folder now counts as changed here.
     Dir {
         id: NodeId,
         at: Option<Location>,
         synced: Option<Location>,
         listed: bool,
+        changed: bool,
     },
     /// Makes folder `name` in folder `dir` again, as a change of this view's own.
     Restore {
@@ -243,7 +269,33 @@ impl<'a> Plan<'a> {
     /// Plans the switch of folder `id` to `theirs`, the version of it in the new Head
     /// (`None` if the new Head has no folder there).
     fn dir(&mut self, id: NodeId, theirs: Option<Location>) -> Result<()> {
-        let node = self.state.node(id)?;
+        self.merge_dir(id, None, theirs)
+    }
+
+    /// Plans the switch of folder `id` to `theirs`, as [`dir`](Self::dir) does, but
+    /// comparing its children with `was`, the folder this path held in the Head last
+    /// followed, rather than with the folder's own version. For a folder this view changed
+    /// that isn't the one that was there, such as a new one or one moved in: the merge
+    /// takes in what the other writer changed, child by child (ADR-0014).
+    fn changed_dir(
+        &mut self,
+        id: NodeId,
+        was: Option<Location>,
+        theirs: Option<Location>,
+    ) -> Result<()> {
+        self.merge_dir(id, Some(was), theirs)
+    }
+
+    /// [`dir`](Self::dir) and [`changed_dir`](Self::changed_dir): `was` is `None` to compare
+    /// with the folder's own version.
+    fn merge_dir(
+        &mut self,
+        id: NodeId,
+        was: Option<Option<Location>>,
+        theirs: Option<Location>,
+    ) -> Result<()> {
+        let state = self.state;
+        let node = state.node(id)?;
         let Body::Dir(children) = &node.body else {
             return Err(Error::Internal("Live Sync met a file where a folder was"));
         };
@@ -254,12 +306,12 @@ impl<'a> Plan<'a> {
             }
             return Ok(());
         };
-        let unchanged_folder = node.dirty.is_none();
+        let unchanged_folder = node.dirty.is_none() && was.is_none();
         let synced = if unchanged_folder {
             // An unchanged folder's children are exactly the version it was loaded from.
-            Arc::new(as_listed(self.state, children))
+            Arc::new(as_listed(state, children))
         } else {
-            match self.listing(node.synced) {
+            match self.listing(was.unwrap_or(node.synced)) {
                 Some(listing) => listing,
                 None => return Ok(()),
             }
@@ -276,27 +328,28 @@ impl<'a> Plan<'a> {
         let mut listed = false;
         for name in names {
             let ours = match children.get(name) {
-                Some(&child) => Some((child, self.state.node(child)?)),
+                Some(&child) => Some((child, state.node(child)?)),
                 None => None,
             };
             let was = synced.get(name).copied();
             let now = theirs_listing.get(name).copied();
+            let was_dir = dir_at(was);
+            let now_dir = dir_at(now);
             if unchanged(ours.map(|(_, node)| node), was) {
                 listed |= self.take_theirs(id, name, ours, now)?;
             } else if let Some((child, node)) = ours
-                && let Some((Kind::Dir, was_at)) = was
                 && node.kind() == NodeKind::Dir
-                && node.synced == Some(was_at)
+                && (was_dir.is_some() || now_dir.is_some())
             {
-                // The same folder, changed here: what else changed in it still follows.
-                let now_at = match now {
-                    Some((Kind::Dir, at)) => Some(at),
-                    _ => None,
-                };
-                self.dir(child, now_at)?;
+                if was_dir.is_some() && node.synced == was_dir {
+                    // The same folder, changed here: what else changed in it still follows.
+                    self.dir(child, now_dir)?;
+                } else {
+                    // Another folder in its place: it merges with what was and is there.
+                    self.changed_dir(child, was_dir, now_dir)?;
+                }
             } else if ours.is_none()
-                && let Some((Kind::Dir, was_at)) = was
-                && let Some((Kind::Dir, now_at)) = now
+                && let (Some(was_at), Some(now_at)) = (was_dir, now_dir)
                 && was_at != now_at
             {
                 // Removed here, and changed by another writer: the folder stays for what
@@ -316,6 +369,9 @@ impl<'a> Plan<'a> {
             at: if unchanged_folder { theirs } else { None },
             synced: theirs,
             listed,
+            // A folder that wasn't changed here, merged with another: its node no longer
+            // lists its children, so its next Commit writes it.
+            changed: was.is_some() && node.dirty.is_none(),
         });
         Ok(())
     }
@@ -429,6 +485,14 @@ fn unchanged(ours: Option<&Node>, was: Option<(Kind, Location)>) -> bool {
     }
 }
 
+/// Where the folder `child` is, if it is a folder.
+fn dir_at(child: Option<(Kind, Location)>) -> Option<Location> {
+    match child {
+        Some((Kind::Dir, at)) => Some(at),
+        _ => None,
+    }
+}
+
 fn node_kind(node: &Node) -> Kind {
     match node.kind() {
         NodeKind::Dir => Kind::Dir,
@@ -499,6 +563,7 @@ fn apply(state: &mut State, actions: Vec<Action>) -> Result<Vec<(Arc<FileNode>, 
                 at,
                 synced,
                 listed,
+                changed,
             } => {
                 let node = state.node_mut(id)?;
                 if let Some(at) = at {
@@ -507,6 +572,10 @@ fn apply(state: &mut State, actions: Vec<Action>) -> Result<Vec<(Arc<FileNode>, 
                 node.synced = synced;
                 if listed {
                     node.mtime = now;
+                }
+                if changed {
+                    let generation = state.next_gen();
+                    state.touch(id, generation);
                 }
             }
             Action::Restore { dir, name, tree } => restore(state, dir, name, tree, now)?,
@@ -524,16 +593,7 @@ fn add(
     at: Location,
     now: SystemTime,
 ) -> Result<()> {
-    let body = match kind {
-        Kind::Dir => Body::Dir(None),
-        Kind::File => Body::File(None),
-    };
-    let mut node = Node::new(dir, name.clone(), now, body);
-    node.at = Some(at);
-    if kind == Kind::Dir {
-        node.synced = Some(at);
-    }
-    let id = state.push(node);
+    let id = state.push(Node::unloaded(dir, name.clone(), kind, at, now));
     state.children_mut(dir)?.insert(name, id);
     Ok(())
 }

@@ -335,6 +335,51 @@ fn a_folder_with_a_pending_delete_stays_gone_when_the_other_writer_only_edited_i
 }
 
 #[test]
+fn a_folder_both_writers_made_shows_what_both_put_in_it_and_keeps_it_after_committing() {
+    let fixture = Fixture::new();
+    let a = fixture.mount();
+    let b = fixture.mount_with(Duration::from_secs(3600));
+    b.view.mkdir(ROOT, "x").unwrap();
+    b.save("x/b.txt", b"b's");
+
+    a.view.mkdir(ROOT, "x").unwrap();
+    a.save("x/a.txt", b"a's");
+    a.commit();
+    b.view.follow(fixture.moved()).unwrap();
+
+    assert_eq!(b.names("x"), ["a.txt", "b.txt"]);
+    a.unmount();
+    b.unmount();
+    let c = fixture.mount();
+    assert_eq!(c.names("x"), ["a.txt", "b.txt"]);
+    c.unmount();
+}
+
+#[test]
+fn a_folder_renamed_over_another_takes_in_what_the_other_writer_added_there() {
+    let fixture = Fixture::new();
+    let setup = fixture.mount();
+    setup.view.mkdir(ROOT, "doc").unwrap();
+    setup.unmount();
+    let a = fixture.mount();
+    let b = fixture.mount_with(Duration::from_secs(3600));
+    b.view.mkdir(ROOT, "tmp").unwrap();
+    b.save("tmp/mine.txt", b"b's");
+    b.view.rename(ROOT, "tmp", ROOT, "doc").unwrap();
+
+    a.save("doc/theirs.txt", b"a's");
+    a.commit();
+    b.view.follow(fixture.moved()).unwrap();
+
+    assert_eq!(b.names("doc"), ["mine.txt", "theirs.txt"]);
+    a.unmount();
+    b.unmount();
+    let c = fixture.mount();
+    assert_eq!(c.names("doc"), ["mine.txt", "theirs.txt"]);
+    c.unmount();
+}
+
+#[test]
 fn a_rename_with_pending_changes_keeps_the_new_name_only() {
     let fixture = Fixture::with(&[("draft.md", b"base")]);
     let a = fixture.mount();
@@ -376,6 +421,28 @@ fn after_its_own_commit_a_mount_ignores_moves_until_it_hears_the_head_now() {
     assert_eq!(b.names(""), ["a.txt", "b.txt"]);
     assert_eq!(b.view.head(), fixture.coordinator.head());
     a.unmount();
+    b.unmount();
+}
+
+#[test]
+fn an_answer_asked_for_before_the_mounts_latest_commit_is_not_taken_as_the_head_now() {
+    let fixture = Fixture::new();
+    let b = fixture.mount();
+    b.save("one.txt", b"1");
+    b.commit();
+    assert!(b.view.take_head_request());
+    let first_answer = fixture.current();
+    b.save("two.txt", b"2");
+    b.commit();
+
+    // The answer to the ask made before the second Commit only arrives now.
+    b.view.follow(first_answer).unwrap();
+    assert_eq!(b.names(""), ["one.txt", "two.txt"]);
+    assert!(b.view.take_head_request(), "b asks again");
+
+    b.view.follow(fixture.current()).unwrap();
+    assert_eq!(b.view.head(), fixture.coordinator.head());
+    assert_eq!(b.names(""), ["one.txt", "two.txt"]);
     b.unmount();
 }
 

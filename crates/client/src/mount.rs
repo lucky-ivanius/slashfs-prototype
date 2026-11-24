@@ -573,7 +573,7 @@ impl<A: MountAdapter> Mount<'_, A> {
             Box::new(move || view.status())
         });
         memory::watch(&view, Arc::clone(&env.memory), env.timings.memory_poll);
-        let live = live::LiveSync::start(
+        let live = live::Follower::start(
             Arc::clone(&view),
             Arc::clone(&directory),
             self.drive.drive.id,

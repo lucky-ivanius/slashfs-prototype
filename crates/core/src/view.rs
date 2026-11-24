@@ -225,7 +225,7 @@ pub struct DriveView<S> {
     /// not upload a Chunk the Drive already holds (ADR-0002).
     known: Mutex<HashMap<ChunkId, Location>>,
     /// Held while a Head heard over Live Sync is being followed, so only one is at a time.
-    following: Mutex<()>,
+    follow_lock: Mutex<()>,
 }
 
 /// The tree and the Commit bookkeeping, under one lock.
@@ -250,12 +250,12 @@ struct State {
     /// merged with another writer's.
     base: Option<Head>,
     commit: CommitState,
-    sync: SyncState,
+    live: LiveSyncState,
 }
 
 /// Where the view is with Live Sync.
 #[derive(Default)]
-struct SyncState {
+struct LiveSyncState {
     /// A Head is being followed, so no Commit may start until it is done.
     following: bool,
     /// Heads that moved are ignored until the Durable Object says what the Head is now. Set
@@ -263,6 +263,12 @@ struct SyncState {
     awaiting_current: bool,
     /// Whether to ask the Durable Object what the Head is now.
     ask: bool,
+    /// How many answers saying what the Head is now are still to come: one for each time
+    /// the view asked, and the first word of a new connection.
+    answers_due: u32,
+    /// How many of those were asked for before the latest Commit ended, so may be older
+    /// than it. Answers come in the order they were asked for, so these come first.
+    stale_answers: u32,
 }
 
 #[derive(Default)]
@@ -329,6 +335,20 @@ impl Node {
             Body::File(_) => NodeKind::File,
         }
     }
+
+    /// A child of `parent` not looked into yet, whose committed node is at `at`.
+    fn unloaded(parent: NodeId, name: String, kind: Kind, at: Location, mtime: SystemTime) -> Self {
+        let body = match kind {
+            Kind::Dir => Body::Dir(None),
+            Kind::File => Body::File(None),
+        };
+        let mut node = Self::new(parent, name, mtime, body);
+        node.at = Some(at);
+        if kind == Kind::Dir {
+            node.synced = Some(at);
+        }
+        node
+    }
 }
 
 impl<S: Storage + Send + Sync + 'static> DriveView<S> {
@@ -366,11 +386,11 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 head,
                 base: head,
                 commit: CommitState::default(),
-                sync: SyncState::default(),
+                live: LiveSyncState::default(),
             }),
             changed: Condvar::new(),
             known: Mutex::new(HashMap::new()),
-            following: Mutex::new(()),
+            follow_lock: Mutex::new(()),
         }
     }
 
@@ -853,7 +873,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         }
         state.head = Some(landed.head);
         state.base = Some(landed.base);
-        state.sync.commit_ended();
+        state.live.commit_ended();
         let commit = &mut state.commit;
         commit.in_flight = false;
         commit.last = Some(landed.record);
@@ -872,7 +892,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         if let Error::HeadMoved { current } = err {
             state.head = *current;
         }
-        state.sync.commit_ended();
+        state.live.commit_ended();
         let commit = &mut state.commit;
         commit.in_flight = false;
         commit.last_error = Some(crate::commit::describe(err));
@@ -1152,15 +1172,8 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             }
             let mut children = BTreeMap::new();
             for (child_at, entry) in entries {
-                let body = match entry.kind {
-                    Kind::Dir => Body::Dir(None),
-                    Kind::File => Body::File(None),
-                };
-                let mut node = Node::new(dir, entry.name.clone(), self.started, body);
-                node.at = Some(child_at);
-                if entry.kind == Kind::Dir {
-                    node.synced = Some(child_at);
-                }
+                let node =
+                    Node::unloaded(dir, entry.name.clone(), entry.kind, child_at, self.started);
                 children.insert(entry.name, state.push(node));
             }
             state.node_mut(dir)?.body = Body::Dir(Some(children));
@@ -1396,7 +1409,7 @@ impl State {
     /// for `config.idle`, or straight away if enough is Pending or the view is draining,
     /// but never before a failed Commit's retry time.
     fn commit_due(&self, config: &CommitConfig) -> Option<Instant> {
-        if !self.pending() || self.commit.in_flight || self.sync.following {
+        if !self.pending() || self.commit.in_flight || self.live.following {
             return None;
         }
         let earliest = if self.commit.draining
