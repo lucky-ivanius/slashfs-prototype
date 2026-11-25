@@ -10,6 +10,8 @@
 //   - CLERK_SECRET_KEY: same page. A secret: see .dev.vars.example.
 //   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `slashfs` CLI app >
 //     Client ID. The CLI signs in through that app; the Coordinator refuses tokens from others.
+//   - API keys must be on (Configure > API keys): Agents sign in with keys the Coordinator
+//     makes through CLERK_SECRET_KEY (ADR-0018).
 // Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",

@@ -6,8 +6,9 @@
 > v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
-> Lease (ADR-0011) in #79, Live Sync arrived in #80, and onboarding without a phrase and the
-> Recovery Key in #82. The Coordinator was called the
+> Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
+> Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
+> (#85). The Coordinator was called the
 > Relayer (`relayer/`) until #76 renamed it.
 
 ---
@@ -227,8 +228,27 @@ unwrapped keys. It provides:
   - `POST /v1/drives` names the Workspace and the Drive Key Generation the key was wrapped
     for. A Workspace the caller isn't a Member of, or that isn't set up, answers
     `workspace_not_found`; another generation than the Workspace's answers `old_generation`.
-  - Routes for Members' sealed keys, Agents and new generations, and the Clerk webhook, are
-    added by #75's tickets.
+  - `GET /v1/workspaces/:workspaceId/agents` lists a Workspace's Agents for its Admin, each
+    with its name, public key, Drives and their access, and `createdAt` and
+    `lastConnectedAt` in milliseconds (to the minute). `POST` makes one from a name, the
+    Agent's X25519 public key and, for each chosen Drive, its access (`read_write` or
+    `read_only`), Drive Key Generation and HPKE-sealed Drive Key. The Coordinator checks
+    every Drive first, then makes a Clerk API key whose subject is the Workspace (the account
+    for a personal one) and whose claims name the Agent and the Workspace, and answers with
+    the Agent and the key, once. `DELETE …/agents/:agentId` revokes the key, forgets its
+    cache entry, takes away its grants and closes its Live Sync sockets. A failure in Clerk
+    changes nothing.
+  - An Agent calls with its API key (`ak_…`) as the bearer token. The Coordinator accepts it
+    only if Clerk verifies it, it carries the Agent claim for the Workspace that is its
+    subject, it is the key made for the Agent the claim names, and that Agent is still in its
+    Workspace. Clerk's answer is kept for 5 minutes in a Durable Object named by the key's
+    SHA-256. An Agent reaches only `GET /v1/drives`, which lists its Drives with their sealed
+    keys and access, `GET /v1/drives/:driveId`, `PUT …/head` and `…/live` for those Drives,
+    and `POST /v1/commits`. A read-only Agent's Head moves and Commits are refused with
+    `read_only`, and every other route answers `not_for_agents`. Its uploads count against
+    the account that owns its Workspace.
+  - Routes for Members' sealed keys and new generations, and the Clerk webhook, are added by
+    #75's tickets.
 
 ## 5. Data model and flows
 
@@ -248,7 +268,8 @@ unwrapped keys. It provides:
 - Each **Drive Key** is 256 random bits, wrapped under its Workspace Key with
   XChaCha20-Poly1305 and stored in the Drive's Durable Object. The wrapped key also seals the
   Drive's name, and is bound to the Drive ID, so it only unwraps for its own Drive (ADR-0009).
-  It is also sealed with HPKE to each Agent that uses the Drive (ADR-0018).
+  It is also sealed with HPKE to each Agent that uses the Drive (ADR-0018), with the Drive
+  ID and its Drive Key Generation in the HPKE `info`, and the Drive's name with it.
 - **Drive Key Generations.** Removing a Member or an Agent starts a new generation. Each new
   Drive Key holds the previous one, encrypted under it, so the newest opens all older ones
   ([ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md)).
@@ -405,7 +426,9 @@ files only.
   an Admin creates an Agent in the app for chosen Drives of the Workspace, each read-only or
   read-write. The Admin's Mac makes the Agent's key pair and seals each chosen Drive Key to it.
   The Coordinator creates a Clerk API key for it. The app shows the Agent token once, and the
-  sandbox gives it to the Linux CLI as `SLASHFS_AGENT_TOKEN`. A read-only Agent's mount is
+  sandbox gives it to the Linux CLI as `SLASHFS_AGENT_TOKEN`. The token is `sfagent1_`
+  followed by the Agent's 32-byte X25519 secret key and the API key, in URL-safe base64
+  without padding, so it pastes as one shell word. A read-only Agent's mount is
   read-only, and its Head moves are refused. Tokens don't expire. Removing the Agent revokes
   its API key at once.
 - **Another Mac.** A Mac on the same Apple Account gets the Master Key through iCloud Keychain,
@@ -501,9 +524,11 @@ so that it can stop a logout, restart or shutdown (§5.7).
   ones at launch.
 - **Notices.** When the account is removed from a Workspace, a notification says its Drives
   were unmounted.
-- **Agents window** (Admins only): lists each Agent with its Drives, their access and when it
-  last connected. "New Agent…" picks Drives and access, then shows the Agent token once with
-  Copy. "Remove" removes the Agent.
+- **Agents window** (Admins only): lists each Agent, newest first, with its name, its Drives,
+  their access and when it last connected. "New Agent…" asks for a name and, for each Drive,
+  "Not used", "Read-only" or "Read and write", then shows the Agent token once with Copy,
+  with the window kept out of screen sharing. "Remove" removes the Agent after a warning that
+  its token stops working at once.
 - **Wording.** The UI says "uploaded", never "saved", "Commit" or "Pending", since a file is
   already saved once it is encrypted in RAM (ADR-0005). It names Members by their account name.
 - **Quit, Sign Out and updates** unmount every Drive and wait until nothing is Pending. A
