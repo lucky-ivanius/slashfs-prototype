@@ -2,7 +2,7 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Quit, Sign Out and Remove This Mac unmount every Drive and wait, in one window, until
+/// Quit and Sign Out unmount every Drive and wait, in one window, until
 /// each has uploaded what it had left (SPEC §5.8).
 @MainActor
 struct MenuModelUploadWaitTests {
@@ -244,10 +244,10 @@ struct MenuModelUploadWaitTests {
 
     // MARK: Sign Out
 
-    @Test func signingBackInAfterSignOutOpensTheDrivesWithNoRecoveryPhrase() async throws {
+    @Test func signingBackInAfterSignOutOpensTheDrivesWithNoRecoveryKey() async throws {
         let model = try await uploading()
         await model.signOut()
-        #expect(client.keptPhrase == FakeClient.phrase)
+        #expect(client.keptKey == FakeClient.key)
 
         let signingIn = Task { await model.startSignIn() }
         try await waitUntil { client.isWaitingForBrowser }
@@ -259,107 +259,18 @@ struct MenuModelUploadWaitTests {
         #expect(client.mounts.sorted() == ["photos", "photos", "work", "work"])
     }
 
-    // MARK: Remove This Mac
-
-    @Test func removeThisMacWarnsThatTheRecoveryPhraseIsNeededToComeBack() async throws {
-        let model = try await uploading()
-
-        #expect(model.canRemoveThisMac)
-        #expect(
-            model.removeThisMacWarning
-                == Warning(
-                    title: "Remove this Mac from slashfs?",
-                    message: "slashfs signs out and deletes your Master Key from this Mac. To open your Drives here again, you’ll need your Recovery Phrase.",
-                    confirm: "Remove This Mac", cancel: "Cancel"))
-    }
-
-    @Test func removingThisMacWaitsForUploadsThenDeletesTheMasterKeyAndSetupAsksForThePhrase() async throws {
-        let model = try await uploading()
-
-        let removing = try await waiting { await model.removeThisMac() }
-        #expect(model.uploadWaitTitle == "Uploading before removing this Mac")
-        #expect(model.leaveAnywayButton == "Remove Anyway…")
-        #expect(model.leaveAnywayWarning?.title == "Remove this Mac without uploading?")
-        #expect(model.leaveAnywayWarning?.confirm == "Remove Anyway")
-        #expect(!model.canRemoveThisMac)
-        client.letUnmountingAllFinish()
-        await removing.value
-
-        #expect(client.calls == ["unmountAll", "removeDevice"])
-        #expect(client.keptPhrase == nil)
-        #expect(toggles.driveIDs.isEmpty)
-        #expect(model.menu == [.button("Sign In…", .signIn)])
-
-        let signingIn = Task { await model.startSignIn() }
-        try await waitUntil { client.isWaitingForBrowser }
-        client.browserComesBack(with: .success(Account(name: "Ada Lovelace")))
-        await signingIn.value
-        #expect(model.onboarding == .choose)
-        #expect(model.menu.contains(.label("2 Drives need your Recovery Phrase")))
-        model.chooseRecover()
-        #expect(model.onboarding == .enterPhrase)
-    }
-
-    @Test func removingThisMacMidSetupForgetsHowFarSetupWent() async throws {
-        let model = try await uploading()
-        progress.progress = .explainingPrompt(driveIDs: ["work"])
-
-        await model.removeThisMac()
-
-        #expect(progress.progress == nil)
-        #expect(model.onboarding == .signIn)
-    }
-
-    @Test func aMacSignedOutCanStillBeRemoved() async throws {
-        let model = try await uploading()
-        await model.signOut()
-
-        await model.removeThisMac()
-
-        #expect(client.calls == ["unmountAll", "signOut", "unmountAll", "removeDevice"])
-        #expect(client.keptPhrase == nil)
-    }
-
-    @Test func aFailedRemovalStaysSignedInAndSaysWhy() async throws {
-        client.failRemovingTheDevice(with: .Failed(detail: "deleting the Master Key from the Keychain"))
-        let model = try await uploading()
-
-        await model.removeThisMac()
-
-        #expect(model.problem == .removeThisMacFailed("deleting the Master Key from the Keychain"))
-        #expect(model.removeThisMacProblemLines == [
-            "Couldn't remove this Mac", "deleting the Master Key from the Keychain",
-        ])
-        #expect(model.menu.prefix(2) == [
-            .label("Couldn't remove this Mac"), .label("deleting the Master Key from the Keychain"),
-        ])
-        #expect(model.menu.suffix(2) == [.label("Ada Lovelace"), .button("Sign Out", .signOut)])
-        #expect(toggles.driveIDs == ["work", "photos"])
-        #expect(model.canRemoveThisMac)
-    }
+    // MARK: Settings
 
     @Test func settingsSaysWhoThisMacIsSignedInAs() async throws {
         let model = try await uploading()
         #expect(model.thisMacLine == "Signed in as Ada Lovelace")
 
-        await model.removeThisMac()
+        await model.signOut()
 
         #expect(model.thisMacLine == "Not signed in")
     }
 
     @Test func aboutShowsTheVersionAndBuild() {
         #expect(MenuModel.version("0.1.0", build: "7") == "Version 0.1.0 (7)")
-    }
-
-    @Test func nothingIsRemovedWhileQuitting() async throws {
-        let model = try await uploading()
-        let quitting = try await waiting { await model.quit() }
-
-        #expect(!model.canRemoveThisMac)
-        client.letUnmountingAllFinish()
-        await quitting.value
-        await model.removeThisMac()
-
-        #expect(!client.calls.contains("removeDevice"))
     }
 }

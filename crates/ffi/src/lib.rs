@@ -12,11 +12,13 @@
 //! and returns Clerk's sign-in page for the app to open, [`Client::finish_sign_in`] waits
 //! for the user to finish there, and [`Client::cancel_sign_in`] stops the wait. Only one
 //! sign-in runs at a time. [`Client::sign_out`] deletes the session and keeps the Master
-//! Key; [`Client::remove_device`] deletes the Master Key too ("Remove This Mac…").
+//! Key. Nothing deletes the Master Key, which iCloud Keychain syncs to the user's other
+//! Macs (ADR-0019).
 //!
 //! The API carries no macOS types, though the secret store behind it is the macOS data
-//! protection keychain, or for an ad hoc Debug build the login keychain. It has no tests of its own: `slashfs-client`'s tests cover what it
-//! wraps, and the app's tests cover the Swift side.
+//! protection keychain, or for an ad hoc Debug build the login keychain. It has no tests of
+//! its own: `slashfs-client`'s tests cover what it wraps, and the app's tests cover the
+//! Swift side.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,13 +26,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use slashfs_client::SecretStore;
 use slashfs_client::drives::{DriveError, NameProblem};
 use slashfs_client::network::Services;
+use slashfs_client::recovery::RecoveryKeyError;
 use slashfs_client::sign_in::{self, CancelSignIn, ClerkApp, SignIn, SignInError};
 
 mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
 
-pub use drives::{CreatedDrive, DriveInfo, DriveList, MountListener, MountReport, MountState};
+pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, RecoveryKey};
 
 uniffi::setup_scaffolding!();
 
@@ -106,24 +109,23 @@ pub enum ClientError {
     /// The user already has a Drive with this name.
     #[error("there is already a Drive with that name")]
     DriveNameTaken,
-    /// The account has Drives this Mac can't open yet: the user must enter their Recovery
-    /// Phrase before making one.
-    #[error("the account has Drives this Mac can't open without the Recovery Phrase")]
-    NeedsRecoveryPhrase,
-    /// The account has no Drives, so a Recovery Phrase has nothing to open.
+    /// The account is set up, and this Mac has no Master Key that opens it: the user must
+    /// enter their Recovery Key before making a Drive.
+    #[error("the account has Drives this Mac can't open without the Recovery Key")]
+    NeedsRecoveryKey,
+    /// The account is not set up, so a Recovery Key has nothing to open.
     #[error("the account has no Drives to recover")]
     NothingToRecover,
-    /// The text is not a Recovery Phrase: the wrong number of words, a word that isn't one,
-    /// or words that don't fit together. Nothing was saved.
-    #[error("that is not a valid Recovery Phrase: {detail}")]
-    RecoveryPhraseInvalid {
-        /// What is wrong, in English, such as which word.
-        detail: String,
+    /// The text is not a Recovery Key, in either form. Nothing was saved.
+    #[error("that is not a Recovery Key: {problem:?}")]
+    RecoveryKeyInvalid {
+        /// What is wrong with it.
+        problem: RecoveryKeyProblem,
     },
-    /// The Recovery Phrase is valid but opens none of the account's Drives. Nothing was
-    /// saved.
-    #[error("the Recovery Phrase opens none of the account's Drives")]
-    RecoveryPhraseOpensNoDrives,
+    /// The Recovery Key is valid but does not open the account: it is another account's.
+    /// Nothing was saved.
+    #[error("the Recovery Key does not open the account's Drives")]
+    WrongRecoveryKey,
     /// Anything else, such as the network or the Keychain failing.
     #[error("{detail}")]
     Failed {
@@ -149,6 +151,58 @@ pub enum DriveNameProblem {
     ControlCharacter,
 }
 
+/// What is wrong with text entered as a Recovery Key, for the app to word. Positions and
+/// counts are of words for the 24 words, and of characters without dashes for the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RecoveryKeyProblem {
+    /// It reads as words, but not 24 of them.
+    WordCount {
+        /// How many words it has.
+        found: u32,
+    },
+    /// A word is not a Recovery Key word.
+    UnknownWord {
+        /// Which word, counted from 1.
+        position: u32,
+    },
+    /// Every word is a Recovery Key word, but they don't fit together: one is mistyped.
+    WordsDontFit,
+    /// It reads as a code, but not one of 56 characters.
+    CodeLength {
+        /// How many characters it has.
+        found: u32,
+    },
+    /// A character can't be in a code.
+    CodeCharacter {
+        /// Which character, counted from 1.
+        position: u32,
+    },
+    /// The code's checksum doesn't match: a character is mistyped.
+    CodeChecksum,
+}
+
+impl From<RecoveryKeyError> for RecoveryKeyProblem {
+    fn from(error: RecoveryKeyError) -> Self {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        match error {
+            RecoveryKeyError::WordCount { found } => Self::WordCount {
+                found: count(found),
+            },
+            RecoveryKeyError::UnknownWord { position } => Self::UnknownWord {
+                position: count(position),
+            },
+            RecoveryKeyError::WordsDontFit => Self::WordsDontFit,
+            RecoveryKeyError::CodeLength { found } => Self::CodeLength {
+                found: count(found),
+            },
+            RecoveryKeyError::CodeCharacter { position } => Self::CodeCharacter {
+                position: count(position),
+            },
+            RecoveryKeyError::CodeChecksum => Self::CodeChecksum,
+        }
+    }
+}
+
 impl From<NameProblem> for DriveNameProblem {
     fn from(problem: NameProblem) -> Self {
         match problem {
@@ -170,16 +224,14 @@ impl From<anyhow::Error> for ClientError {
                     problem: (*problem).into(),
                 },
                 DriveError::NameTaken(_) => Self::DriveNameTaken,
-                DriveError::NeedsRecoveryPhrase { .. } => Self::NeedsRecoveryPhrase,
+                DriveError::NeedsRecoveryKey { .. } => Self::NeedsRecoveryKey,
                 DriveError::NothingToRecover => Self::NothingToRecover,
-                DriveError::PhraseOpensNoDrives => Self::RecoveryPhraseOpensNoDrives,
+                DriveError::WrongRecoveryKey => Self::WrongRecoveryKey,
             };
         }
-        if let Some(slashfs_core::Error::RecoveryPhrase(detail)) =
-            error.downcast_ref::<slashfs_core::Error>()
-        {
-            return Self::RecoveryPhraseInvalid {
-                detail: detail.clone(),
+        if let Some(problem) = error.downcast_ref::<RecoveryKeyError>() {
+            return Self::RecoveryKeyInvalid {
+                problem: (*problem).into(),
             };
         }
         Self::Failed {
@@ -256,9 +308,11 @@ impl Client {
         let network = config.network.into();
         let services = Services::for_network(network)?;
         let secrets = secret_store(config)?;
+        let drives =
+            drives::DriveState::new(network, services.clerk.clone(), Arc::clone(&secrets))?;
         Ok(Arc::new(Self {
             app: services.clerk,
-            drives: Arc::new(drives::DriveState::new(network, Arc::clone(&secrets))?),
+            drives: Arc::new(drives),
             secrets,
             sign_in: Mutex::default(),
             next_sign_in_id: AtomicU64::default(),
@@ -348,7 +402,7 @@ impl Client {
 
     /// Signs this Mac out: cancels any sign-in, forgets the Coordinator and 0G connections, and
     /// deletes the session from the Keychain. The Master Key stays, so signing back in
-    /// needs no Recovery Phrase. Drives still mounted can't upload after this, so unmount
+    /// needs no Recovery Key. Drives still mounted can't upload after this, so unmount
     /// them first ([`Client::unmount_all`]).
     ///
     /// # Errors
@@ -360,23 +414,6 @@ impl Client {
         let app = self.app.clone();
         let secrets = Arc::clone(&self.secrets);
         on_thread(move || sign_in::sign_out(&app, secrets.as_ref())).await??;
-        Ok(())
-    }
-
-    /// Takes this device off slashfs: signs out as [`Client::sign_out`] does, and deletes
-    /// the Master Key from the Keychain too, so opening the Drives here again needs the
-    /// Recovery Phrase. It needs no sign-in. Unmount the Drives first
-    /// ([`Client::unmount_all`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Failed`] if the Keychain can't be written.
-    pub async fn remove_device(&self) -> Result<(), ClientError> {
-        self.cancel_sign_in();
-        self.drives.disconnect();
-        let app = self.app.clone();
-        let secrets = Arc::clone(&self.secrets);
-        on_thread(move || sign_in::remove_device(&app, secrets.as_ref())).await??;
         Ok(())
     }
 }

@@ -2142,6 +2142,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bip39",
  "libc",
  "mockito",
  "nfsserve",
@@ -2166,7 +2167,6 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "bincode",
- "bip39",
  "blake3",
  "chacha20poly1305",
  "fastcdc",
@@ -2200,6 +2200,7 @@ dependencies = [
  "slashfs-core",
  "thiserror",
  "tokio",
+ "tracing",
  "uniffi",
 ]
 

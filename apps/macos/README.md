@@ -67,17 +67,27 @@ copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`, set your team I
 `xcodegen generate` again. Xcode makes the provisioning profile the keychain access group
 needs.
 
-At a launch that needs it, the app opens its setup window: sign in, then "Create a Drive" (a
-first Mac) or "Enter Recovery Phrase" (another Mac). Create names the first Drive, shows its
-24-word Recovery Phrase, and asks for 3 of its words, picked at random, before going on.
-Recover takes the phrase, and a wrong one keeps nothing; the right one lists the account's
-Drives to pick. Both paths then explain the macOS network-volume prompt, mount the Drives and
-open them in Finder. The app keeps the step in its user defaults, with Drive IDs but never a
-name or a word of the phrase, so a relaunch resumes there; the phrase itself is read back
-from the Keychain only while setup shows it. While it shows the phrase, the window is left
-out of screenshots and screen sharing. Until setup is over, the menu has "Continue Setup…".
+At a launch that needs it, the app opens its setup window, which shows no phrase and no key
+(ADR-0019). After signing in, the Drives on the account decide the next step:
 
-The setup, "New Drive…", wait and Settings windows take slashfs.com's look (DESIGN.md in the
+- A new account names its first Drive. That makes the Master Key, kept in the Keychain.
+- A Mac whose Keychain already has the Master Key, through iCloud Keychain, picks which of
+  the account's Drives to mount.
+- A Mac without it, for an account that is set up, asks for the Recovery Key, as the 24 words
+  or the code. A wrong one keeps nothing; the right one lists the Drives to pick. "Check
+  Again" lists the Drives again, in case iCloud Keychain has brought the key meanwhile.
+
+Every path then explains the macOS network-volume prompt, mounts the Drives and opens them in
+Finder. The app keeps the step in its user defaults, with Drive IDs but never a name or a
+key, so a relaunch resumes there. While it asks for the Recovery Key, the window is left out
+of screenshots and screen sharing. Until setup is over, the menu has "Continue Setup…".
+
+With a keychain access group, the Master Key is a synchronizable item, so iCloud Keychain
+carries it to the user's other Macs; the session and the device ID stay on this Mac. A Debug
+build signed ad hoc keeps everything in the login keychain, which doesn't sync, so a second
+Mac on such a build enters the Recovery Key.
+
+The setup, "New Drive…", wait, Recovery Key and Settings windows take slashfs.com's look (DESIGN.md in the
 slashfs-website repo): a dark ground, hairlines, and one lime button per screen. The menu
 stays a native menu.
 
@@ -98,19 +108,25 @@ the Drives toggled on in its user defaults, never their names, and mounts them a
 launch. Ejecting a Drive in Finder toggles it off. "New Drive…", under the Drives, asks
 for a name and makes a Drive that starts toggled on and opens in Finder once it is mounted.
 
-Quit, Sign Out and Settings' "Remove This Mac…" share one wait: they unmount every Drive and
+Quit and Sign Out share one wait: they unmount every Drive and
 wait until each has uploaded what it had left. If anything is left, a window lists each Drive
 with what it has left to upload and closes by itself once nothing is; meanwhile the menu says
-"Quitting once everything is uploaded…" (or signing out, or removing this Mac) and reopens
-the window. "Quit Anyway…" ("Sign Out Anyway…", "Remove Anyway…") warns what is lost, then
+"Quitting once everything is uploaded…" (or signing out) and reopens
+the window. "Quit Anyway…" ("Sign Out Anyway…") warns what is lost, then
 gives up on it, and goes on within 2 seconds even if the Client hasn't finished unmounting
-the Drives, as offline. Sign Out then deletes the session and keeps the Master Key, so signing back in on this Mac needs no Recovery Phrase. "Remove This Mac…"
-first warns that the Recovery Phrase is needed to come back, then deletes the Master Key too,
-and forgets the toggles and any setup progress. Quitting while Sign Out waits quits once
+the Drives, as offline. Sign Out then deletes the session and keeps the Master Key, so
+signing back in on this Mac needs no Recovery Key. Nothing deletes the Master Key: it syncs,
+and deleting it here would delete it on every Mac. Quitting while Sign Out waits quits once
 signed out.
 
-Settings has "Remove This Mac…", "Launch at login" and About, with the version, each a
-hairline row.
+Settings has who this Mac is signed in as, "Show Recovery Key…", "Launch at login" and
+About, with the version, each a hairline row. "Show Recovery Key…" asks for the Mac's login
+password or Touch ID, then opens a window with the 24 words and the code, each with Copy.
+Copy marks the pasteboard item concealed, so clipboard managers that honour the marker keep
+no history of it, and the window is left out of screenshots and screen sharing. The first
+mount on each Mac records a random device ID with the Coordinator. While only one Mac has
+opened the account's Drives and the user hasn't copied the key, the menu has "Copy Your
+Recovery Key…"; a Copy, or a second Mac opening a Drive, ends it on every Mac.
 
 ## Launch at login and restarts
 

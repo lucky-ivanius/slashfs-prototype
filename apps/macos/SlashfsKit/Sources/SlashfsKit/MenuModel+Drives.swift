@@ -135,6 +135,7 @@ extension MenuModel {
             guard case .signedIn = signIn else { return }
             drives = .listed(list)
             await tellLostChanges(in: list, with: client)
+            await refreshRecoveryKeyReminder(with: client)
             for drive in list.drives where toggledOn.contains(drive.id) {
                 if let report = mounts[drive.id], !report.isOver { continue }
                 await mount(drive.id, with: client)
@@ -169,6 +170,7 @@ extension MenuModel {
         }
         openMountedDrives()
         checkSetUpDrivesOpened()
+        refreshRecoveryKeyReminderOnceMounted()
     }
 
     func remember(_ id: String, on: Bool) {
@@ -223,8 +225,8 @@ extension MenuModel {
                 entries.append(
                     .label(
                         list.unopened == 1
-                            ? String(localized: "1 Drive needs your Recovery Phrase")
-                            : String(localized: "\(list.unopened) Drives need your Recovery Phrase")))
+                            ? String(localized: "1 Drive needs your Recovery Key")
+                            : String(localized: "\(list.unopened) Drives need your Recovery Key")))
             } else if entries.isEmpty {
                 entries.append(.label(String(localized: "No Drives yet")))
             }

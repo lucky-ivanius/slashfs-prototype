@@ -1,8 +1,8 @@
 //! Where a device keeps the user's Master Key (SPEC §5.1): its [`SecretStore`].
 //!
 //! There is one Master Key per account, kept under [`SecretKind::MasterKey`], so two
-//! accounts signed in on one device never share one. Deleting it takes the Master Key off
-//! the device; [`recover`](crate::drives::recover) puts it back from the Recovery Phrase.
+//! accounts signed in on one device never share one. [`recover`](crate::drives::recover)
+//! puts it on a device that lacks it from the Recovery Key.
 
 use std::sync::Arc;
 
@@ -65,7 +65,8 @@ impl MasterKeys {
             .save(SecretKind::MasterKey, &self.item(user_id), &key.to_bytes())
     }
 
-    /// Takes the account's Master Key off the device.
+    /// Takes the account's Master Key off the device, as when one made here lost the race to
+    /// set the account up.
     ///
     /// # Errors
     ///

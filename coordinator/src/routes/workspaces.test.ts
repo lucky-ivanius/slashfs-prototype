@@ -45,6 +45,8 @@ describe("the account's public key", () => {
     expect(await json(call("GET", "/v1/account", alice))).toEqual({
       userId: alice.userId,
       publicKey: null,
+      devices: 0,
+      recoveryKeyCopied: false,
     });
 
     const stored = await call("PUT", "/v1/account/key", {
@@ -53,11 +55,14 @@ describe("the account's public key", () => {
     });
 
     expect(stored.status).toBe(200);
-    expect(await stored.json()).toEqual({ userId: alice.userId, publicKey: publicKey(1) });
-    expect(await json(call("GET", "/v1/account", alice))).toEqual({
+    const account = {
       userId: alice.userId,
       publicKey: publicKey(1),
-    });
+      devices: 0,
+      recoveryKeyCopied: false,
+    };
+    expect(await stored.json()).toEqual(account);
+    expect(await json(call("GET", "/v1/account", alice))).toEqual(account);
   });
 
   it("takes the same key again, and refuses another one, keeping the first", async () => {
@@ -275,6 +280,8 @@ describe("the account and Workspace routes without a sign-in", () => {
   it.each([
     ["GET", "/v1/account"],
     ["PUT", "/v1/account/key"],
+    ["PUT", `/v1/account/devices/0x${"ab".repeat(16)}`],
+    ["PUT", "/v1/account/recovery-key-copied"],
     ["GET", "/v1/workspaces"],
     ["PUT", "/v1/workspaces/personal"],
   ])("%s %s refuses the call", async (method, path) => {

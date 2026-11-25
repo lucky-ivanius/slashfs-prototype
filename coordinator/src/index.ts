@@ -13,7 +13,8 @@
  * - `GET /health`: liveness and the configured 0G network.
  * - `POST /v1/commits`: pays for one Commit's Packs, to a Drive in one of the caller's
  *   Workspaces.
- * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in.
+ * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in, the devices
+ *   that have opened their Drives, and whether they copied their Recovery Key.
  * - `/v1/workspaces`: lists the caller's Workspaces, and sets up their personal one.
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.

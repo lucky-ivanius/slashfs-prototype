@@ -139,9 +139,7 @@ impl World {
     fn new() -> Self {
         let directory = Arc::new(FakeDirectory::default());
         let keys = Arc::new(MemorySecrets::default()).master_keys();
-        let drive = drives::init(directory.as_ref(), &keys, "Drive")
-            .unwrap()
-            .drive;
+        let drive = drives::init(directory.as_ref(), &keys, "Drive").unwrap();
         Self {
             net: Arc::new(Net::default()),
             directory,

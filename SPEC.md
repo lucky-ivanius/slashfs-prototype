@@ -6,7 +6,8 @@
 > v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
-> Lease (ADR-0011) in #79, and Live Sync arrived in #80. The Coordinator was called the
+> Lease (ADR-0011) in #79, Live Sync arrived in #80, and onboarding without a phrase and the
+> Recovery Key in #82. The Coordinator was called the
 > Relayer (`relayer/`) until #76 renamed it.
 
 ---
@@ -131,8 +132,9 @@ One Cargo workspace:
   a UI can show, and no macOS types.
 - `crates/cli`: the `slashfs` binary, a thin front end over `slashfs-client`. On Linux it is
   published for Agents (x86_64 and arm64), signs in only with `SLASHFS_AGENT_TOKEN`, and offers
-  `mount`, `status` and `unmount`. On macOS it is internal (`login`, `init`, `recover`, `mount`,
-  `unmount`, `status`, and the development commands `seed` and `cat`) and not published.
+  `mount`, `status` and `unmount`. On macOS it is internal (`login`, `init`, `recover`,
+  `recovery-key`, `mount`, `unmount`, `status`, and the development commands `seed` and
+  `cat`) and not published.
   Commands name a Drive; the Head and the wrapped keys come from the Coordinator.
 
 Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
@@ -211,7 +213,13 @@ unwrapped keys. It provides:
   - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
     sets the account up. The same key again changes nothing; another one is refused with
     `account_key_exists`, which tells a second Mac setting up the account at the same time
-    to recover instead. `GET /v1/account` reads it back.
+    to recover instead. `GET /v1/account` reads it back, with `devices`, how many Macs have
+    opened the account's Drives, and `recoveryKeyCopied`.
+  - `PUT /v1/account/devices/:deviceId` records that the Mac with that random device ID (16
+    bytes of hex) opened one of the account's Drives; the app sends it at its first mount.
+    `PUT /v1/account/recovery-key-copied` records that the user copied their Recovery Key.
+    Both change nothing when sent again, and answer like `GET /v1/account`. An account
+    keeps at most 100 device IDs.
   - `GET /v1/workspaces` lists the caller's Workspaces that are set up, each with its Drive
     Key Generation and wrapped Workspace Key. `PUT /v1/workspaces/personal` sets up the
     caller's personal Workspace, whose ID is their Clerk user ID, at generation 1. A retry
@@ -250,8 +258,12 @@ unwrapped keys. It provides:
 - Unwrapped keys exist only in the RAM of a device using the Drive. The Keychain holds the
   session, the Master Key and the device ID, never a Workspace Key or Drive Key.
 - **The Recovery Key** is the Master Key written out, as 24 BIP39 words and as a code with a
-  checksum. Both stand for the same 256 bits (§5.8).
-- **The CLI on macOS** (`slashfs init` and `slashfs recover`) does the same as onboarding.
+  checksum. Both stand for the same 256 bits (§5.8). The code is the Master Key followed by
+  the first 3 bytes of its SHA-256, as 56 Crockford base32 characters in groups of 4, such
+  as `000G-40R4-…-63ED`; reading it ignores case, dashes and spaces. A wrong word, a wrong
+  character or a bad checksum is refused before the Coordinator is asked anything.
+- **The CLI on macOS** (`slashfs init` and `slashfs recover`) does the same as onboarding,
+  and `slashfs recovery-key` shows the Recovery Key.
 
 ### 5.2 Chunks and Packs
 
@@ -471,10 +483,11 @@ so that it can stop a logout, restart or shutdown (§5.7).
   1. Sign in with Clerk in the system browser.
   2. On a person's first sign-in, name the first Drive. The app creates the Master Key, the
      account key pair and the personal Workspace. On a Mac whose Keychain already has the
-     Master Key, through iCloud Keychain, this step is skipped. On a Mac without it, for an
-     account that already exists, the app asks for the Recovery Key (§5.6).
+     Master Key, through iCloud Keychain, this step is skipped, and the user picks which of
+     the account's Drives to mount. On a Mac without it, for an account that already exists,
+     the app asks for the Recovery Key (§5.6), then the user picks Drives.
   3. Explain the network-volume prompt (§8).
-  4. Mount the Drive and open it in Finder.
+  4. Mount the Drives and open them in Finder.
 - **Menu.** A top line says "Uploading 12.4 MB…" while anything is Pending and "All changes
   uploaded · 10:41" otherwise. The menu bar icon carries a badge while anything is Pending.
   Under it is each Drive the account can reach, grouped by Workspace when the account belongs
@@ -507,8 +520,9 @@ so that it can stop a logout, restart or shutdown (§5.7).
   request. Once nothing is Pending, the app quits, and the Mac logs out, restarts or shuts down.
 - **Settings:** Launch at login, check for updates automatically, "Show Recovery Key", and
   About. "Show Recovery Key" shows the 24 words and the code on one screen, each with Copy.
-  The app reminds the user to copy it while their account has opened Drives on only one Mac
-  and they haven't copied it. There is no "Remove This Mac…": deleting the synced Master Key
+  The app reminds the user to copy it, with "Copy Your Recovery Key…" in the menu, while
+  their account has opened Drives on only one Mac and they haven't copied it. Each Mac
+  records its random device ID with the Coordinator at its first mount (§4.2). There is no "Remove This Mac…": deleting the synced Master Key
   would delete it on every Mac, so giving a Mac away means erasing it. The mount location is
   not configurable.
 - **Distribution.** A notarized DMG. The app updates itself with Sparkle 2 from a signed

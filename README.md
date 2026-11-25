@@ -99,11 +99,12 @@ file, the later Commit wins (ADR-0014). Until Live Sync arrives, a mount shows w
 Commit only after a remount.
 Mounting at login belongs to the macOS app, not the CLI (ADR-0013).
 
-The first `init` creates your Master Key, keeps it in the Keychain, and prints it once as a
-24-word Recovery Phrase. Write it down. Each Drive's key goes to the Coordinator wrapped under the
-Master Key, and each Drive's Head lives there too, so commands take just the Drive name. On
-another Mac, or if the Keychain item `com.slashfs.master-key` is deleted, run `slashfs recover`
-and enter the phrase.
+The first `init` creates your Master Key and keeps it in the Keychain, showing nothing.
+`slashfs recovery-key` shows it as your Recovery Key: 24 words and a code that stand for the
+same key. Each Drive's key goes to the Coordinator wrapped under your personal Workspace's key,
+which is wrapped under the Master Key, and each Drive's Head lives there too, so commands take
+just the Drive name. On another Mac, or if the Keychain item `com.slashfs.master-key` is
+deleted, run `slashfs recover` and enter the words or the code.
 
 The Galileo Coordinator and its Clerk app are built in. To use another one, override them with
 `SLASHFS_COORDINATOR_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and

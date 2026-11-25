@@ -282,29 +282,6 @@ fn signing_out_when_signed_out_does_nothing() {
     sign_in::sign_out(&app(&clerk), &MemorySecrets::default()).unwrap();
 }
 
-#[test]
-fn removing_this_device_signs_out_and_deletes_the_master_key_too() {
-    let clerk = mockito::Server::new();
-    let app = app(&clerk);
-    let (secrets, _) = signed_in_with_a_master_key(&app);
-
-    sign_in::remove_device(&app, secrets.as_ref()).unwrap();
-
-    assert_eq!(secrets.session(&app), None);
-    let keys = MasterKeys::for_app(&app, Arc::clone(&secrets) as Arc<dyn SecretStore>);
-    assert!(
-        keys.load("user_1").unwrap().is_none(),
-        "the Master Key is gone"
-    );
-}
-
-#[test]
-fn removing_a_device_that_keeps_nothing_does_nothing() {
-    let clerk = mockito::Server::new();
-
-    sign_in::remove_device(&app(&clerk), &MemorySecrets::default()).unwrap();
-}
-
 /// The `redirect_uri` a sign-in URL sends the browser back to.
 fn redirect_uri(sign_in_url: &str) -> url::Url {
     let url = url::Url::parse(sign_in_url).unwrap();

@@ -3,10 +3,11 @@
 //! - `slashfs login` signs in with Clerk in the browser and keeps the session in the macOS
 //!   Keychain. Every other command except `unmount` needs it (SPEC §4.2).
 //! - `slashfs init [name]` sets slashfs up on this Mac and makes a Drive. The first time,
-//!   it creates the Master Key, keeps it in the Keychain, and shows it once as a 24-word
-//!   Recovery Phrase. The Drive's Key, wrapped under the Master Key, goes to the Drive's
-//!   Durable Object on the Coordinator.
-//! - `slashfs recover` puts the Master Key back on a Mac from the Recovery Phrase.
+//!   it creates the Master Key and keeps it in the Keychain, showing nothing. The Drive's
+//!   Key, wrapped under the Workspace Key, goes to the Drive's Durable Object on the
+//!   Coordinator.
+//! - `slashfs recover` puts the Master Key on a Mac from the Recovery Key, as the 24 words
+//!   or the code, and `slashfs recovery-key` shows it in both forms.
 //! - `slashfs seed <drive> <dir>` commits a local folder as the whole content of a Drive,
 //!   reads every file back to prove the round-trip, and moves the Drive's Head. If another
 //!   writer Committed meanwhile, the seed is merged with theirs path by path (SPEC §5.6).
@@ -75,9 +76,9 @@ enum Command {
 
     /// Set slashfs up on this Mac, and make a Drive.
     ///
-    /// The first time, this creates your Master Key, keeps it in the macOS Keychain, and
-    /// shows it once as a 24-word Recovery Phrase. Later runs make more Drives with the
-    /// same Master Key.
+    /// The first time, this creates your Master Key and keeps it in the macOS Keychain.
+    /// Later runs make more Drives with the same Master Key. `slashfs recovery-key` shows it
+    /// as your Recovery Key.
     Init {
         /// The new Drive's name. It is only ever stored encrypted.
         #[arg(default_value = drives::DEFAULT_DRIVE_NAME)]
@@ -88,11 +89,22 @@ enum Command {
         network: NetworkArg,
     },
 
-    /// Put your Master Key on this Mac from your Recovery Phrase.
+    /// Put your Master Key on this Mac from your Recovery Key.
     ///
-    /// Use it on a new Mac, or if this Mac's Keychain lost the Master Key. The phrase is
-    /// read from the terminal without being shown, or from stdin if that is not a terminal.
+    /// Use it on a new Mac, or if this Mac's Keychain lost the Master Key. Enter the 24
+    /// words or the code. It is read from the terminal without being shown, or from stdin
+    /// if that is not a terminal.
     Recover {
+        /// The network your Drives are on.
+        #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
+        network: NetworkArg,
+    },
+
+    /// Show your Recovery Key: your Master Key as 24 words and as a code.
+    ///
+    /// Either one, with your sign-in, opens your Drives on a Mac that doesn't have your
+    /// Master Key. Keep a copy somewhere safe.
+    RecoveryKey {
         /// The network your Drives are on.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
         network: NetworkArg,
@@ -170,6 +182,7 @@ fn main() -> ExitCode {
         Some(Command::Login { network }) => run(|| cmd_login(network.into())),
         Some(Command::Init { name, network }) => run(|| cmd_init(&name, network.into())),
         Some(Command::Recover { network }) => run(|| cmd_recover(network.into())),
+        Some(Command::RecoveryKey { network }) => run(|| cmd_recovery_key(network.into())),
         Some(Command::Seed {
             drive,
             dir,
@@ -241,10 +254,7 @@ fn cmd_init(name: &str, network: Network) -> anyhow::Result<()> {
     drives::check_name(name)?;
     let (directory, keys) = drives::signed_in(network)?;
     let made = drives::init(&directory, &keys, name)?;
-    if let Some(phrase) = &made.recovery_phrase {
-        show_recovery_phrase(phrase);
-    }
-    let name = &made.drive.name;
+    let name = &made.name;
     eprintln!(
         "slashfs: made Drive {name:?} on {}. Mount it with `slashfs mount {}`.",
         network.label(),
@@ -253,32 +263,10 @@ fn cmd_init(name: &str, network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Shows the Recovery Phrase, numbered, on stdout, and what it is for on stderr.
-fn show_recovery_phrase(phrase: &str) {
-    eprintln!(
-        "slashfs: this is your Recovery Phrase. Write it down and keep it somewhere safe. It is \
-         the only way to open your Drives on another Mac, or on this one if its Keychain loses \
-         your Master Key. slashfs will not show it again.\n"
-    );
-    let words: Vec<&str> = phrase.split(' ').collect();
-    let mut out = std::io::stdout().lock();
-    for row in words.chunks(4).enumerate() {
-        let (r, chunk) = row;
-        let line: Vec<String> = chunk
-            .iter()
-            .enumerate()
-            .map(|(i, word)| format!("{:>2}. {word:<10}", r * 4 + i + 1))
-            .collect();
-        // A closed stdout only loses the copy the user was about to see; nothing to undo.
-        let _ = writeln!(out, "  {}", line.join(" ").trim_end());
-    }
-    let _ = writeln!(out);
-}
-
 fn cmd_recover(network: Network) -> anyhow::Result<()> {
     let (directory, keys) = drives::signed_in(network)?;
-    let phrase = read_recovery_phrase()?;
-    let recovered = drives::recover(&directory, &keys, &phrase)?;
+    let recovery_key = read_recovery_key()?;
+    let recovered = drives::recover(&directory, &keys, &recovery_key)?;
     let names: Vec<String> = recovered
         .drives
         .iter()
@@ -291,17 +279,43 @@ fn cmd_recover(network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the Recovery Phrase without echoing it, or from stdin if it is not a terminal.
-fn read_recovery_phrase() -> anyhow::Result<String> {
+/// Reads the Recovery Key without echoing it, or from stdin if it is not a terminal.
+fn read_recovery_key() -> anyhow::Result<String> {
     if std::io::stdin().is_terminal() {
-        return rpassword::prompt_password("Recovery Phrase (24 words, not shown as you type): ")
-            .context("reading the Recovery Phrase");
+        return rpassword::prompt_password(
+            "Recovery Key (the 24 words or the code, not shown as you type): ",
+        )
+        .context("reading the Recovery Key");
     }
-    let mut phrase = String::new();
+    let mut text = String::new();
     std::io::stdin()
-        .read_to_string(&mut phrase)
-        .context("reading the Recovery Phrase from stdin")?;
-    Ok(phrase)
+        .read_to_string(&mut text)
+        .context("reading the Recovery Key from stdin")?;
+    Ok(text)
+}
+
+fn cmd_recovery_key(network: Network) -> anyhow::Result<()> {
+    let (directory, keys) = drives::signed_in(network)?;
+    let key = slashfs_client::recovery::recovery_key(&directory, &keys)?.context(
+        "this Mac has no Master Key yet; run `slashfs init` to set slashfs up, or \
+         `slashfs recover` to enter your Recovery Key",
+    )?;
+    eprintln!(
+        "slashfs: this is your Recovery Key, as 24 words and as a code. Either one, with your \
+         sign-in, opens your Drives on a Mac that doesn't have your Master Key. Keep a copy \
+         somewhere safe.\n"
+    );
+    let mut out = std::io::stdout().lock();
+    for (r, row) in key.words().chunks(4).enumerate() {
+        let line: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(i, word)| format!("{:>2}. {word:<10}", r * 4 + i + 1))
+            .collect();
+        writeln!(out, "  {}", line.join(" ").trim_end())?;
+    }
+    writeln!(out, "\n  {}\n", key.code())?;
+    Ok(())
 }
 
 fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
@@ -459,6 +473,18 @@ mod tests {
 
         fn set_account_key(&self, public_key: &[u8; 32]) -> anyhow::Result<()> {
             self.inner.set_account_key(public_key)
+        }
+
+        fn account(&self) -> anyhow::Result<slashfs_core::coordinator::AccountRecord> {
+            self.inner.account()
+        }
+
+        fn record_device(&self, device: &slashfs_client::devices::DeviceId) -> anyhow::Result<()> {
+            self.inner.record_device(device)
+        }
+
+        fn mark_recovery_key_copied(&self) -> anyhow::Result<()> {
+            self.inner.mark_recovery_key_copied()
         }
 
         fn create_personal_workspace(&self, wrapped_key: &[u8]) -> anyhow::Result<()> {

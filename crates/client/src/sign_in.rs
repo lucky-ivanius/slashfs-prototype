@@ -333,28 +333,15 @@ pub fn account(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Accou
 }
 
 /// Signs out of `app`: deletes its session from `secrets`. The account's Master Key stays,
-/// so signing back in needs no Recovery Phrase.
+/// so signing back in needs no Recovery Key. Nothing deletes the Master Key: the macOS app
+/// syncs it through iCloud Keychain, where deleting it would delete it on every Mac
+/// (ADR-0019).
 ///
 /// # Errors
 ///
 /// Returns an error if the store can't be written.
 pub fn sign_out(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
     secrets.delete(SecretKind::Session, &app.account())
-}
-
-/// Takes this device off slashfs: signs out of `app` as [`sign_out`] does, and deletes
-/// every Master Key `secrets` keeps as well, so opening the Drives here again needs the
-/// Recovery Phrase. The Master Keys go first, so a removal that fails part way leaves the
-/// user signed in, to try again.
-///
-/// # Errors
-///
-/// Returns an error if the store can't be written.
-pub fn remove_device(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
-    secrets
-        .delete_all(SecretKind::MasterKey)
-        .context("deleting the Master Key")?;
-    sign_out(app, secrets)
 }
 
 /// The access token for `app`, refreshed first if it is about to expire.
