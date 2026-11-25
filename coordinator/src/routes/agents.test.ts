@@ -1,5 +1,5 @@
-import { exports } from "cloudflare:workers";
-import type { Hex } from "viem";
+import { env, exports } from "cloudflare:workers";
+import { type Hex, sha256, stringToBytes } from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { FakeClerk } from "../test/clerk.ts";
@@ -380,8 +380,11 @@ describe("removing an Agent", () => {
     const admin = await newAdmin();
     const drive = await newDrive(admin.authorization);
     const agent = await makeAgent(admin, [{ driveId: drive, access: "read_write" }]);
-    // Verified and cached, so only clearing the cache stops the next call.
+    // Verified, so Clerk's answer is cached.
     expect((await call("GET", "/v1/drives", agent)).status).toBe(200);
+    const secret = agent.authorization.slice("Bearer ".length);
+    const cached = env.AGENT_KEY.getByName(sha256(stringToBytes(secret)));
+    expect(await cached.recall(Date.now())).not.toBeNull();
 
     const removed = await call(
       "DELETE",
@@ -391,6 +394,7 @@ describe("removing an Agent", () => {
 
     expect(removed.status).toBe(204);
     expect(clerk.keys[0]?.revoked).toBe(true);
+    expect(await cached.recall(Date.now())).toBeNull();
     const refused = await call("GET", "/v1/drives", agent);
     expect(refused.status).toBe(401);
     expect(await refused.json()).toMatchObject({ error: "not_signed_in" });

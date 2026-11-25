@@ -5,8 +5,8 @@
 //! folders, size changes, renames and removals all go to the view. A WRITE is answered
 //! as `FILE_SYNC` as soon as its bytes are sealed in RAM (ADR-0005); the Drive's
 //! Committer carries them to 0G a few seconds later. A read-only view, a read-only
-//! Agent's, has every change answered `NFS3ERR_ROFS`, which apps see as `EROFS`. [`mount`] holds the `mount_nfs` and
-//! `umount` side.
+//! Agent's, has every change answered `NFS3ERR_ROFS`, which apps see as `EROFS`.
+//! [`mount`] holds the `mount_nfs` and `umount` side.
 //!
 //! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
 //! which are stored like any other file. A listing leaves out the ones that belong to a
@@ -399,5 +399,18 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
             },
             properties: FSF_SYMLINK | FSF_HOMOGENEOUS | FSF_CANSETTIME,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_to_a_read_only_drive_is_answered_as_erofs() {
+        assert!(matches!(
+            status_for("write", &Error::ReadOnly),
+            nfsstat3::NFS3ERR_ROFS
+        ));
     }
 }
