@@ -31,4 +31,6 @@ public enum MenuAction: Equatable, Sendable {
     case showUploadWait
     /// Asks for the Mac's login password or Touch ID, then shows the Recovery Key.
     case showRecoveryKey
+    /// Shows the Agents window.
+    case showAgents
 }

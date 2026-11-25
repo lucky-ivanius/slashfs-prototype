@@ -53,6 +53,19 @@ public final class MenuModel {
     /// Whether the menu reminds the user to copy their Recovery Key: only this Mac has
     /// opened the account's Drives, and they haven't copied it.
     public internal(set) var remindsOfRecoveryKey = false
+    /// The Agents, as the Agents window shows them.
+    public internal(set) var agents: AgentsState = .notListed
+    /// The Agent "New Agent…" just made, with its token, which shows only until the Admin is
+    /// done with it.
+    public internal(set) var newAgent: CreatedAgent?
+    /// Whether the new Agent's token was copied while it shows.
+    public internal(set) var copiedAgentToken = false
+    /// Whether "New Agent…" is making an Agent.
+    public internal(set) var isCreatingAgent = false
+    /// The Agents being removed, by Agent ID.
+    public internal(set) var removingAgents: Set<String> = []
+    /// Why the last "New Agent…" or "Remove" failed, if it did.
+    public internal(set) var agentProblem: AgentProblem?
     /// Whether the app opens at login, as Settings shows it.
     public internal(set) var launchAtLogin: LaunchAtLoginState = .off
     /// Why the last change to Launch at login failed, if it did. It holds the detail.
@@ -291,6 +304,7 @@ public final class MenuModel {
         remindsOfRecoveryKey = false
         askedReminderSinceMount = false
         hideRecoveryKey()
+        forgetAgents()
         await resumeOnboarding()
     }
 
@@ -307,12 +321,12 @@ public final class MenuModel {
         case .SignInDeclined: .signInDeclined
         case .Failed(let detail): .signInFailed(detail)
         case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryKey, .NothingToRecover,
-            .RecoveryKeyInvalid, .WrongRecoveryKey, nil:
+            .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives, nil:
             .signInFailed(String(describing: error))
         }
     }
 
-    static func detail(of error: any Error) -> String {
+    nonisolated static func detail(of error: any Error) -> String {
         if case .Failed(let detail) = error as? ClientError {
             return detail
         }
@@ -333,7 +347,7 @@ extension MenuModel {
         case .signedIn:
             problemEntries + uploadEntries + waitEntries + recoveryKeyReminderEntries + [.divider]
                 + setupEntries + driveEntries
-                + newDriveEntries + [.divider] + signInEntries
+                + newDriveEntries + agentsEntries + [.divider] + signInEntries
         default:
             problemEntries + signInEntries
         }

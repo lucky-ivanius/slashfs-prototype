@@ -6,7 +6,8 @@
 //! cases a UI can tell apart; the app words them itself, as it words everything else.
 //!
 //! The Drives are in [`drives`]: listing them, mounting and unmounting them by Drive ID, and
-//! a [`MountListener`] that hears about every mount as it changes.
+//! a [`MountListener`] that hears about every mount as it changes. The Agents window's
+//! calls are in [`agents`].
 //!
 //! Sign-in takes three calls: [`Client::begin_sign_in`] starts listening for the browser
 //! and returns Clerk's sign-in page for the app to open, [`Client::finish_sign_in`] waits
@@ -24,15 +25,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use slashfs_client::SecretStore;
+use slashfs_client::agents::AgentError;
 use slashfs_client::drives::{DriveError, NameProblem};
 use slashfs_client::network::Services;
 use slashfs_client::recovery::RecoveryKeyError;
 use slashfs_client::sign_in::{self, CancelSignIn, ClerkApp, SignIn, SignInError};
 
+mod agents;
 mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
 
+pub use agents::{AgentAccess, AgentDriveChoice, AgentDriveInfo, AgentInfo, CreatedAgent};
 pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, RecoveryKey};
 
 uniffi::setup_scaffolding!();
@@ -126,6 +130,15 @@ pub enum ClientError {
     /// Nothing was saved.
     #[error("the Recovery Key does not open the account's Drives")]
     WrongRecoveryKey,
+    /// The name can't be an Agent's name.
+    #[error("that can't be an Agent name: {problem:?}")]
+    AgentNameInvalid {
+        /// What is wrong with it.
+        problem: DriveNameProblem,
+    },
+    /// No Drive was chosen for a new Agent.
+    #[error("an Agent needs at least one Drive")]
+    AgentNeedsDrives,
     /// Anything else, such as the network or the Keychain failing.
     #[error("{detail}")]
     Failed {
@@ -228,6 +241,15 @@ impl From<anyhow::Error> for ClientError {
                 DriveError::NothingToRecover => Self::NothingToRecover,
                 DriveError::WrongRecoveryKey => Self::WrongRecoveryKey,
             };
+        }
+        match error.downcast_ref::<AgentError>() {
+            Some(AgentError::InvalidName { problem, .. }) => {
+                return Self::AgentNameInvalid {
+                    problem: (*problem).into(),
+                };
+            }
+            Some(AgentError::NoDrives) => return Self::AgentNeedsDrives,
+            _ => {}
         }
         if let Some(problem) = error.downcast_ref::<RecoveryKeyError>() {
             return Self::RecoveryKeyInvalid {

@@ -63,7 +63,19 @@ final class FakeClient: SlashfsClient, Sendable {
         var startCalls: [String] = []
         /// Each deadline `giveUpPendingAfter(within:)` set, in seconds.
         var deadlines: [TimeInterval] = []
+        /// The Admin's Agents, as the Coordinator keeps them.
+        var agents: [AgentInfo] = []
+        var agentsFailure: ClientError?
+        var createAgentFailure: ClientError?
+        var removeAgentFailure: ClientError?
+        /// Each Agent made, with the Drives it was made for.
+        var madeAgents: [(name: String, drives: [AgentDriveChoice])] = []
+        var removedAgents: [String] = []
+        var agentLists = 0
     }
+
+    /// When every Agent the fake makes was made.
+    static let agentMadeAt = Date(timeIntervalSince1970: 1_780_000_000)
 
     /// The Recovery Key the fake gives the account's Master Key when it makes one.
     static let key = RecoveryKey(
@@ -230,6 +242,26 @@ final class FakeClient: SlashfsClient, Sendable {
         listener?.mountsChanged(mounts: reports)
     }
 
+    /// The Admin has `agents` already.
+    func haveAgents(_ agents: [AgentInfo]) {
+        state.withLock { $0.agents = agents }
+    }
+
+    func failListingAgents(with error: ClientError?) {
+        state.withLock { $0.agentsFailure = error }
+    }
+
+    func failCreatingAgents(with error: ClientError?) {
+        state.withLock { $0.createAgentFailure = error }
+    }
+
+    func failRemovingAgents(with error: ClientError?) {
+        state.withLock { $0.removeAgentFailure = error }
+    }
+
+    /// The token the fake gives the `n`th Agent it makes.
+    static func token(_ n: Int) -> String { "sfagent1_token\(n)" }
+
     // MARK: What the test reads
 
     var isWaitingForBrowser: Bool { state.withLock { $0.waiting != nil } }
@@ -251,6 +283,9 @@ final class FakeClient: SlashfsClient, Sendable {
     var recoveries: Int { state.withLock { $0.recoveries } }
     var startCalls: [String] { state.withLock { $0.startCalls } }
     var deadlines: [TimeInterval] { state.withLock { $0.deadlines } }
+    var madeAgents: [(name: String, drives: [AgentDriveChoice])] { state.withLock { $0.madeAgents } }
+    var removedAgents: [String] { state.withLock { $0.removedAgents } }
+    var agentLists: Int { state.withLock { $0.agentLists } }
 
     // MARK: SlashfsClient
 
@@ -444,6 +479,42 @@ final class FakeClient: SlashfsClient, Sendable {
             return state.reports.values.sorted { $0.driveId < $1.driveId }
         }
         listener.mountsChanged(mounts: reports)
+    }
+
+    func agents() async throws -> [AgentInfo] {
+        try state.withLock { state in
+            state.agentLists += 1
+            if let failure = state.agentsFailure { throw failure }
+            return state.agents
+        }
+    }
+
+    func createAgent(name: String, drives: [AgentDriveChoice]) async throws -> CreatedAgent {
+        try state.withLock { state in
+            if let failure = state.createAgentFailure { throw failure }
+            if name.isEmpty { throw ClientError.AgentNameInvalid(problem: .empty) }
+            if drives.isEmpty { throw ClientError.AgentNeedsDrives }
+            state.madeAgents.append((name, drives))
+            let n = state.madeAgents.count
+            let names = Dictionary(
+                state.accountDrives.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+            let agent = AgentInfo(
+                id: "agent\(n)", workspaceId: "user_test", name: name,
+                drives: drives.map {
+                    AgentDriveInfo(driveId: $0.driveId, name: names[$0.driveId], access: $0.access)
+                },
+                createdAt: Self.agentMadeAt.addingTimeInterval(TimeInterval(n)), lastConnectedAt: nil)
+            state.agents.append(agent)
+            return CreatedAgent(agent: agent, token: Self.token(n))
+        }
+    }
+
+    func removeAgent(workspaceId: String, agentId: String) async throws {
+        try state.withLock { state in
+            if let failure = state.removeAgentFailure { throw failure }
+            state.removedAgents.append(agentId)
+            state.agents.removeAll { $0.id == agentId && $0.workspaceId == workspaceId }
+        }
     }
 }
 

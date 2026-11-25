@@ -346,7 +346,7 @@ struct MenuModelOnboardingTests {
         let model = await started()
 
         #expect(
-            model.menu.suffix(5) == [
+            model.menu.suffix(6) == [
                 .submenu(
                     "Work", subtitle: "Not mounted",
                     [
@@ -354,6 +354,7 @@ struct MenuModelOnboardingTests {
                         .toggle("Mounted", isOn: false, .setMounted("work", true)),
                     ]),
                 .button("New Drive…", .newDrive),
+                .button("Agents…", .showAgents),
                 .divider,
                 .label("Ada Lovelace"),
                 .button("Sign Out", .signOut),
