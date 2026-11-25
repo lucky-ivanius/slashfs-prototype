@@ -5,7 +5,7 @@ Every Member, and every read-write Agent, can Commit to a Drive at any time. The
 - A path that only one side changed takes that side's version, so changes to different files always merge.
 - A path that both sides changed takes the version of the Commit that lands last, whether it is an edit, a delete or a rename. The Client then Commits again on top of the new Head.
 
-Every mount follows the Head through Live Sync: the Drive's Durable Object pushes each Head move to its mounts, and a mount switches to the new Head for every path it has nothing Pending for. The writer whose version of a path was replaced sees a notice ("Bob replaced your changes to notes.md") with **Restore mine**, which Commits that version again. `slashfs status` lists the same notices for Agents. Restore works because every past Head stays a full version of the Drive.
+Every mount follows the Head through Live Sync: the Drive's Durable Object pushes each Head move to its mounts, and a mount switches to the new Head for every path it has nothing Pending for. Nothing tells the writer whose version of a path was replaced.
 
 ## Considered Options
 
@@ -20,3 +20,4 @@ Every mount follows the Head through Live Sync: the Drive's Durable Object pushe
 - Every lost compare-and-swap costs one more 0G transaction, paid by the sponsor wallet.
 - A rename against a concurrent edit is two paths. When the edit lands last, both the old and the new path exist afterwards.
 - "Last" means last to reach the Coordinator, which can be up to one Commit (about 10 s) later than the last save.
+- A replaced version can't be got back through the product. It stays in an older Manifest, since every past Head is a full version of the Drive, so a notice and a restore can be added later. In the alpha only one person's own Macs and Agents can collide; revisit this before shared Workspaces are switched on.

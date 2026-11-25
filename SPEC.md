@@ -6,8 +6,8 @@
 > v4 adds Workspaces, Agents, writing together and Live Sync, and drops the Recovery Phrase
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
-> Lease (ADR-0011) in #79, but a mount shows other writers' Commits only after a remount until
-> Live Sync arrives, and there is no "Restore mine" notice yet. The Coordinator was called the Relayer (`relayer/`) until #76 renamed it.
+> Lease (ADR-0011) in #79, and Live Sync arrived in #80. The Coordinator was called the
+> Relayer (`relayer/`) until #76 renamed it.
 
 ---
 
@@ -39,9 +39,9 @@ Agents use the `slashfs` CLI on Linux, which mounts a Drive with FUSE and signs 
 token (§4.1). The CLI on macOS is an internal development tool and is not published
 ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
 
-**Out of scope for the alpha:** 0G Storage V2, a version browser beyond "Restore mine", Drive
-fork, garbage collection, storage renewal, folder or file sharing, read-only Members, people on
-Linux, Windows, MCP, billing and quota.
+**Out of scope for the alpha:** 0G Storage V2, telling a writer their change was replaced,
+restoring it, a version browser, Drive fork, garbage collection, storage renewal, folder or
+file sharing, read-only Members, people on Linux, Windows, MCP, billing and quota.
 
 ## 2. Decisions
 
@@ -114,7 +114,7 @@ One Cargo workspace:
   That is sign-in (Clerk for people, an Agent token for Agents), the secret store, onboarding
   and the Recovery Key, Workspaces and their Drives, Agents, making a new Drive Key Generation
   when the Coordinator asks, mount and unmount, the Live Sync connection, waiting for Pending
-  on unmount, status and its notices, and the lost-Pending record. Every platform-specific
+  on unmount, status, and the lost-Pending record. Every platform-specific
   piece sits behind a trait: secret storage, the mount adapter, mounting at login, and
   memory-pressure signals. The macOS adapter is loopback NFS and the Linux adapter is FUSE. A
   secret store only keeps bytes under a kind (session, Master Key, device ID) and an account
@@ -122,7 +122,7 @@ One Cargo workspace:
   them the same way. On Linux the Agent token comes from `SLASHFS_AGENT_TOKEN` and stays in RAM.
   Mounts report a structured status per Drive (writable, read-only because the Agent is
   read-only, removed from the Workspace, or not mounted; bytes not yet uploaded; the last
-  Commit; replaced-change notices) and events, with no wording for a UI. The crate has no
+  Commit) and events, with no wording for a UI. The crate has no
   terminal output and no `clap`, and `slashfs_client::testing` has in-memory fakes of the
   Coordinator, the secret and record stores, the mount adapter and memory pressure for front
   ends' tests.
@@ -365,6 +365,8 @@ files only.
     an edit, a delete or a rename.
 
   It then Commits again on top of the new Head. Every retry is one more 0G transaction.
+  Nothing tells the writer whose version of a path was replaced, and the alpha has no way to
+  get that version back.
 - **Live Sync** ([ADR-0020](docs/adr/0020-live-sync-over-durable-object-websockets.md)).
   Every mount keeps a WebSocket to its Drive's Durable Object, which says what the Head is
   first, then pushes each Head move. The mount switches to the new Head for every path it
@@ -372,10 +374,6 @@ files only.
   connection reconnects and reads the Head again. After each of its own Commits, a mount
   asks for the Head again before it follows any more moves, since a move pushed just before
   its Commit can arrive after it.
-- **Replaced changes.** The writer whose version of a path was replaced gets a notice ("Bob
-  replaced your changes to notes.md") with **Restore mine**, which Commits that version again.
-  It works because every past Head stays a complete version (§5.3). `slashfs status` lists the
-  same notices for Agents.
 - **Removal** ([ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md)):
   1. An Admin removes a Member, in the app or in Clerk's dashboard, or removes an Agent. The
      Coordinator refuses them at once and pushes "removed" to their mounts. Those unmount, say
@@ -488,9 +486,8 @@ so that it can stop a logout, restart or shutdown (§5.7).
   Then "New Drive…" (a new Drive starts toggled on), "Agents…" for Admins, the account with
   Sign Out, Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
   ones at launch.
-- **Notices.** When another writer's Commit replaced this account's version of a file, a
-  notification says "Bob replaced your changes to notes.md" with **Restore mine** (§5.6). When
-  the account is removed from a Workspace, a notification says its Drives were unmounted.
+- **Notices.** When the account is removed from a Workspace, a notification says its Drives
+  were unmounted.
 - **Agents window** (Admins only): lists each Agent with its Drives, their access and when it
   last connected. "New Agent…" picks Drives and access, then shows the Agent token once with
   Copy. "Remove" removes the Agent.

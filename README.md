@@ -25,7 +25,7 @@ slashfs mounts a userspace file server that the OS talks to like any local drive
 - **Content** is cut into content-defined chunks, encrypted on your machine, and uploaded to 0G in packs, one transaction per commit.
 - **The filesystem tree** (folders, file metadata, chunk lists) is stored as encrypted manifests on 0G too. A small pointer to the latest manifest is the only mutable state.
 - **Reads** fetch just the chunks that cover the requested range straight from 0G storage nodes, decrypt them in RAM, and serve them, without touching disk.
-- **Writes** land encrypted in an in-RAM buffer and are committed to 0G a few seconds later. Every other mount of the Drive picks up the change within seconds. When two writers change the same file, the last commit wins and the other writer can restore theirs.
+- **Writes** land encrypted in an in-RAM buffer and are committed to 0G a few seconds later. Every other mount of the Drive picks up the change within seconds. When two writers change the same file, the last commit wins.
 
 Because old manifests are never changed, every commit is a complete version of the drive.
 
