@@ -13,7 +13,7 @@
 //! Setting up: [`Client::create_drive`] makes a Drive, and the first time also the Master
 //! Key, showing nothing; [`Client::recover`] puts the Master Key on this Mac from the
 //! Recovery Key, as the 24 words or the code. "Show Recovery Key" reads it with
-//! [`Client::recovery_key`], and [`Client::recovery_key_copied`] records that the user
+//! [`Client::recovery_key`], and [`Client::mark_recovery_key_copied`] records that the user
 //! copied it, which ends the reminder [`Client::reminds_of_recovery_key`] asks about
 //! (ADR-0019). The first mount on this Mac records its device ID, which ends the reminder
 //! once a second Mac does the same.
@@ -301,8 +301,8 @@ impl DriveState {
         })
     }
 
-    fn recovery_key_copied(&self) -> anyhow::Result<()> {
-        self.with_connection(|c| recovery::mark_copied(c.directory.as_ref()))
+    fn mark_recovery_key_copied(&self) -> anyhow::Result<()> {
+        self.with_connection(|c| c.directory.mark_recovery_key_copied())
     }
 
     fn reminds_of_recovery_key(&self) -> anyhow::Result<bool> {
@@ -432,9 +432,9 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator fails.
-    pub async fn recovery_key_copied(&self) -> Result<(), ClientError> {
+    pub async fn mark_recovery_key_copied(&self) -> Result<(), ClientError> {
         let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || state.recovery_key_copied()).await??)
+        Ok(on_thread(move || state.mark_recovery_key_copied()).await??)
     }
 
     /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master

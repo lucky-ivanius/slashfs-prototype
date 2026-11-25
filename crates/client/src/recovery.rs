@@ -15,7 +15,8 @@
 //!
 //! Onboarding never shows it. [`recovery_key`] reads it for "Show Recovery Key", and
 //! [`reminds`] says whether to remind the user to copy it: while their account has opened
-//! Drives on only one device and they haven't copied it, which [`mark_copied`] records.
+//! Drives on only one device and they haven't copied it, which
+//! [`DriveDirectory::mark_recovery_key_copied`] records.
 //! [`crate::drives::recover`] puts a Master Key back on a device from it.
 
 use anyhow::Result;
@@ -248,15 +249,6 @@ pub fn recovery_key(
     Ok(keys
         .load(&account.user_id)?
         .map(|master| RecoveryKey::of(&master)))
-}
-
-/// Records that the user copied their Recovery Key, so no device reminds them again.
-///
-/// # Errors
-///
-/// Returns an error if the Coordinator fails.
-pub fn mark_copied(directory: &dyn DriveDirectory) -> Result<()> {
-    directory.mark_recovery_key_copied()
 }
 
 /// Whether to remind the user to copy their Recovery Key: this device keeps the account's

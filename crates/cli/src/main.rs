@@ -315,8 +315,6 @@ fn cmd_recovery_key(network: Network) -> anyhow::Result<()> {
         writeln!(out, "  {}", line.join(" ").trim_end())?;
     }
     writeln!(out, "\n  {}\n", key.code())?;
-    // The user may copy it now, so no Mac needs to remind them.
-    slashfs_client::recovery::mark_copied(&directory)?;
     Ok(())
 }
 
@@ -481,8 +479,8 @@ mod tests {
             self.inner.account()
         }
 
-        fn record_device(&self, device_id: &[u8; 16]) -> anyhow::Result<()> {
-            self.inner.record_device(device_id)
+        fn record_device(&self, device: &slashfs_client::devices::DeviceId) -> anyhow::Result<()> {
+            self.inner.record_device(device)
         }
 
         fn mark_recovery_key_copied(&self) -> anyhow::Result<()> {

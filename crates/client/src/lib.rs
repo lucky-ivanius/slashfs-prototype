@@ -5,9 +5,9 @@
 //!   access token every Coordinator call carries, refreshed when it is about to expire.
 //! - [`drives`] sets up the account's personal Workspace, and creates, lists, opens and
 //!   recovers its Drives by name, through the Coordinator, with the Master Key kept by
-//!   [`keys`]. Setting up shows no phrase: [`recovery`] writes the Master Key out as the
-//!   Recovery Key only when the user asks, and says when to remind them to copy it, which
-//!   counts the devices [`devices`] records.
+//!   [`keys`]. Setting up shows nothing about the Recovery Key: [`recovery`] writes the
+//!   Master Key out as one only when the user asks, and says when to remind them to copy
+//!   it, which counts the devices [`devices`] records.
 //! - [`mount`] mounts a Drive and unmounts it once nothing is Pending, and reports each
 //!   mount's state as a [`mount::DriveStatus`] and [`mount::MountEvent`]s. Several mounts,
 //!   on this device or others, may write to one Drive at once (SPEC §5.6). [`records`]

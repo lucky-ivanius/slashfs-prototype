@@ -62,6 +62,5 @@ pub fn record_this_device(
     app: &ClerkApp,
     secrets: &dyn SecretStore,
 ) -> Result<()> {
-    let device = this_device(app, secrets)?;
-    directory.record_device(device.as_bytes())
+    directory.record_device(&this_device(app, secrets)?)
 }

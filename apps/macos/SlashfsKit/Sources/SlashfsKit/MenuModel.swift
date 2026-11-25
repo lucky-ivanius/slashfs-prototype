@@ -95,6 +95,8 @@ public final class MenuModel {
     @ObservationIgnored var waits = 0
     /// Signing out, from its wait until it is done. Quit waits for it.
     var leaving: Task<Void, Never>?
+    /// Whether this sign-in has asked about the reminder since a Drive mounted.
+    @ObservationIgnored var askedReminderSinceMount = false
     /// Hears the Client's mount reports, in order, for as long as the app runs.
     @ObservationIgnored var updates: Task<Void, Never>?
     /// The Drives to open in Finder once they are mounted, by Drive ID.
@@ -245,8 +247,8 @@ public final class MenuModel {
     }
 
     /// Quits once every Drive is unmounted and has uploaded what it had left, or the user
-    /// quits anyway. Signing out finishes first, if it is waiting already. The toggles stay, so the same Drives mount at the next launch. A second
-    /// call waits for the same Quit.
+    /// quits anyway. Signing out finishes first, if it is waiting already. The toggles stay,
+    /// so the same Drives mount at the next launch. A second call waits for the same Quit.
     public func quit() async {
         await quitting().value
     }
@@ -287,6 +289,7 @@ public final class MenuModel {
         signIn = .signedOut
         drives = .notListed
         remindsOfRecoveryKey = false
+        askedReminderSinceMount = false
         hideRecoveryKey()
         await resumeOnboarding()
     }

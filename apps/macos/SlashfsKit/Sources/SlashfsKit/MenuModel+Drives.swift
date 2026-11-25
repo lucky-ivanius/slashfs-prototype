@@ -170,6 +170,7 @@ extension MenuModel {
         }
         openMountedDrives()
         checkSetUpDrivesOpened()
+        refreshRecoveryKeyReminderOnceMounted()
     }
 
     func remember(_ id: String, on: Bool) {

@@ -67,13 +67,29 @@ extension MenuModel {
         copiedRecoveryKey = form
         remindsOfRecoveryKey = false
         // Only the reminder rests on this, and the next launch asks again.
-        try? await client?.recoveryKeyCopied()
+        try? await client?.markRecoveryKeyCopied()
     }
 
     /// Forgets the Recovery Key that shows, as when its window closes.
     public func hideRecoveryKey() {
         recoveryKey = nil
         copiedRecoveryKey = nil
+    }
+
+    /// Asks the Client again whether to remind the user to copy their Recovery Key, as when
+    /// Settings opens, since another Mac may have opened a Drive meanwhile.
+    public func refreshRecoveryKeyReminder() async {
+        guard let client else { return }
+        await refreshRecoveryKeyReminder(with: client)
+    }
+
+    /// Asks the reminder again once this run's first mount is up: mounting records this
+    /// Mac's device ID, which the answer counts.
+    func refreshRecoveryKeyReminderOnceMounted() {
+        guard let client, !askedReminderSinceMount, mounts.values.contains(where: \.isMounted)
+        else { return }
+        askedReminderSinceMount = true
+        Task { await refreshRecoveryKeyReminder(with: client) }
     }
 
     /// Asks the Client whether to remind the user to copy their Recovery Key. A failure

@@ -354,7 +354,7 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    func recoveryKeyCopied() async throws {
+    func markRecoveryKeyCopied() async throws {
         state.withLock { state in
             state.copiedCalls += 1
             state.reminds = false

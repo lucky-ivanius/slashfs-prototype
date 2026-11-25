@@ -17,6 +17,7 @@ use slashfs_core::coordinator::{
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
 
+use crate::devices::DeviceId;
 use crate::drives::{DriveDirectory, Listing, LiveConnection};
 use crate::keys::MasterKeys;
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
@@ -97,7 +98,7 @@ pub struct FakeDirectory {
     user_id: String,
     account_key: Mutex<Option<[u8; 32]>>,
     /// The devices that have opened the account's Drives, by device ID.
-    devices: Mutex<HashSet<[u8; 16]>>,
+    devices: Mutex<HashSet<DeviceId>>,
     recovery_key_copied: AtomicBool,
     workspaces: Mutex<Vec<WorkspaceRecord>>,
     /// Shared with the Live Sync connections, which read the Head under the same lock as
@@ -248,8 +249,8 @@ impl DriveDirectory for FakeDirectory {
         })
     }
 
-    fn record_device(&self, device_id: &[u8; 16]) -> Result<()> {
-        lock(&self.devices).insert(*device_id);
+    fn record_device(&self, device: &DeviceId) -> Result<()> {
+        lock(&self.devices).insert(*device);
         Ok(())
     }
 

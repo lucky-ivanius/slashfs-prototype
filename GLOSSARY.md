@@ -36,6 +36,10 @@ _Avoid_: Key version, epoch, rotation
 The Master Key written out for the user to keep, shown in the app as 24 words and as a code that both stand for the same key. Together with the user's sign-in, it brings their Drives back on a Mac that doesn't have the Master Key.
 _Avoid_: Recovery Phrase, Recovery Kit, seed phrase, mnemonic, private key, backup code
 
+**Device ID**:
+A random ID a Mac makes for itself the first time it opens a Drive, so the Coordinator can count how many Macs an account uses without learning anything about them. The app reminds the user to copy their Recovery Key while only one Mac has opened their Drives.
+_Avoid_: Holder ID, machine ID, device fingerprint
+
 ## Content
 
 **Chunk**:

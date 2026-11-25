@@ -3,7 +3,8 @@ import SlashfsKit
 import SwiftUI
 
 /// The setup window: one step of setting slashfs up at a time, as `MenuModel` says (SPEC
-/// §5.8, ADR-0019). It shows no phrase and no key. It closes itself once this Mac is set up.
+/// §5.8, ADR-0019). It shows nothing about the Recovery Key unless it needs one. It closes
+/// itself once this Mac is set up.
 struct OnboardingView: View {
     static let windowID = "onboarding"
 

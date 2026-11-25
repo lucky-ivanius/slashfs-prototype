@@ -12,8 +12,8 @@
 //! account's X25519 public key. [`CoordinatorClient::get_account`] reads it back, with how
 //! many devices have opened the account's Drives and whether the user copied their
 //! Recovery Key, which [`CoordinatorClient::record_device`] and
-//! [`CoordinatorClient::mark_recovery_key_copied`] record (SPEC §5.8). [`CoordinatorClient::list_workspaces`] reads the user's
-//! Workspaces, each with its Workspace Key as the Coordinator keeps it, and
+//! [`CoordinatorClient::mark_recovery_key_copied`] record (SPEC §5.8).
+//! [`CoordinatorClient::list_workspaces`] reads the user's Workspaces, each with its Workspace Key as the Coordinator keeps it, and
 //! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. A Drive's
 //! state is its Drive Key wrapped under its Workspace Key, and its Head.
 //! [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use slashfs_client::devices::{record_this_device, this_device};
-use slashfs_client::drives::init;
-use slashfs_client::recovery::{mark_copied, reminds};
+use slashfs_client::drives::{DriveDirectory, init};
+use slashfs_client::recovery::reminds;
 use slashfs_client::sign_in::ClerkApp;
 use slashfs_client::testing::{FakeDirectory, MemorySecrets};
 
@@ -38,7 +38,7 @@ fn the_reminder_stops_once_the_recovery_key_is_copied() {
     init(&directory, &mac.master_keys(), "Drive").unwrap();
     record_this_device(&directory, &app(), mac.as_ref()).unwrap();
 
-    mark_copied(&directory).unwrap();
+    directory.mark_recovery_key_copied().unwrap();
 
     assert!(!reminds(&directory, &mac.master_keys()).unwrap());
 }

@@ -58,7 +58,10 @@ struct SettingsView: View {
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
         // The user may have changed it in System Settings meanwhile.
-        .onAppear { model.refreshLaunchAtLogin() }
+        .onAppear {
+            model.refreshLaunchAtLogin()
+            Task { await model.refreshRecoveryKeyReminder() }
+        }
     }
 
     /// This build's version, such as "Version 0.1.0 (1)".

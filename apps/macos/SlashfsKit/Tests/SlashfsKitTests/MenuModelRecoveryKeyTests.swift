@@ -178,6 +178,28 @@ struct MenuModelRecoveryKeyTests {
         #expect(!relaunched.menu.contains(.button("Copy Your Recovery Key…", .showRecoveryKey)))
     }
 
+    @Test func theReminderIsAskedAgainOnceThisMacsFirstMountRecordsItsDevice() async throws {
+        client.reminds(true)
+        let model = await started()
+        #expect(model.remindsOfRecoveryKey)
+
+        // This Mac is the account's second: its mount records its device ID.
+        client.reminds(false)
+        client.report("work", .mounted)
+
+        try await waitUntil { !model.remindsOfRecoveryKey }
+    }
+
+    @Test func openingSettingsAsksAboutTheReminderAgain() async {
+        client.reminds(true)
+        let model = await started()
+
+        client.reminds(false)
+        await model.refreshRecoveryKeyReminder()
+
+        #expect(!model.remindsOfRecoveryKey)
+    }
+
     @Test func noReminderShowsWhileSettingUp() async {
         client.accountHas([Self.work])
         client.reminds(true)

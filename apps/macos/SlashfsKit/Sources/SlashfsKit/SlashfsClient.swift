@@ -33,7 +33,7 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// only for "Show Recovery Key", after the Mac's login password or Touch ID.
     func recoveryKey() async throws -> RecoveryKey?
     /// Records that the user copied their Recovery Key, so no Mac reminds them again.
-    func recoveryKeyCopied() async throws
+    func markRecoveryKeyCopied() async throws
     /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master
     /// Key, only one Mac has opened the account's Drives, and the user hasn't copied it.
     func remindsOfRecoveryKey() async throws -> Bool

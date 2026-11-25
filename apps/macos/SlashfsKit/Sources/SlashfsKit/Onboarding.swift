@@ -1,7 +1,7 @@
 import Foundation
 
 /// Where setting slashfs up stands, as the setup window shows it (SPEC §5.8, ADR-0019). It
-/// shows no phrase and no key. A new account signs in, names its first Drive, reads about the
+/// shows nothing about the Recovery Key unless it needs one. A new account signs in, names its first Drive, reads about the
 /// network-volume prompt, and mounts it. A Mac whose Keychain already has the Master Key,
 /// through iCloud Keychain, signs in, picks Drives, reads about the prompt, and mounts. A Mac
 /// without it, for an account that is set up, enters the Recovery Key first.

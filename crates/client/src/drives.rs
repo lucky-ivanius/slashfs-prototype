@@ -36,6 +36,7 @@ use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
 use slashfs_core::{Drive, Head, HeadStore};
 
+use crate::devices::DeviceId;
 use crate::keys::MasterKeys;
 use crate::network::{Network, Services};
 use crate::recovery::RecoveryKey;
@@ -80,9 +81,9 @@ pub trait DriveDirectory: Send + Sync {
     /// The account: its public key, how many devices have opened its Drives, and whether
     /// the user copied their Recovery Key.
     fn account(&self) -> Result<AccountRecord>;
-    /// Records that the device with random ID `device_id` opened one of the account's
-    /// Drives. Recording it again changes nothing.
-    fn record_device(&self, device_id: &[u8; 16]) -> Result<()>;
+    /// Records that the device `device` opened one of the account's Drives. Recording it
+    /// again changes nothing.
+    fn record_device(&self, device: &DeviceId) -> Result<()>;
     /// Records that the user copied their Recovery Key.
     fn mark_recovery_key_copied(&self) -> Result<()>;
     /// Sets up the account's personal Workspace with its Workspace Key wrapped under the
@@ -182,9 +183,9 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(self.runtime.block_on(self.client.get_account())?)
     }
 
-    fn record_device(&self, device_id: &[u8; 16]) -> Result<()> {
+    fn record_device(&self, device: &DeviceId) -> Result<()> {
         self.runtime
-            .block_on(self.client.record_device(device_id))?;
+            .block_on(self.client.record_device(device.as_bytes()))?;
         Ok(())
     }
 
