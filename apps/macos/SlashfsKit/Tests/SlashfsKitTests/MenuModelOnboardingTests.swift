@@ -2,8 +2,9 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Setting slashfs up at first launch, on a first Mac and on another Mac, and "New Drive…"
-/// (SPEC §5.8).
+/// Setting slashfs up at first launch, with no phrase to see (SPEC §5.8, ADR-0019): a new
+/// account, a Mac that iCloud Keychain gave the Master Key, a Mac that needs the Recovery
+/// Key, and "New Drive…".
 @MainActor
 struct MenuModelOnboardingTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -13,7 +14,7 @@ struct MenuModelOnboardingTests {
 
     static let work = DriveInfo(id: "work", name: "Work")
     static let photos = DriveInfo(id: "photos", name: "Photos")
-    static let words = FakeClient.phrase.split(separator: " ").map(String.init)
+    nonisolated static let words = FakeClient.key.words.joined(separator: " ")
 
     func model(client: FakeClient? = nil) -> MenuModel {
         MenuModel(
@@ -27,21 +28,12 @@ struct MenuModelOnboardingTests {
         return model
     }
 
-    /// The words the retype step asks for, as the user reads them off their paper.
-    func asked(_ model: MenuModel) throws -> [String] {
-        guard case .retype(let positions) = model.onboarding else {
-            Issue.record("not at the retype step: \(String(describing: model.onboarding))")
-            return []
-        }
-        return positions.map { Self.words[$0] }
-    }
-
-    /// Creates the first Drive and retypes the words it asks for.
-    func createdAndConfirmed(_ model: MenuModel, name: String = "Work") async throws {
-        model.chooseCreate()
-        await model.createFirstDrive(named: name)
-        model.wroteDownPhrase()
-        model.confirmRetyped(try asked(model))
+    /// Signs in on `client`, with the browser coming back for Ada.
+    func signedIn(_ model: MenuModel, on client: FakeClient) async throws {
+        let signingIn = Task { await model.startSignIn() }
+        try await waitUntil { client.isWaitingForBrowser }
+        client.browserComesBack(with: .success(Account(name: "Ada Lovelace")))
+        await signingIn.value
     }
 
     func mountpoint(_ id: String) -> URL {
@@ -57,20 +49,18 @@ struct MenuModelOnboardingTests {
         #expect(model.onboardingWindowRequests == 1)
     }
 
-    @Test func signingInOnANewAccountGoesOnToTheChoice() async throws {
+    @Test func signingInOnANewAccountGoesStraightOnToNamingTheFirstDrive() async throws {
         let client = FakeClient()
         let model = await started(client: client)
 
-        let signingIn = Task { await model.startSignIn() }
-        try await waitUntil { client.isWaitingForBrowser }
-        client.browserComesBack(with: .success(Account(name: "Ada Lovelace")))
-        await signingIn.value
+        try await signedIn(model, on: client)
 
-        #expect(model.onboarding == .choose)
+        #expect(model.onboarding == .nameDrive)
     }
 
-    @Test func aMacWhoseMasterKeyOpensTheAccountsDrivesIsSetUp() async {
+    @Test func aMacThatMountsTheAccountsDrivesIsSetUp() async {
         client.have([Self.work])
+        toggles.driveIDs = ["work"]
 
         let model = await started()
 
@@ -78,101 +68,45 @@ struct MenuModelOnboardingTests {
         #expect(model.onboardingWindowRequests == 0)
     }
 
-    @Test func aSignedInMacThatOpensNoDrivesOffersTheChoiceAndContinueSetupInTheMenu() async {
+    @Test func aMacWithoutTheMasterKeyAsksForTheRecoveryKeyAndOffersContinueSetup() async {
         client.accountHas([Self.work])
 
         let model = await started()
 
-        #expect(model.onboarding == .choose)
+        #expect(model.onboarding == .enterRecoveryKey)
         #expect(model.onboardingWindowRequests == 1)
         #expect(model.menu.contains(.button("Continue Setup…", .showOnboarding)))
         #expect(!model.menu.contains(.button("New Drive…", .newDrive)))
     }
 
-    // MARK: A first Mac
+    // MARK: A new account
 
-    @Test func creatingTheFirstDriveShowsItsRecoveryPhraseThenAsksForThreeOfItsWords() async {
-        let model = await started()
+    @Test func aNewUserNamesTheirDriveAndReachesItInFinderWithoutSeeingAKey() async throws {
+        let client = FakeClient()
+        let model = await started(client: client)
+        try await signedIn(model, on: client)
+        var steps = [model.onboarding]
 
-        model.chooseCreate()
-        #expect(model.onboarding == .nameDrive)
         await model.createFirstDrive(named: "Work")
-        #expect(model.onboarding == .recoveryPhrase(Self.words))
-        #expect(client.created == ["Work"])
-
-        model.wroteDownPhrase()
-        guard case .retype(let positions) = model.onboarding else {
-            Issue.record("not at the retype step")
-            return
-        }
-        #expect(positions.count == 3)
-        #expect(Set(positions).count == 3)
-        #expect(positions.allSatisfy { (0..<24).contains($0) })
-        #expect(positions == positions.sorted())
-    }
-
-    @Test func aWrongRetypedWordStopsTheUserGoingOn() async throws {
-        let model = await started()
-        model.chooseCreate()
-        await model.createFirstDrive(named: "Work")
-        model.wroteDownPhrase()
-        let step = model.onboarding
-        var typed = try asked(model)
-        typed[1] = typed[1] == "zoo" ? "zebra" : "zoo"
-
-        model.confirmRetyped(typed)
-
-        #expect(model.onboarding == step)
-        guard case .retype(let positions) = step else { return }
-        #expect(model.onboardingProblem == .wrongWords([positions[1] + 1]))
-    }
-
-    @Test func retypedWordsMatchWhateverTheirCaseAndSpacing() async throws {
-        let model = await started()
-        model.chooseCreate()
-        await model.createFirstDrive(named: "Work")
-        model.wroteDownPhrase()
-
-        model.confirmRetyped(try asked(model).map { "  \($0.uppercased()) " })
-
-        #expect(model.onboarding == .networkPrompt)
-        #expect(model.onboardingProblem == nil)
-    }
-
-    @Test func goingBackFromTheRetypeStepShowsThePhraseAgain() async {
-        let model = await started()
-        model.chooseCreate()
-        await model.createFirstDrive(named: "Work")
-        model.wroteDownPhrase()
-
-        model.goBack()
-
-        #expect(model.onboarding == .recoveryPhrase(Self.words))
-    }
-
-    @Test func theRightWordsGoOnToTheNetworkVolumePromptThenMountTheDriveAndOpenItInFinder()
-        async throws
-    {
-        let model = await started()
-        try await createdAndConfirmed(model)
-        #expect(model.onboarding == .networkPrompt)
-
+        steps.append(model.onboarding)
         await model.continuePastNetworkPrompt()
-        #expect(model.onboarding == .opening)
-        #expect(client.mounts == ["work"])
-        #expect(model.toggledOn == ["work"])
-        #expect(opened.urls.isEmpty)
-
+        steps.append(model.onboarding)
         client.report("work", .mounted)
         try await waitUntil { model.onboarding == nil }
 
-        #expect(opened.urls == [mountpoint("work")])
+        #expect(steps == [.nameDrive, .networkPrompt, .opening])
+        #expect(client.created == ["Work"])
+        #expect(client.keyReads == 0)
+        #expect(model.recoveryKey == nil)
+        #expect(client.mounts == ["work"])
+        #expect(model.toggledOn == ["work"])
+        #expect(opened.urls.filter(\.isFileURL) == [mountpoint("work")])
         #expect(progress.progress == nil)
     }
 
     @Test func aMountThatFailsAtTheEndSaysSoAndCanBeTriedAgain() async throws {
         let model = await started()
-        try await createdAndConfirmed(model)
+        await model.createFirstDrive(named: "Work")
         client.failMounting("work", with: .Failed(detail: "0G is down"))
 
         await model.continuePastNetworkPrompt()
@@ -187,14 +121,12 @@ struct MenuModelOnboardingTests {
     @Test(arguments: [
         (ClientError.DriveNameInvalid(problem: .slash), SetupProblem.nameInvalid(.slash)),
         (ClientError.DriveNameTaken, SetupProblem.nameTaken),
-        (ClientError.NeedsRecoveryPhrase, SetupProblem.needsRecoveryPhrase),
         (ClientError.Failed(detail: "offline"), SetupProblem.failed("offline")),
     ])
     func aDriveThatCantBeMadeSaysWhyAndStaysOnTheName(error: ClientError, problem: SetupProblem)
         async
     {
         let model = await started()
-        model.chooseCreate()
         client.failCreatingDrives(with: error)
 
         await model.createFirstDrive(named: "a/b")
@@ -203,61 +135,139 @@ struct MenuModelOnboardingTests {
         #expect(model.onboardingProblem == problem)
     }
 
-    // MARK: Another Mac
-
-    @Test func theRightPhraseListsTheAccountsDrivesToPickThenMountsThePickedOnes() async throws {
-        client.accountHas([Self.work, Self.photos])
+    @Test func anAccountSetUpElsewhereMeanwhileGoesOnToTheRecoveryKey() async {
         let model = await started()
+        client.failCreatingDrives(with: .NeedsRecoveryKey)
 
-        model.chooseRecover()
-        #expect(model.onboarding == .enterPhrase)
-        await model.recover(phrase: FakeClient.phrase)
+        await model.createFirstDrive(named: "Work")
+
+        #expect(model.onboarding == .enterRecoveryKey)
+        #expect(model.onboardingProblem == .needsRecoveryKey)
+    }
+
+    // MARK: A Mac that iCloud Keychain gave the Master Key
+
+    @Test func signingInOnAMacThatHasTheMasterKeySkipsNamingAndPicksDrivesToMount() async throws {
+        let client = FakeClient()
+        let model = await started(client: client)
+        client.have([Self.work, Self.photos])
+
+        try await signedIn(model, on: client)
+
         #expect(model.onboarding == .pickDrives([Self.photos, Self.work]))
         #expect(model.pickedDrives == ["photos", "work"])
-        #expect(client.keptPhrase == FakeClient.phrase)
-
+        #expect(client.created.isEmpty)
         model.setPicked("photos", false)
         model.confirmPicked()
         #expect(model.onboarding == .networkPrompt)
         await model.continuePastNetworkPrompt()
         client.report("work", .mounted)
         try await waitUntil { model.onboarding == nil }
-
         #expect(client.mounts == ["work"])
-        #expect(opened.urls == [mountpoint("work")])
+        #expect(opened.urls.filter(\.isFileURL) == [mountpoint("work")])
     }
 
-    @Test func aWrongPhraseStoresNothingAndSaysSo() async {
-        client.accountHas([Self.work])
-        let model = await started()
-        model.chooseRecover()
-        let someoneElses = Array(repeating: "zoo", count: 24).joined(separator: " ")
+    @Test func signingBackInOnAMacThatMountsItsDrivesNeedsNoSetup() async throws {
+        let client = FakeClient()
+        toggles.driveIDs = ["work"]
+        let model = await started(client: client)
+        client.have([Self.work])
 
-        await model.recover(phrase: someoneElses)
+        try await signedIn(model, on: client)
 
-        #expect(model.onboarding == .enterPhrase)
-        #expect(model.onboardingProblem == .phraseOpensNoDrives)
-        #expect(client.keptPhrase == nil)
+        #expect(model.onboarding == nil)
     }
 
-    @Test func aPhraseThatIsntOneSaysWhatIsWrong() async {
+    // MARK: A Mac without the Master Key
+
+    @Test(arguments: [MenuModelOnboardingTests.words, FakeClient.key.code])
+    func theRecoveryKeyAsWordsOrAsTheCodeListsTheDrivesToPickThenMountsThem(recoveryKey: String)
+        async throws
+    {
+        client.accountHas([Self.work, Self.photos])
+        let model = await started()
+
+        await model.recover(recoveryKey: recoveryKey)
+
+        #expect(model.onboarding == .pickDrives([Self.photos, Self.work]))
+        #expect(client.keptKey == FakeClient.key)
+        model.confirmPicked()
+        await model.continuePastNetworkPrompt()
+        client.report("photos", .mounted)
+        client.report("work", .mounted)
+        try await waitUntil { model.onboarding == nil }
+        #expect(client.mounts.sorted() == ["photos", "work"])
+    }
+
+    @Test(arguments: [
+        (ClientError.WrongRecoveryKey, SetupProblem.wrongRecoveryKey),
+        (
+            ClientError.RecoveryKeyInvalid(problem: .unknownWord(position: 5)),
+            SetupProblem.recoveryKeyInvalid(.unknownWord(position: 5))
+        ),
+        (
+            ClientError.RecoveryKeyInvalid(problem: .codeChecksum),
+            SetupProblem.recoveryKeyInvalid(.codeChecksum)
+        ),
+    ])
+    func aRecoveryKeyTheClientRefusesStoresNothingAndSaysWhy(error: ClientError, problem: SetupProblem)
+        async
+    {
+        client.accountHas([Self.work])
+        client.failRecovering(with: error)
+        let model = await started()
+
+        await model.recover(recoveryKey: Self.words)
+
+        #expect(model.onboarding == .enterRecoveryKey)
+        #expect(model.onboardingProblem == problem)
+        #expect(client.keptKey == nil)
+    }
+
+    @Test func anotherAccountsRecoveryKeyIsRefused() async {
         client.accountHas([Self.work])
         let model = await started()
-        model.chooseRecover()
 
-        await model.recover(phrase: "abandon ability")
+        await model.recover(recoveryKey: FakeClient.someoneElses.code)
 
-        #expect(model.onboarding == .enterPhrase)
+        #expect(model.onboarding == .enterRecoveryKey)
+        #expect(model.onboardingProblem == .wrongRecoveryKey)
+        #expect(client.keptKey == nil)
+    }
+
+    @Test func eachRecoveryKeyProblemSaysNothingWasStored() {
+        let problems: [RecoveryKeyProblem] = [
+            .wordCount(found: 2), .unknownWord(position: 5), .wordsDontFit,
+            .codeLength(found: 55), .codeCharacter(position: 6), .codeChecksum,
+        ]
+
+        for problem in problems {
+            let shown = SetupProblem.recoveryKeyInvalid(problem)
+            #expect(shown.detail?.contains("Nothing was stored.") == true, "\(problem)")
+        }
+        #expect(SetupProblem.recoveryKeyInvalid(.unknownWord(position: 5)).title == "Word 5 isn’t a Recovery Key word")
         #expect(
-            model.onboardingProblem
-                == .phraseInvalid("it has 2 words, but a Recovery Phrase has 24"))
+            SetupProblem.recoveryKeyInvalid(.wordCount(found: 2)).detail
+                == "It has 2 words, but a Recovery Key has 24. Nothing was stored.")
+    }
+
+    @Test func checkingAgainOnceICloudKeychainBringsTheMasterKeyPicksDrives() async {
+        client.accountHas([Self.work])
+        let model = await started()
+        await model.checkForMasterKeyAgain()
+        #expect(model.onboarding == .enterRecoveryKey)
+
+        client.masterKeyArrives()
+        await model.checkForMasterKeyAgain()
+
+        #expect(model.onboarding == .pickDrives([Self.work]))
+        #expect(client.recoveries == 0)
     }
 
     @Test func noDriveCanBePickedOffCompletely() async {
         client.accountHas([Self.work])
         let model = await started()
-        model.chooseRecover()
-        await model.recover(phrase: FakeClient.phrase)
+        await model.recover(recoveryKey: Self.words)
 
         model.setPicked("work", false)
         model.confirmPicked()
@@ -267,44 +277,22 @@ struct MenuModelOnboardingTests {
 
     // MARK: Resuming
 
-    @Test func quittingAtThePhraseAndRelaunchingShowsThePhraseAgainWithoutSigningIn() async {
+    @Test func quittingAtTheNetworkPromptResumesThereWithoutSigningIn() async {
         let model = await started()
-        model.chooseCreate()
         await model.createFirstDrive(named: "Work")
 
         let relaunched = await started()
 
         #expect(relaunched.signIn == .signedIn(Account(name: "Ada Lovelace")))
-        #expect(relaunched.onboarding == .recoveryPhrase(Self.words))
+        #expect(relaunched.onboarding == .networkPrompt)
         #expect(client.created == ["Work"])
     }
 
-    @Test func quittingAtTheRetypeStepResumesThere() async throws {
-        let model = await started()
-        model.chooseCreate()
-        await model.createFirstDrive(named: "Work")
-        model.wroteDownPhrase()
-
-        let relaunched = await started()
-
-        guard case .retype = relaunched.onboarding else {
-            Issue.record("resumed at \(String(describing: relaunched.onboarding))")
-            return
-        }
-        relaunched.confirmRetyped(try asked(relaunched))
-        #expect(relaunched.onboarding == .networkPrompt)
-    }
-
     @Test(arguments: [
-        { (model: MenuModel) async in model.chooseCreate() },
-        { (model: MenuModel) async in model.chooseRecover() },
+        { (_: MenuModel) async in },
+        { (model: MenuModel) async in await model.recover(recoveryKey: MenuModelOnboardingTests.words) },
         { (model: MenuModel) async in
-            model.chooseRecover()
-            await model.recover(phrase: FakeClient.phrase)
-        },
-        { (model: MenuModel) async in
-            model.chooseRecover()
-            await model.recover(phrase: FakeClient.phrase)
+            await model.recover(recoveryKey: MenuModelOnboardingTests.words)
             model.confirmPicked()
         },
     ] as [@MainActor @Sendable (MenuModel) async -> Void])
@@ -323,7 +311,7 @@ struct MenuModelOnboardingTests {
 
     @Test func quittingWhileTheDrivesMountResumesMountingThem() async throws {
         let model = await started()
-        try await createdAndConfirmed(model)
+        await model.createFirstDrive(named: "Work")
         // Quit while the Drive is still mounting.
         await model.continuePastNetworkPrompt()
 
@@ -335,53 +323,25 @@ struct MenuModelOnboardingTests {
         #expect(opened.urls.contains(mountpoint("work")))
     }
 
-    @Test func progressLeftByAnotherAccountIsDroppedWithoutReadingAPhrase() async {
+    @Test func drivesOfAnotherAccountLeftToMountAreNotMounted() async throws {
         let model = await started()
-        model.chooseCreate()
         await model.createFirstDrive(named: "Work")
-        // Signs out mid-setup, and an account that is set up on this Mac signs in.
         let other = FakeClient(account: Account(name: "Grace Hopper"))
         other.have([Self.photos])
+        toggles.driveIDs = ["photos"]
 
         let relaunched = await started(client: other)
 
         #expect(relaunched.onboarding == nil)
         #expect(progress.progress == nil)
-        #expect(other.phraseReads == 0)
-        #expect(other.mounts.isEmpty)
-    }
-
-    @Test func drivesOfAnotherAccountLeftToMountAreNotMounted() async throws {
-        let model = await started()
-        try await createdAndConfirmed(model)
-        let other = FakeClient(account: Account(name: "Grace Hopper"))
-        other.have([Self.photos])
-
-        let relaunched = await started(client: other)
-
-        #expect(relaunched.onboarding == nil)
-        #expect(other.mounts.isEmpty)
-        #expect(!relaunched.toggledOn.contains("work"))
-    }
-
-    @Test func thePhraseIsNeverReadOnceOnboardingIsOver() async throws {
-        let model = await started()
-        try await createdAndConfirmed(model)
-        await model.continuePastNetworkPrompt()
-        client.report("work", .mounted)
-        try await waitUntil { model.onboarding == nil }
-        let reads = client.phraseReads
-
-        let relaunched = await started()
-
-        #expect(relaunched.onboarding == nil)
-        #expect(client.phraseReads == reads)
+        #expect(!other.mounts.contains("work"))
     }
 
     // MARK: New Drive…
 
     @Test func aSetUpMacOffersNewDriveUnderItsDrives() async {
         client.have([Self.work])
+        toggles.driveIDs = []
 
         let model = await started()
 

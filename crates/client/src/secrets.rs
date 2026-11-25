@@ -15,8 +15,12 @@ use anyhow::Result;
 pub enum SecretKind {
     /// A sign-in session, one per Clerk app.
     Session,
-    /// A Master Key, one per account.
+    /// A Master Key, one per account. The macOS app syncs it through iCloud Keychain
+    /// (ADR-0019).
     MasterKey,
+    /// This device's random ID, one per Clerk app ([`crate::devices`]). It stays on the
+    /// device.
+    DeviceId,
 }
 
 /// A platform's secure storage for secrets.
@@ -44,12 +48,4 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Returns an error if the store can't be written.
     fn delete(&self, kind: SecretKind, account: &str) -> Result<()>;
-
-    /// Deletes every secret of `kind`, under any account, as removing the device does with
-    /// the Master Keys. Deleting none succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the store can't be written.
-    fn delete_all(&self, kind: SecretKind) -> Result<()>;
 }

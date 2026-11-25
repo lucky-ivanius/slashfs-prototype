@@ -3,7 +3,7 @@
 //! tests, exercise sign-in, Drives and mounts with no Keychain, no network and no real
 //! mount.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use slashfs_core::coordinator::{CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord};
+use slashfs_core::coordinator::{
+    AccountRecord, CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord,
+};
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
 
@@ -85,11 +87,6 @@ impl SecretStore for MemorySecrets {
         lock(&self.0).remove(&(kind, account.to_string()));
         Ok(())
     }
-
-    fn delete_all(&self, kind: SecretKind) -> Result<()> {
-        lock(&self.0).retain(|(kept, _), _| *kept != kind);
-        Ok(())
-    }
 }
 
 /// One account's public key, personal Workspace and Drives, kept the way the Coordinator
@@ -99,6 +96,9 @@ impl SecretStore for MemorySecrets {
 pub struct FakeDirectory {
     user_id: String,
     account_key: Mutex<Option<[u8; 32]>>,
+    /// The devices that have opened the account's Drives, by device ID.
+    devices: Mutex<HashSet<[u8; 16]>>,
+    recovery_key_copied: AtomicBool,
     workspaces: Mutex<Vec<WorkspaceRecord>>,
     /// Shared with the Live Sync connections, which read the Head under the same lock as
     /// moves push it, so they hear everything in the order it happened.
@@ -150,6 +150,8 @@ impl FakeDirectory {
         Self {
             user_id: user_id.to_string(),
             account_key: Mutex::default(),
+            devices: Mutex::default(),
+            recovery_key_copied: AtomicBool::new(false),
             workspaces: Mutex::default(),
             drives: Arc::default(),
             live: Arc::default(),
@@ -167,6 +169,12 @@ impl FakeDirectory {
     #[must_use]
     pub fn account_key(&self) -> Option<[u8; 32]> {
         *lock(&self.account_key)
+    }
+
+    /// How many devices have opened the account's Drives.
+    #[must_use]
+    pub fn device_count(&self) -> usize {
+        lock(&self.devices).len()
     }
 
     /// The account's Workspaces that are set up, as the Coordinator keeps them.
@@ -228,6 +236,25 @@ impl DriveDirectory for FakeDirectory {
                 return Err(CoordinatorError::AccountKeyExists("another Master Key".into()).into());
             }
         }
+        Ok(())
+    }
+
+    fn account(&self) -> Result<AccountRecord> {
+        Ok(AccountRecord {
+            user_id: self.user_id.clone(),
+            public_key: self.account_key(),
+            devices: u32::try_from(self.device_count()).unwrap_or(u32::MAX),
+            recovery_key_copied: self.recovery_key_copied.load(Ordering::SeqCst),
+        })
+    }
+
+    fn record_device(&self, device_id: &[u8; 16]) -> Result<()> {
+        lock(&self.devices).insert(*device_id);
+        Ok(())
+    }
+
+    fn mark_recovery_key_copied(&self) -> Result<()> {
+        self.recovery_key_copied.store(true, Ordering::SeqCst);
         Ok(())
     }
 

@@ -3,40 +3,14 @@ import Foundation
 // MARK: - Setting up
 
 extension MenuModel {
-    /// How many words of the Recovery Phrase the user retypes before going on.
-    static let retypedWords = 3
-
     /// Asks the app to show the setup window, as at a launch that needs setting up.
     public func showOnboarding() {
         onboardingWindowRequests += 1
     }
 
-    /// Chooses "Create a Drive", for a first Mac.
-    public func chooseCreate() {
-        guard onboarding == .choose else { return }
-        go(to: .nameDrive, saving: .naming)
-    }
-
-    /// Chooses "Enter Recovery Phrase", for another Mac.
-    public func chooseRecover() {
-        guard onboarding == .choose else { return }
-        go(to: .enterPhrase, saving: .enteringPhrase)
-    }
-
-    /// Goes back a step, where there is one to go back to.
-    public func goBack() {
-        switch (onboarding, keptProgress?.progress) {
-        case (.nameDrive, _), (.enterPhrase, _):
-            go(to: .choose, saving: nil)
-        case (.retype, .retyping(let id)?):
-            go(to: .recoveryPhrase(phraseWords), saving: .showingPhrase(driveID: id))
-        default:
-            break
-        }
-    }
-
-    /// Makes the first Drive, called `name`. The first Drive on the account also makes the
-    /// Master Key, so its Recovery Phrase shows next.
+    /// Makes the first Drive, called `name`, which also makes the Master Key. Nothing about
+    /// the key shows: the network-volume prompt comes next. An account that turns out to be
+    /// set up already, as by another Mac meanwhile, goes on to the Recovery Key instead.
     public func createFirstDrive(named name: String) async {
         guard let client, onboarding == .nameDrive, !onboardingIsBusy else { return }
         onboardingIsBusy = true
@@ -45,65 +19,51 @@ extension MenuModel {
         do {
             let made = try await client.createDrive(name: Self.trimmed(name))
             // The Drive exists now, so the progress is kept even if the step changed
-            // meanwhile, as at Sign Out: the phrase must still show at the next sign-in.
-            let next: OnboardingProgress
-            if let phrase = made.recoveryPhrase {
-                phraseWords = Self.words(of: phrase)
-                next = .showingPhrase(driveID: made.drive.id)
-            } else {
-                next = .explainingPrompt(driveIDs: [made.drive.id])
-            }
+            // meanwhile, as at Sign Out: it mounts at the next sign-in.
+            let next = OnboardingProgress.explainingPrompt(driveIDs: [made.id])
             keptProgress?.progress = next
             guard onboarding == .nameDrive else { return }
             onboarding = step(for: next)
+        } catch ClientError.NeedsRecoveryKey {
+            onboarding = .enterRecoveryKey
+            onboardingProblem = .needsRecoveryKey
         } catch {
             onboardingProblem = SetupProblem(error)
         }
     }
 
-    /// Says the user has written the Recovery Phrase down, and asks for 3 of its words,
-    /// picked at random.
-    public func wroteDownPhrase() {
-        guard case .recoveryPhrase = onboarding, case .showingPhrase(let id)? = keptProgress?.progress
-        else { return }
-        onboardingProblem = nil
-        go(to: .retype(positions: Self.pickPositions(in: phraseWords.count)), saving: .retyping(driveID: id))
-    }
-
-    /// Checks the words the user retyped, in the order the retype step asks for them. Any
-    /// that don't match keep the user on this step.
-    public func confirmRetyped(_ typed: [String]) {
-        guard case .retype(let positions) = onboarding, case .retyping(let id)? = keptProgress?.progress
-        else { return }
-        let wrong = positions.enumerated().compactMap { index, position -> Int? in
-            let word = index < typed.count ? Self.normalised(typed[index]) : ""
-            return word == phraseWords[position] ? nil : position + 1
-        }
-        guard wrong.isEmpty else {
-            onboardingProblem = .wrongWords(wrong)
-            return
-        }
-        onboardingProblem = nil
-        phraseWords = []
-        go(to: .networkPrompt, saving: .explainingPrompt(driveIDs: [id]))
-    }
-
-    /// Keeps the Master Key `phrase` spells on this Mac, if it opens the account's Drives, and
-    /// lists them to pick from. A wrong phrase keeps nothing.
-    public func recover(phrase: String) async {
-        guard let client, onboarding == .enterPhrase, !onboardingIsBusy else { return }
+    /// Keeps the Master Key that `recoveryKey` spells, as the 24 words or the code, on this
+    /// Mac, if it opens the account, and lists the Drives to pick from. A wrong Recovery Key
+    /// keeps nothing.
+    public func recover(recoveryKey: String) async {
+        guard let client, onboarding == .enterRecoveryKey, !onboardingIsBusy else { return }
         onboardingIsBusy = true
         defer { onboardingIsBusy = false }
         onboardingProblem = nil
         do {
-            let list = try await client.recover(phrase: phrase)
+            let list = try await client.recover(recoveryKey: recoveryKey)
             drives = .listed(list)
             keptProgress?.progress = .pickingDrives
-            guard onboarding == .enterPhrase else { return }
+            guard onboarding == .enterRecoveryKey else { return }
             showPicker(list)
+        } catch ClientError.NothingToRecover {
+            // Nothing is set up yet after all, so this is the account's first Mac.
+            onboarding = .nameDrive
+            onboardingProblem = .nothingToRecover
         } catch {
             onboardingProblem = SetupProblem(error)
         }
+    }
+
+    /// Lists the Drives again while setup asks for the Recovery Key, in case iCloud Keychain
+    /// has brought the Master Key meanwhile. If it has, the Drives show to pick from.
+    public func checkForMasterKeyAgain() async {
+        guard onboarding == .enterRecoveryKey, !onboardingIsBusy else { return }
+        onboardingIsBusy = true
+        defer { onboardingIsBusy = false }
+        onboardingProblem = nil
+        await listDrives()
+        await resumeOnboarding(afterSignIn: true)
     }
 
     /// Picks Drive `id` to mount at the end of setup, or leaves it out.
@@ -157,16 +117,8 @@ extension MenuModel {
         newDriveProblem = nil
         do {
             let made = try await client.createDrive(name: Self.trimmed(name))
-            if let phrase = made.recoveryPhrase {
-                // The account had no Drives, so this made its Master Key too. Its phrase
-                // shows as it does at first launch, and setup mounts the Drive after.
-                phraseWords = Self.words(of: phrase)
-                go(to: .recoveryPhrase(phraseWords), saving: .showingPhrase(driveID: made.drive.id))
-                showOnboarding()
-            } else {
-                remember(made.drive.id, on: true)
-                opensWhenMounted.insert(made.drive.id)
-            }
+            remember(made.id, on: true)
+            opensWhenMounted.insert(made.id)
             await listDrives()
             return true
         } catch {
@@ -183,9 +135,12 @@ extension MenuModel {
     // MARK: Resuming
 
     /// Puts setup at the step its kept progress says, once sign-in is known and the Drives
-    /// listed. With no progress, a Mac that opens none of the account's Drives needs setting
-    /// up, and one that opens some does not.
-    func resumeOnboarding() async {
+    /// listed. With no progress, the Drives say where it stands: an account with none names
+    /// its first one, and a Mac that opens none of an account's Drives asks for the Recovery
+    /// Key. A Mac that opens them is set up, except right after a sign-in on a Mac that
+    /// mounts none of them, as on a Mac that iCloud Keychain gave the Master Key: it picks
+    /// Drives to mount.
+    func resumeOnboarding(afterSignIn: Bool = false) async {
         guard client != nil, let store = keptProgress else {
             onboarding = nil
             return
@@ -200,7 +155,6 @@ extension MenuModel {
             onboarding = nil
             return
         }
-        onboardingProblem = nil
         if let ids = store.progress?.driveIDs {
             guard case .listed(let list) = drives else {
                 // Whose setup this is can't be told until the Drives are listed.
@@ -209,34 +163,32 @@ extension MenuModel {
                 return
             }
             if !Set(ids).isSubset(of: list.drives.map(\.id)) {
-                // Another account left it, as when it signed out mid-setup: its Drives and its
-                // phrase are not this account's.
+                // Another account left it, as when it signed out mid-setup: its Drives are not
+                // this account's.
                 store.progress = nil
             }
         }
         switch store.progress {
-        case nil, .naming?, .enteringPhrase?:
-            let early = store.progress
+        case nil:
             switch drives {
             case .listed(let list) where !list.drives.isEmpty:
-                // Nothing was made yet, and this Mac opens Drives already.
-                store.progress = nil
-                onboarding = nil
+                let mountsSome = list.drives.contains { toggledOn.contains($0.id) }
+                if afterSignIn, !mountsSome {
+                    store.progress = .pickingDrives
+                    showPicker(list)
+                } else {
+                    onboarding = nil
+                }
+            case .listed(let list) where list.unopened > 0:
+                onboarding = .enterRecoveryKey
             case .listed:
-                onboarding = early.map(step(for:)) ?? .choose
-            case .failed(let detail) where early != nil:
-                onboarding = .cantContinue
-                onboardingProblem = .failed(detail)
+                onboarding = .nameDrive
             case .failed, .notListed, .listing:
                 // An offline Mac that isn't mid-setup is most likely set up already.
                 onboarding = nil
             }
-        case .showingPhrase?:
-            await showPhraseAgain(retyping: false)
-        case .retyping?:
-            await showPhraseAgain(retyping: true)
         case .pickingDrives?:
-            if case .listed(let list) = drives {
+            if case .listed(let list) = drives, !list.drives.isEmpty {
                 showPicker(list)
             } else {
                 onboarding = .cantContinue
@@ -247,27 +199,6 @@ extension MenuModel {
         case .opening(let ids)?:
             onboarding = .opening
             await openSetUpDrives(ids)
-        }
-    }
-
-    /// Reads the Recovery Phrase from the Keychain again, to resume showing it or asking for
-    /// some of its words.
-    private func showPhraseAgain(retyping: Bool) async {
-        guard let client else { return }
-        do {
-            guard let phrase = try await client.recoveryPhrase() else {
-                go(to: .choose, saving: nil)
-                onboardingProblem = .phraseUnavailable
-                return
-            }
-            phraseWords = Self.words(of: phrase)
-            onboarding =
-                retyping
-                ? .retype(positions: Self.pickPositions(in: phraseWords.count))
-                : .recoveryPhrase(phraseWords)
-        } catch {
-            onboarding = .cantContinue
-            onboardingProblem = SetupProblem(error)
         }
     }
 
@@ -345,22 +276,10 @@ extension MenuModel {
 
     private func step(for kept: OnboardingProgress) -> OnboardingStep {
         switch kept {
-        case .naming: .nameDrive
-        case .enteringPhrase: .enterPhrase
-        case .showingPhrase: .recoveryPhrase(phraseWords)
-        case .retyping: .retype(positions: Self.pickPositions(in: phraseWords.count))
         case .pickingDrives: .cantContinue
         case .explainingPrompt: .networkPrompt
         case .opening: .opening
         }
-    }
-
-    static func words(of phrase: String) -> [String] {
-        phrase.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
-    }
-
-    private static func normalised(_ word: String) -> String {
-        word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private static func trimmed(_ name: String) -> String {
@@ -371,10 +290,5 @@ extension MenuModel {
     /// it.
     public static func hasName(_ name: String) -> Bool {
         !trimmed(name).isEmpty
-    }
-
-    /// `retypedWords` distinct positions in a phrase of `count` words, in order.
-    private static func pickPositions(in count: Int) -> [Int] {
-        Array((0..<count).shuffled().prefix(retypedWords)).sorted()
     }
 }

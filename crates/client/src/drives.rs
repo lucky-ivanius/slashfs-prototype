@@ -9,11 +9,11 @@
 //! Drive with that name. The Coordinator never sees a name or a key in plaintext.
 //!
 //! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key,
-//!   stores the account's public key and sets up its personal Workspace, and returns the
-//!   Recovery Phrase to show the user.
-//! - [`recover`] puts the Master Key back on a device from the Recovery Phrase, which is
-//!   how a second Mac gets the user's Drives (SPEC §5.6). [`recovery_phrase`] reads the
-//!   phrase back, for an app that shows it while setting up.
+//!   stores the account's public key and sets up its personal Workspace. It shows the user
+//!   nothing: the Master Key reaches their other Macs through iCloud Keychain (ADR-0019).
+//! - [`recover`] puts the Master Key on a device that lacks it from the Recovery Key, as
+//!   the 24 words or the code ([`crate::recovery`]), which is how a Mac without iCloud
+//!   Keychain gets the user's Drives (SPEC §5.6).
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
 //!   Drive on the account.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
@@ -21,15 +21,16 @@
 //!   [`DriveDirectory::live_sync`] hears each move, for a mount to follow.
 //!
 //! The failures a front end words itself come as a [`DriveError`] inside the
-//! [`anyhow::Error`]; a phrase that isn't a Recovery Phrase at all is
-//! [`slashfs_core::Error::RecoveryPhrase`].
+//! [`anyhow::Error`]; text that isn't a Recovery Key at all is a
+//! [`RecoveryKeyError`](crate::recovery::RecoveryKeyError).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
-    CoordinatorClient, CoordinatorError, DriveRecord, LiveSync, NewDrive, WorkspaceRecord,
+    AccountRecord, CoordinatorClient, CoordinatorError, DriveRecord, LiveSync, NewDrive,
+    WorkspaceRecord,
 };
 use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
@@ -37,6 +38,7 @@ use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::keys::MasterKeys;
 use crate::network::{Network, Services};
+use crate::recovery::RecoveryKey;
 use crate::secrets::SecretStore;
 use crate::sign_in;
 
@@ -75,6 +77,14 @@ pub trait DriveDirectory: Send + Sync {
     /// Stores the account's X25519 public key. Fails with
     /// [`CoordinatorError::AccountKeyExists`] if it has another one.
     fn set_account_key(&self, public_key: &[u8; 32]) -> Result<()>;
+    /// The account: its public key, how many devices have opened its Drives, and whether
+    /// the user copied their Recovery Key.
+    fn account(&self) -> Result<AccountRecord>;
+    /// Records that the device with random ID `device_id` opened one of the account's
+    /// Drives. Recording it again changes nothing.
+    fn record_device(&self, device_id: &[u8; 16]) -> Result<()>;
+    /// Records that the user copied their Recovery Key.
+    fn mark_recovery_key_copied(&self) -> Result<()>;
     /// Sets up the account's personal Workspace with its Workspace Key wrapped under the
     /// Master Key, at the first Drive Key Generation.
     fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()>;
@@ -166,6 +176,22 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(self
             .runtime
             .block_on(self.client.set_account_key(public_key))?)
+    }
+
+    fn account(&self) -> Result<AccountRecord> {
+        Ok(self.runtime.block_on(self.client.get_account())?)
+    }
+
+    fn record_device(&self, device_id: &[u8; 16]) -> Result<()> {
+        self.runtime
+            .block_on(self.client.record_device(device_id))?;
+        Ok(())
+    }
+
+    fn mark_recovery_key_copied(&self) -> Result<()> {
+        self.runtime
+            .block_on(self.client.mark_recovery_key_copied())?;
+        Ok(())
     }
 
     fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()> {
@@ -295,24 +321,6 @@ pub struct NamedDrive {
     pub head: Option<Head>,
 }
 
-/// What [`init`] made. Its `Debug` output leaves the Recovery Phrase out.
-pub struct Initialized {
-    /// The new Drive.
-    pub drive: NamedDrive,
-    /// The Recovery Phrase to show the user, when this made the account's first Drive.
-    /// Later Drives use the same Master Key, so it is not shown again.
-    pub recovery_phrase: Option<String>,
-}
-
-impl std::fmt::Debug for Initialized {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Initialized")
-            .field("drive", &self.drive)
-            .field("shows_recovery_phrase", &self.recovery_phrase.is_some())
-            .finish()
-    }
-}
-
 /// Why making or recovering a Drive failed, for a front end to tell apart. The CLI shows
 /// its message as it is.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -329,22 +337,22 @@ pub enum DriveError {
     #[error("you already have a Drive named {0:?}")]
     NameTaken(String),
     /// The account has Drives this Mac's Master Key, or lack of one, does not open: the
-    /// user must enter their Recovery Phrase first.
-    #[error("{why}; run `slashfs recover` and enter your Recovery Phrase")]
-    NeedsRecoveryPhrase {
+    /// user must enter their Recovery Key first.
+    #[error("{why}; run `slashfs recover` and enter your Recovery Key")]
+    NeedsRecoveryKey {
         /// Why, in English, for the CLI.
         why: String,
     },
-    /// The account has no Drives, so a Recovery Phrase has nothing to open.
+    /// The account is not set up, so a Recovery Key has nothing to open.
     #[error(
         "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
          to set slashfs up"
     )]
     NothingToRecover,
-    /// The Recovery Phrase is valid but opens none of the account's Drives, so it belongs to
-    /// another Master Key. Nothing was saved.
-    #[error("this Recovery Phrase does not open any of your Drives; check each word and try again")]
-    PhraseOpensNoDrives,
+    /// The Recovery Key is valid but does not open the account's personal Workspace, so it
+    /// belongs to another Master Key. Nothing was saved.
+    #[error("this Recovery Key does not open your Drives; check that it is yours and try again")]
+    WrongRecoveryKey,
 }
 
 /// What is wrong with a Drive name.
@@ -483,9 +491,9 @@ impl Unlocked {
     }
 }
 
-/// Tells the user to enter their Recovery Phrase, for `why`.
+/// Tells the user to enter their Recovery Key, for `why`.
 fn run_recover(why: &str) -> anyhow::Error {
-    DriveError::NeedsRecoveryPhrase {
+    DriveError::NeedsRecoveryKey {
         why: why.to_string(),
     }
     .into()
@@ -533,18 +541,16 @@ fn set_up_account(
 /// Returns an error if the name is not valid or already used, if the account is set up but
 /// this Mac has no Master Key that opens it (the user should run `slashfs recover`), or if
 /// the Coordinator or the secret store fails.
-pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<Initialized> {
+pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<NamedDrive> {
     check_name(name)?;
     let listing = directory.list()?;
     let user_id = listing.user_id.clone();
-    let first_drive = listing.drives.is_empty();
     let set_up = listing.personal().is_some();
     let (master, made_here) = match keys.load(&user_id)? {
         Some(master) => (master, false),
         None if !set_up => {
             // Kept before the account is set up, so a Workspace never exists without its
-            // key. If setting up fails, the retry finds this key and the account still has
-            // no Drive, so it shows the phrase then.
+            // key. If setting up fails, the retry finds this key and carries on with it.
             let master = MasterKey::generate();
             keys.save(&user_id, &master)?;
             (master, true)
@@ -598,31 +604,30 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
             wrapped_key: wrapped,
         })
         .with_context(|| format!("making Drive {name:?}"))?;
-    Ok(Initialized {
-        drive: NamedDrive {
-            name: name.to_string(),
-            drive,
-            head: None,
-        },
-        recovery_phrase: first_drive.then(|| master.recovery_phrase()),
+    Ok(NamedDrive {
+        name: name.to_string(),
+        drive,
+        head: None,
     })
 }
 
-/// Puts the Master Key the Recovery Phrase spells on this Mac, once it is shown to open the
-/// account's personal Workspace. Returns the Drives it opens.
+/// Puts the Master Key that `recovery_key` spells, as the 24 words or the code, on this
+/// Mac, once it is shown to open the account's personal Workspace. Returns the Drives it
+/// opens. Nothing is stored before that check passes.
 ///
 /// # Errors
 ///
-/// Returns [`slashfs_core::Error::RecoveryPhrase`] if the phrase is not a valid Recovery
-/// Phrase, [`DriveError::NothingToRecover`] if the account is not set up, and
-/// [`DriveError::PhraseOpensNoDrives`] if the phrase does not open its personal Workspace.
+/// Returns a [`RecoveryKeyError`](crate::recovery::RecoveryKeyError) if the text is not a
+/// Recovery Key,
+/// [`DriveError::NothingToRecover`] if the account is not set up, and
+/// [`DriveError::WrongRecoveryKey`] if the key does not open its personal Workspace.
 /// Nothing is saved then.
 pub fn recover(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
-    phrase: &str,
+    recovery_key: &str,
 ) -> Result<DriveList> {
-    let master = MasterKey::from_recovery_phrase(phrase)?;
+    let master = RecoveryKey::parse(recovery_key)?;
     let listing = directory.list()?;
     let user_id = listing.user_id.clone();
     if listing.personal().is_none() {
@@ -634,25 +639,10 @@ pub fn recover(
         unopened,
     } = Unlocked::new(&master, listing);
     if personal.is_none() {
-        return Err(DriveError::PhraseOpensNoDrives.into());
+        return Err(DriveError::WrongRecoveryKey.into());
     }
     keys.save(&user_id, &master)?;
     Ok(DriveList { drives, unopened })
-}
-
-/// The Recovery Phrase of the Master Key this Mac keeps for the signed-in account, if it
-/// keeps one. An app that sets slashfs up shows it until the user has written it down,
-/// even across a relaunch, and never after.
-///
-/// # Errors
-///
-/// Returns an error if the Coordinator or the secret store fails.
-pub fn recovery_phrase(
-    directory: &dyn DriveDirectory,
-    keys: &MasterKeys,
-) -> Result<Option<String>> {
-    let Listing { user_id, .. } = directory.list()?;
-    Ok(keys.load(&user_id)?.map(|master| master.recovery_phrase()))
 }
 
 /// The user's Drive called `name`, with its Drive Key and Head.
@@ -715,7 +705,7 @@ pub struct DriveList {
     /// The Drives this Mac's Master Key opens, in the Coordinator's order.
     pub drives: Vec<NamedDrive>,
     /// How many of the account's Drives it does not open: all of them on a Mac with no
-    /// Master Key yet, which needs the Recovery Phrase.
+    /// Master Key yet, which needs the Recovery Key.
     pub unopened: usize,
 }
 

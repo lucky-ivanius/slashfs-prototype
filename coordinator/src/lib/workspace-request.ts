@@ -13,11 +13,14 @@
  * ```json
  * { "wrappedKey": "0x<72 to 512 bytes>" }
  * ```
+ *
+ * A device that opens one of the account's Drives names itself in the path by a random device
+ * ID: 16 bytes of 0x-prefixed hex.
  */
 
 import type { Hex } from "viem";
 
-import { badRequest, isBytes32, isObject, parseWrappedKey } from "./validate.ts";
+import { badRequest, isBytes32, isHexBytes, isObject, parseWrappedKey } from "./validate.ts";
 
 /**
  * A Workspace ID: the account's Clerk user ID for a personal Workspace, and a Clerk
@@ -58,4 +61,16 @@ export function parseCreatePersonalWorkspace(body: unknown): CreatePersonalWorks
     throw badRequest("the body must be a JSON object");
   }
   return { wrappedKey: parseWrappedKey(body.wrappedKey) };
+}
+
+/**
+ * Validates a random device ID from a path, and returns it in lowercase.
+ *
+ * @throws {CoordinatorError} 400 if it is not 16 bytes of 0x-prefixed hex.
+ */
+export function parseDeviceId(value: unknown): Hex {
+  if (!isHexBytes(value, 16, 16)) {
+    throw badRequest("deviceId must be 16 bytes of 0x-prefixed hex");
+  }
+  return value.toLowerCase() as Hex;
 }

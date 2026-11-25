@@ -21,6 +21,8 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
+# The Recovery Key's 24 words are the Master Key as a BIP39 mnemonic (SPEC §5.1, ADR-0019).
+bip39 = { version = "3", default-features = false, features = ["std"] }
 # The Coordinator client is async; the Drive calls are not. A runtime runs its calls. A mount's
 # status socket answers on a runtime of its own, and the NFS server runs on another.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util"] }

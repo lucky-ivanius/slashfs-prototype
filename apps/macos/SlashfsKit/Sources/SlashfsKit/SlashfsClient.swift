@@ -17,24 +17,26 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Stops the sign-in that has begun, so nothing is left listening.
     func cancelSignIn()
     /// Deletes the session from the Keychain. The Master Key stays, so signing back in on
-    /// this Mac needs no Recovery Phrase.
+    /// this Mac needs no Recovery Key.
     func signOut() async throws
-    /// Signs out as `signOut()` does, and deletes the Master Key from the Keychain too, so
-    /// opening the Drives on this Mac again needs the Recovery Phrase. It needs no sign-in.
-    func removeDevice() async throws
 
     /// Every Drive on the account, as this Mac sees them.
     func drives() async throws -> DriveList
-    /// Makes a Drive called `name`. The account's first Drive also makes the Master Key, and
-    /// comes with its Recovery Phrase. It is not mounted.
-    func createDrive(name: String) async throws -> CreatedDrive
-    /// Keeps the Master Key `phrase` spells on this Mac, once it opens at least one of the
-    /// account's Drives, and returns the Drives as this Mac now sees them. A wrong phrase
-    /// keeps nothing.
-    func recover(phrase: String) async throws -> DriveList
-    /// The Recovery Phrase of the Master Key this Mac keeps, if it keeps one. The app reads
-    /// it only while setting up.
-    func recoveryPhrase() async throws -> String?
+    /// Makes a Drive called `name`. The account's first Drive also makes the Master Key,
+    /// which shows nowhere. It is not mounted.
+    func createDrive(name: String) async throws -> DriveInfo
+    /// Keeps the Master Key `recoveryKey` spells, as the 24 words or the code, on this Mac,
+    /// once it opens the account, and returns the Drives as this Mac now sees them. A wrong
+    /// Recovery Key keeps nothing.
+    func recover(recoveryKey: String) async throws -> DriveList
+    /// The Recovery Key of the Master Key this Mac keeps, if it keeps one. The app reads it
+    /// only for "Show Recovery Key", after the Mac's login password or Touch ID.
+    func recoveryKey() async throws -> RecoveryKey?
+    /// Records that the user copied their Recovery Key, so no Mac reminds them again.
+    func recoveryKeyCopied() async throws
+    /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master
+    /// Key, only one Mac has opened the account's Drives, and the user hasn't copied it.
+    func remindsOfRecoveryKey() async throws -> Bool
     /// Starts mounting Drive `driveId` at `~/slashfs/<name>`. The listener given to
     /// `watchMounts(listener:)` hears how it goes.
     func mount(driveId: String) async throws

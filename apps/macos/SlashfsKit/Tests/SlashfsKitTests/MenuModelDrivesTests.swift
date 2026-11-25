@@ -74,12 +74,12 @@ struct MenuModelDrivesTests {
         #expect(model.menu.contains(.label("No Drives yet")))
     }
 
-    @Test func aMacWithoutTheMasterKeySaysHowManyDrivesNeedTheRecoveryPhrase() async {
+    @Test func aMacWithoutTheMasterKeySaysHowManyDrivesNeedTheRecoveryKey() async {
         client.have([], unopened: 2)
 
         let model = await started()
 
-        #expect(model.menu.contains(.label("2 Drives need your Recovery Phrase")))
+        #expect(model.menu.contains(.label("2 Drives need your Recovery Key")))
         #expect(!model.menu.contains(.label("No Drives yet")))
     }
 

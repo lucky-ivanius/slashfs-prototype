@@ -46,6 +46,8 @@ struct MenuContent: View {
             model.showOnboarding()
         case .showUploadWait:
             model.showUploadWait()
+        case .showRecoveryKey:
+            Task { await model.showRecoveryKey() }
         }
     }
 }

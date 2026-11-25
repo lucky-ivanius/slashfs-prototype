@@ -125,9 +125,7 @@ impl Mac {
     }
 
     fn make(&self, name: &str) -> NamedDrive {
-        drives::init(self.directory.as_ref(), &self.keys, name)
-            .unwrap()
-            .drive
+        drives::init(self.directory.as_ref(), &self.keys, name).unwrap()
     }
 
     fn mountpoint(&self, drive: &NamedDrive) -> PathBuf {

@@ -31,6 +31,8 @@ thiserror = "2"
 # own: Swift drives the futures.
 tokio = { version = "1", features = ["sync"] }
 uniffi = "0.32"
+# A warning when this Mac's device ID can't be recorded. The app installs no subscriber.
+tracing = "0.1"
 
 # The app's secrets live in the data protection keychain (ADR-0013).
 [target.'cfg(target_os = "macos")'.dependencies]

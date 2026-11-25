@@ -93,7 +93,7 @@ fn init_through_the_coordinator_signs_every_call_with_the_stored_session() {
     for call in [&listed[0], &listed[1], &account_key, &workspace, &created] {
         call.assert();
     }
-    assert!(made.recovery_phrase.is_some());
+    assert_eq!(made.name, "Drive");
     assert!(keys.load("user_alice").unwrap().is_some());
 }
 

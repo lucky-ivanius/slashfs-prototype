@@ -1,22 +1,28 @@
 import SlashfsKit
 import SwiftUI
 
-/// The Settings window: this Mac, with "Remove This Mac…", Launch at login, and About
-/// (SPEC §5.7, §5.8). Each setting is a hairline row, so the update setting joins as a row
-/// of its own.
+/// The Settings window: who this Mac is signed in as, "Show Recovery Key", Launch at login,
+/// and About (SPEC §5.7, §5.8). There is no "Remove This Mac…": iCloud Keychain syncs the
+/// Master Key, so deleting it here would delete it on every Mac (ADR-0019). Each setting is
+/// a hairline row, so the update setting joins as a row of its own.
 struct SettingsView: View {
     let model: MenuModel
-
-    @State private var isWarning = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsRow(title: String(localized: "This Mac"), detail: model.thisMacLine) {
-                Button(String(localized: "Remove This Mac…")) { isWarning = true }
-                    .buttonStyle(.outline)
-                    .disabled(!model.canRemoveThisMac)
+                EmptyView()
             }
-            ProblemLines(lines: model.removeThisMacProblemLines)
+            SettingsRow(title: String(localized: "Recovery Key"), detail: model.recoveryKeyDetail) {
+                Button {
+                    Task { await model.showRecoveryKey() }
+                } label: {
+                    Text("Show Recovery Key…")
+                }
+                .buttonStyle(.outline)
+                .disabled(!model.canShowRecoveryKey || model.isShowingRecoveryKey)
+            }
+            ProblemLines(lines: model.recoveryKeyProblemLines)
             SettingsRow(title: String(localized: "Launch at login"), detail: model.launchAtLoginDetail) {
                 Toggle(
                     String(localized: "Launch at login"),
@@ -53,17 +59,6 @@ struct SettingsView: View {
         .preferredColorScheme(.dark)
         // The user may have changed it in System Settings meanwhile.
         .onAppear { model.refreshLaunchAtLogin() }
-        .alert(
-            Text(model.removeThisMacWarning.title), isPresented: $isWarning,
-            presenting: model.removeThisMacWarning
-        ) { warning in
-            Button(warning.confirm, role: .destructive) {
-                Task { await model.removeThisMac() }
-            }
-            Button(warning.cancel, role: .cancel) {}
-        } message: { warning in
-            Text(warning.message)
-        }
     }
 
     /// This build's version, such as "Version 0.1.0 (1)".

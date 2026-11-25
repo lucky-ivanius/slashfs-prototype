@@ -9,7 +9,10 @@
 //!
 //! The Coordinator also keeps each account's public key, each Workspace's state and each
 //! Drive's state (SPEC §4.2, ADR-0016). [`CoordinatorClient::set_account_key`] stores the
-//! account's X25519 public key. [`CoordinatorClient::list_workspaces`] reads the user's
+//! account's X25519 public key. [`CoordinatorClient::get_account`] reads it back, with how
+//! many devices have opened the account's Drives and whether the user copied their
+//! Recovery Key, which [`CoordinatorClient::record_device`] and
+//! [`CoordinatorClient::mark_recovery_key_copied`] record (SPEC §5.8). [`CoordinatorClient::list_workspaces`] reads the user's
 //! Workspaces, each with its Workspace Key as the Coordinator keeps it, and
 //! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. A Drive's
 //! state is its Drive Key wrapped under its Workspace Key, and its Head.
@@ -143,6 +146,19 @@ pub struct WorkspaceListing {
     pub user_id: String,
     /// Every Workspace they are a Member of that is set up.
     pub workspaces: Vec<WorkspaceRecord>,
+}
+
+/// The signed-in account, as the Coordinator keeps it (SPEC §4.2, §5.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    /// The account's Clerk user ID.
+    pub user_id: String,
+    /// The account's X25519 public key, or `None` before a device set the account up.
+    pub public_key: Option<[u8; 32]>,
+    /// How many devices have opened the account's Drives, by their random device IDs.
+    pub devices: u32,
+    /// Whether the user has copied their Recovery Key on any device.
+    pub recovery_key_copied: bool,
 }
 
 /// Why the Coordinator refused or failed a call.
@@ -407,6 +423,53 @@ impl CoordinatorClient {
         Ok(())
     }
 
+    /// The signed-in account: its public key, how many devices have opened its Drives and
+    /// whether the user copied their Recovery Key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
+    pub async fn get_account(&self) -> Result<AccountRecord, CoordinatorError> {
+        let account: AccountBody = self
+            .call(Method::GET, "/v1/account", None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        account.parse()
+    }
+
+    /// Records that the device with random ID `device_id` opened one of the account's
+    /// Drives. Recording a device again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
+    pub async fn record_device(
+        &self,
+        device_id: &[u8; 16],
+    ) -> Result<AccountRecord, CoordinatorError> {
+        let path = format!("/v1/account/devices/{}", hex_bytes(device_id));
+        let account: AccountBody = self
+            .call(Method::PUT, &path, None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        account.parse()
+    }
+
+    /// Records that the user copied their Recovery Key. Recording it again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
+    pub async fn mark_recovery_key_copied(&self) -> Result<AccountRecord, CoordinatorError> {
+        let account: AccountBody = self
+            .call(
+                Method::PUT,
+                "/v1/account/recovery-key-copied",
+                None::<&()>,
+                DRIVE_TIMEOUT,
+            )
+            .await?;
+        account.parse()
+    }
+
     /// One Drive of the user's Workspaces, with its Head now.
     ///
     /// # Errors
@@ -575,8 +638,29 @@ struct AccountKey {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountBody {
-    #[allow(dead_code, reason = "the answer is read only to check its shape")]
+    user_id: String,
     public_key: Option<String>,
+    #[serde(default)]
+    devices: u32,
+    #[serde(default)]
+    recovery_key_copied: bool,
+}
+
+impl AccountBody {
+    fn parse(self) -> Result<AccountRecord, CoordinatorError> {
+        let public_key = match self.public_key {
+            None => None,
+            Some(key) => Some(from_hex(&key)?.try_into().map_err(|_| {
+                CoordinatorError::BadResponse(format!("{key} is not a public key"))
+            })?),
+        };
+        Ok(AccountRecord {
+            user_id: self.user_id,
+            public_key,
+            devices: self.devices,
+            recovery_key_copied: self.recovery_key_copied,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -1043,6 +1127,92 @@ mod tests {
         client.set_account_key(&[0x5a; 32]).await.unwrap();
 
         call.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn the_account_reads_back_with_its_devices_and_whether_the_recovery_key_was_copied() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let public_key = format!("0x{}", "5a".repeat(32));
+        coordinator
+            .mock("GET", "/v1/account")
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .with_body(
+                json!({
+                    "userId": "user_alice",
+                    "publicKey": public_key,
+                    "devices": 2,
+                    "recoveryKeyCopied": true,
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let account = client.get_account().await.unwrap();
+
+        assert_eq!(
+            account,
+            AccountRecord {
+                user_id: "user_alice".to_string(),
+                public_key: Some([0x5a; 32]),
+                devices: 2,
+                recovery_key_copied: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_a_device_puts_its_id_in_the_path() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let call = coordinator
+            .mock(
+                "PUT",
+                format!("/v1/account/devices/0x{}", "0f".repeat(16)).as_str(),
+            )
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .with_body(
+                json!({
+                    "userId": "user_alice",
+                    "publicKey": null,
+                    "devices": 1,
+                    "recoveryKeyCopied": false,
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let account = client.record_device(&[0x0f; 16]).await.unwrap();
+
+        call.assert_async().await;
+        assert_eq!(account.devices, 1);
+        assert_eq!(account.public_key, None);
+    }
+
+    #[tokio::test]
+    async fn marking_the_recovery_key_copied_answers_with_the_account() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let call = coordinator
+            .mock("PUT", "/v1/account/recovery-key-copied")
+            .with_body(
+                json!({
+                    "userId": "user_alice",
+                    "publicKey": null,
+                    "devices": 1,
+                    "recoveryKeyCopied": true,
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let account = client.mark_recovery_key_copied().await.unwrap();
+
+        call.assert_async().await;
+        assert!(account.recovery_key_copied);
     }
 
     #[tokio::test]

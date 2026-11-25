@@ -4,8 +4,8 @@ import SwiftUI
 
 /// The menu bar item's icon, the /fs mark, with a badge while anything is not yet
 /// uploaded. It is drawn at launch, so it also has the model read whether this Mac is
-/// signed in, and opens the setup window and the wait for uploads whenever the model asks
-/// for them.
+/// signed in, and opens the setup window, the wait for uploads and the Recovery Key whenever
+/// the model asks for them.
 struct MenuBarIcon: View {
     let model: MenuModel
 
@@ -22,6 +22,9 @@ struct MenuBarIcon: View {
             }
             .onChange(of: model.uploadWaitWindowRequests) {
                 openWindow.inFront(id: UploadWaitView.windowID)
+            }
+            .onChange(of: model.recoveryKeyWindowRequests) {
+                openWindow.inFront(id: RecoveryKeyView.windowID)
             }
     }
 

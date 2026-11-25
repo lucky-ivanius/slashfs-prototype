@@ -29,4 +29,6 @@ public enum MenuAction: Equatable, Sendable {
     case showOnboarding
     /// Shows the window that waits for every Drive to upload what it had left.
     case showUploadWait
+    /// Asks for the Mac's login password or Touch ID, then shows the Recovery Key.
+    case showRecoveryKey
 }

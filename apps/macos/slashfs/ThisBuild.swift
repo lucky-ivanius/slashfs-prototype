@@ -12,7 +12,9 @@ extension MenuModel {
                 client: client, toggles: DefaultsMountToggles(),
                 progress: DefaultsOnboardingProgress(),
                 launchAtLogin: LaunchAgent.setup(),
-                notify: Notifications.post
+                notify: Notifications.post,
+                ownerCheck: DeviceOwnerCheck(),
+                copy: Pasteboard.copyConcealed
             ) { url in
                 // A web page opens in the default browser and a mounted Drive in Finder. A
                 // Mac with no browser shows its own alert.
@@ -36,8 +38,10 @@ enum ThisBuild {
     }
 
     /// The Client's setup: this build's network, and its own keychain access group, from
-    /// its entitlements. A Debug build signed ad hoc has none, so the Client keeps its
-    /// session in the login keychain; a Release build must have one.
+    /// its entitlements. With one, the Master Key is a synchronizable item that iCloud
+    /// Keychain carries to the user's other Macs. A Debug build signed ad hoc has none, so
+    /// the Client keeps its secrets in the login keychain, which doesn't sync; a Release
+    /// build must have one.
     static func clientConfig() throws -> ClientConfig {
         guard let bundleID = Bundle.main.bundleIdentifier else {
             throw ClientError.Failed(detail: "the app has no bundle ID")

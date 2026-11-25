@@ -3,7 +3,7 @@ import SlashfsKit
 import SwiftUI
 
 /// The setup window: one step of setting slashfs up at a time, as `MenuModel` says (SPEC
-/// §5.8). It closes itself once this Mac is set up.
+/// §5.8, ADR-0019). It shows no phrase and no key. It closes itself once this Mac is set up.
 struct OnboardingView: View {
     static let windowID = "onboarding"
 
@@ -36,8 +36,8 @@ struct OnboardingView: View {
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
         .animation(reduceMotion ? .easeOut(duration: 0.2) : Brand.stepChange, value: stepKey)
-        // Screen sharing and screenshots leave out the window while it shows the phrase.
-        .background(WindowSharing(hidesWindow: showsPhrase))
+        // Screen sharing and screenshots leave out the window while the Recovery Key is typed.
+        .background(WindowSharing(hidesWindow: model.onboarding == .enterRecoveryKey))
         .onChange(of: model.onboarding == nil) { _, isSetUp in
             if isSetUp { dismissWindow(id: Self.windowID) }
         }
@@ -46,11 +46,8 @@ struct OnboardingView: View {
     @ViewBuilder private var step: some View {
         switch model.onboarding {
         case .signIn: SignInStep(model: model)
-        case .choose: ChooseStep(model: model)
         case .nameDrive: NameDriveStep(model: model)
-        case .recoveryPhrase(let words): RecoveryPhraseStep(model: model, words: words)
-        case .retype(let positions): RetypeStep(model: model, positions: positions)
-        case .enterPhrase: EnterPhraseStep(model: model)
+        case .enterRecoveryKey: EnterRecoveryKeyStep(model: model)
         case .pickDrives(let drives): PickDrivesStep(model: model, drives: drives)
         case .networkPrompt: NetworkPromptStep(model: model)
         case .opening: OpeningStep(model: model)
@@ -67,22 +64,12 @@ struct OnboardingView: View {
             : .asymmetric(insertion: .opacity.combined(with: .offset(y: 8)), removal: .opacity)
     }
 
-    private var showsPhrase: Bool {
-        switch model.onboarding {
-        case .recoveryPhrase, .retype: true
-        default: false
-        }
-    }
-
     /// Which step shows, without its details, so only a change of step animates.
     private var stepKey: String {
         switch model.onboarding {
         case .signIn: "signIn"
-        case .choose: "choose"
         case .nameDrive: "nameDrive"
-        case .recoveryPhrase: "recoveryPhrase"
-        case .retype: "retype"
-        case .enterPhrase: "enterPhrase"
+        case .enterRecoveryKey: "enterRecoveryKey"
         case .pickDrives: "pickDrives"
         case .networkPrompt: "networkPrompt"
         case .opening: "opening"
@@ -179,85 +166,6 @@ private struct SignInStep: View {
     }
 }
 
-private struct ChooseStep: View {
-    let model: MenuModel
-
-    var body: some View {
-        StepLayout(
-            title: String(localized: "Set up this Mac"),
-            lead: String(
-                localized:
-                    "Make your first Drive, or open the Drives you already use on another Mac.")
-        ) {
-            VStack(spacing: 10) {
-                ChoiceCard(
-                    symbol: "plus.square.on.square",
-                    title: String(localized: "Create a Drive"),
-                    detail: String(localized: "This is the first Mac you use slashfs on.")
-                ) { model.chooseCreate() }
-                ChoiceCard(
-                    symbol: "key",
-                    title: String(localized: "Enter Recovery Phrase"),
-                    detail: String(localized: "You already use slashfs on another Mac.")
-                ) { model.chooseRecover() }
-            }
-            StepProblem(problem: model.onboardingProblem)
-        } actions: {
-            EmptyView()
-        }
-    }
-}
-
-/// One of the two ways on from the choice: a raised card that goes on when pressed.
-private struct ChoiceCard: View {
-    let symbol: String
-    let title: String
-    let detail: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: symbol)
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(Brand.ink)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 15, weight: .semibold))
-                    Text(detail).font(.system(size: 13)).foregroundStyle(Brand.ash)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Brand.ash)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
-        }
-        .buttonStyle(CardButtonStyle())
-    }
-}
-
-private struct CardButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(Brand.ink)
-            .background(Brand.lifted, in: .rect(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovered || configuration.isPressed ? Brand.hoverVeil : .clear)
-                RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1)
-            }
-            .contentShape(.rect(cornerRadius: 8))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .animation(reduceMotion ? nil : Brand.easeOut, value: configuration.isPressed)
-            .onHover { isHovered = $0 }
-    }
-}
-
 private struct NameDriveStep: View {
     let model: MenuModel
     @State private var name = String(localized: "Drive")
@@ -277,9 +185,6 @@ private struct NameDriveStep: View {
                 .disabled(model.onboardingIsBusy)
             StepProblem(problem: model.onboardingProblem)
         } actions: {
-            Button("Back") { model.goBack() }
-                .buttonStyle(.outline)
-                .disabled(model.onboardingIsBusy)
             Button(action: create) {
                 BusyLabel(title: String(localized: "Create Drive"), isBusy: model.onboardingIsBusy)
             }
@@ -295,153 +200,49 @@ private struct NameDriveStep: View {
     }
 }
 
-private struct RecoveryPhraseStep: View {
+private struct EnterRecoveryKeyStep: View {
     let model: MenuModel
-    let words: [String]
-
-    var body: some View {
-        StepLayout(
-            title: String(localized: "Write down your Recovery Phrase"),
-            lead: String(
-                localized:
-                    "These 24 words are the only way to open your Drives on another Mac, or on this one if it loses your Master Key. Write them on paper and keep it somewhere safe. slashfs won’t show them again once setup is done.")
-        ) {
-            PhraseGrid(words: words)
-        } actions: {
-            Button("I’ve Written It Down") { model.wroteDownPhrase() }
-                .buttonStyle(.primary)
-                .keyboardShortcut(.defaultAction)
-        }
-    }
-}
-
-/// The phrase in four columns, read across, each word with its number in mono.
-private struct PhraseGrid: View {
-    let words: [String]
-
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: 4)
-
-    var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-            ForEach(Array(words.enumerated()), id: \.offset) { index, word in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: "\(index + 1)")
-                        .font(.system(size: 12, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(Brand.ash)
-                        .frame(width: 18, alignment: .trailing)
-                    Text(verbatim: word)
-                        .font(.system(size: 14, weight: .medium))
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .padding(18)
-        .background(Brand.lifted, in: .rect(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1) }
-    }
-}
-
-private struct RetypeStep: View {
-    let model: MenuModel
-    let positions: [Int]
-    @State private var typed: [String]
-    @FocusState private var focused: Int?
-
-    init(model: MenuModel, positions: [Int]) {
-        self.model = model
-        self.positions = positions
-        _typed = State(initialValue: Array(repeating: "", count: positions.count))
-    }
-
-    var body: some View {
-        StepLayout(
-            title: String(localized: "Check your copy"),
-            lead: String(localized: "Type these words from the Recovery Phrase you wrote down.")
-        ) {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(positions.enumerated()), id: \.offset) { index, position in
-                    HStack(spacing: 14) {
-                        Text("Word \(Text(verbatim: "\(position + 1)").font(.system(size: 13, design: .monospaced)))")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Brand.ash)
-                            .frame(width: 70, alignment: .leading)
-                        TextField(String(localized: "Word \(position + 1)"), text: $typed[index])
-                            .modifier(BrandFieldStyle(isFocused: focused == index))
-                            .focused($focused, equals: index)
-                            .autocorrectionDisabled()
-                            .onSubmit { submit(from: index) }
-                    }
-                }
-            }
-            .frame(maxWidth: 340)
-            StepProblem(problem: model.onboardingProblem)
-        } actions: {
-            Button("Show Phrase Again") { model.goBack() }
-                .buttonStyle(.outline)
-            Button("Continue") { model.confirmRetyped(typed) }
-                .buttonStyle(.primary)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!typed.allSatisfy(MenuModel.hasName))
-        }
-        .onAppear { focused = 0 }
-    }
-
-    /// Return moves to the next word, and on the last one checks them.
-    private func submit(from index: Int) {
-        if index + 1 < positions.count {
-            focused = index + 1
-        } else {
-            model.confirmRetyped(typed)
-        }
-    }
-}
-
-private struct EnterPhraseStep: View {
-    let model: MenuModel
-    @State private var phrase = ""
+    @State private var recoveryKey = ""
     @FocusState private var isFocused: Bool
 
-    private var wordCount: Int {
-        phrase.split(whereSeparator: \.isWhitespace).count
-    }
-
     var body: some View {
         StepLayout(
-            title: String(localized: "Enter your Recovery Phrase"),
+            title: String(localized: "Enter your Recovery Key"),
             lead: String(
                 localized:
-                    "Type the 24 words you wrote down when you set up your first Mac, in order, with spaces between them.")
+                    "Your account is set up on another Mac, and this Mac doesn’t have its Master Key. Type or paste your Recovery Key: the 24 words, or the code.")
         ) {
-            VStack(alignment: .trailing, spacing: 6) {
-                TextEditor(text: $phrase)
-                    .font(.system(size: 14))
-                    .autocorrectionDisabled()
-                    .scrollContentBackground(.hidden)
-                    .focused($isFocused)
-                    .padding(8)
-                    .frame(height: 128)
-                    .background(Brand.lifted, in: .rect(cornerRadius: 6))
-                    .overlay { FieldBorder(isFocused: isFocused) }
-                    .disabled(model.onboardingIsBusy)
-                    .accessibilityLabel(Text("Recovery Phrase"))
-                Text("\(Text(verbatim: "\(wordCount)").font(.system(size: 12, design: .monospaced))) of 24 words")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Brand.ash)
-            }
+            TextEditor(text: $recoveryKey)
+                .font(.system(size: 14))
+                .autocorrectionDisabled()
+                .scrollContentBackground(.hidden)
+                .focused($isFocused)
+                .padding(8)
+                .frame(height: 112)
+                .background(Brand.lifted, in: .rect(cornerRadius: 6))
+                .overlay { FieldBorder(isFocused: isFocused) }
+                .disabled(model.onboardingIsBusy)
+                .accessibilityLabel(Text("Recovery Key"))
+            Text("If your other Mac uses iCloud Keychain with the same Apple Account, the key can arrive here by itself.")
+                .font(.system(size: 12))
+                .foregroundStyle(Brand.ash)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
             StepProblem(problem: model.onboardingProblem)
         } actions: {
-            Button("Back") { model.goBack() }
+            Button("Check Again") { Task { await model.checkForMasterKeyAgain() } }
                 .buttonStyle(.outline)
                 .disabled(model.onboardingIsBusy)
             Button {
-                Task { await model.recover(phrase: phrase) }
+                Task { await model.recover(recoveryKey: recoveryKey) }
             } label: {
                 BusyLabel(title: String(localized: "Open My Drives"), isBusy: model.onboardingIsBusy)
             }
             .buttonStyle(.primary)
             .keyboardShortcut(.defaultAction)
-            .disabled(model.onboardingIsBusy || wordCount == 0)
+            .disabled(
+                model.onboardingIsBusy
+                    || recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .onAppear { isFocused = true }
     }
@@ -602,34 +403,6 @@ private struct SetUpStep: View {
             EmptyView()
         } actions: {
             EmptyView()
-        }
-    }
-}
-
-// MARK: - The window
-
-/// Keeps the window out of screenshots and screen sharing while `hidesWindow`.
-private struct WindowSharing: NSViewRepresentable {
-    let hidesWindow: Bool
-
-    func makeNSView(context: Context) -> SharingView { SharingView() }
-
-    func updateNSView(_ view: SharingView, context: Context) {
-        view.hidesWindow = hidesWindow
-    }
-
-    final class SharingView: NSView {
-        var hidesWindow = false {
-            didSet { apply() }
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            apply()
-        }
-
-        private func apply() {
-            window?.sharingType = hidesWindow ? .none : .readOnly
         }
     }
 }

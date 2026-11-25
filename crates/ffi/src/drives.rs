@@ -11,9 +11,12 @@
 //! is merged with the other writer's, path by path (SPEC §5.6).
 //!
 //! Setting up: [`Client::create_drive`] makes a Drive, and the first time also the Master
-//! Key, whose Recovery Phrase it returns; [`Client::recover`] puts the Master Key on this Mac
-//! from the Recovery Phrase; and [`Client::recovery_phrase`] reads the phrase back, for the
-//! app to show until the user has written it down.
+//! Key, showing nothing; [`Client::recover`] puts the Master Key on this Mac from the
+//! Recovery Key, as the 24 words or the code. "Show Recovery Key" reads it with
+//! [`Client::recovery_key`], and [`Client::recovery_key_copied`] records that the user
+//! copied it, which ends the reminder [`Client::reminds_of_recovery_key`] asks about
+//! (ADR-0019). The first mount on this Mac records its device ID, which ends the reminder
+//! once a second Mac does the same.
 //!
 //! Restarts (SPEC §5.7): [`Client::clear_dead_mounts`] force-unmounts what a crash
 //! left on a dead server, and each mount clears its own as well. While a mount quits with
@@ -29,11 +32,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use slashfs_client::devices;
 use slashfs_client::drives::{self, CoordinatorDirectory, DriveDirectory, NamedDrive};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{self, MountEnv, MountOptions, MountPhase, MountWatch, Mounts};
 use slashfs_client::network::Access;
 use slashfs_client::records::{self, RecordStore};
+use slashfs_client::recovery;
+use slashfs_client::sign_in::ClerkApp;
 use slashfs_client::{Network, SecretStore};
 use slashfs_core::storage::zero_g::ZeroGStorage;
 
@@ -89,27 +95,32 @@ pub struct DriveList {
     /// The Drives this Mac's Master Key opens.
     pub drives: Vec<DriveInfo>,
     /// How many of the account's Drives it does not open. A Mac with no Master Key opens
-    /// none, and needs the Recovery Phrase.
+    /// none, and needs the Recovery Key.
     pub unopened: u32,
 }
 
-/// A Drive [`Client::create_drive`] made. Its `Debug` output leaves the Recovery Phrase
-/// out.
+/// The Recovery Key: the Master Key as 24 words and as a code, which both stand for the
+/// same key (ADR-0019). Its `Debug` output leaves the key out.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CreatedDrive {
-    /// The new Drive.
-    pub drive: DriveInfo,
-    /// The Recovery Phrase to show the user, when this made the account's first Drive and
-    /// with it the Master Key. Later Drives share that key and return none.
-    pub recovery_phrase: Option<String>,
+pub struct RecoveryKey {
+    /// The 24 words, in order.
+    pub words: Vec<String>,
+    /// The code, in groups of 4 characters separated by dashes.
+    pub code: String,
 }
 
-impl std::fmt::Debug for CreatedDrive {
+impl std::fmt::Debug for RecoveryKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CreatedDrive")
-            .field("drive", &self.drive)
-            .field("shows_recovery_phrase", &self.recovery_phrase.is_some())
-            .finish()
+        f.write_str("RecoveryKey(..)")
+    }
+}
+
+impl From<recovery::RecoveryKey> for RecoveryKey {
+    fn from(key: recovery::RecoveryKey) -> Self {
+        Self {
+            words: key.words().to_vec(),
+            code: key.code().to_string(),
+        }
     }
 }
 
@@ -201,11 +212,14 @@ struct Connection {
     keys: MasterKeys,
     /// Made at the first mount: connecting asks 0G's indexer for its storage nodes.
     storage: Option<Arc<ZeroGStorage>>,
+    /// Whether the Coordinator knows this Mac has opened a Drive, since connecting.
+    device_recorded: bool,
 }
 
 /// What the [`Client`] keeps for its mounts.
 pub(crate) struct DriveState {
     network: Network,
+    app: ClerkApp,
     secrets: Arc<dyn SecretStore>,
     records: Arc<dyn RecordStore>,
     mounts: Arc<Mounts<Adapter>>,
@@ -214,9 +228,14 @@ pub(crate) struct DriveState {
 }
 
 impl DriveState {
-    pub(crate) fn new(network: Network, secrets: Arc<dyn SecretStore>) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        network: Network,
+        app: ClerkApp,
+        secrets: Arc<dyn SecretStore>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             network,
+            app,
             secrets,
             records: record_store()?,
             mounts: Arc::new(Mounts::new(Arc::new(mount_env()?))),
@@ -243,6 +262,7 @@ impl DriveState {
                     directory: Arc::new(directory),
                     keys,
                     storage: None,
+                    device_recorded: false,
                 }
             }
         };
@@ -262,22 +282,50 @@ impl DriveState {
         self.with_connection(|c| Ok(drives::list(c.directory.as_ref(), &c.keys)?.into()))
     }
 
-    fn create(&self, name: &str) -> anyhow::Result<CreatedDrive> {
+    fn create(&self, name: &str) -> anyhow::Result<DriveInfo> {
         self.with_connection(|c| {
             let made = drives::init(c.directory.as_ref(), &c.keys, name)?;
-            Ok(CreatedDrive {
-                drive: DriveInfo::from(&made.drive),
-                recovery_phrase: made.recovery_phrase,
-            })
+            Ok(DriveInfo::from(&made))
         })
     }
 
-    fn recover(&self, phrase: &str) -> anyhow::Result<DriveList> {
-        self.with_connection(|c| Ok(drives::recover(c.directory.as_ref(), &c.keys, phrase)?.into()))
+    fn recover(&self, recovery_key: &str) -> anyhow::Result<DriveList> {
+        self.with_connection(|c| {
+            Ok(drives::recover(c.directory.as_ref(), &c.keys, recovery_key)?.into())
+        })
     }
 
-    fn recovery_phrase(&self) -> anyhow::Result<Option<String>> {
-        self.with_connection(|c| drives::recovery_phrase(c.directory.as_ref(), &c.keys))
+    fn recovery_key(&self) -> anyhow::Result<Option<RecoveryKey>> {
+        self.with_connection(|c| {
+            Ok(recovery::recovery_key(c.directory.as_ref(), &c.keys)?.map(RecoveryKey::from))
+        })
+    }
+
+    fn recovery_key_copied(&self) -> anyhow::Result<()> {
+        self.with_connection(|c| recovery::mark_copied(c.directory.as_ref()))
+    }
+
+    fn reminds_of_recovery_key(&self) -> anyhow::Result<bool> {
+        self.with_connection(|c| recovery::reminds(c.directory.as_ref(), &c.keys))
+    }
+
+    /// Tells the Coordinator this Mac opened a Drive, once per connection. A failure only
+    /// means the reminder to copy the Recovery Key may show a while longer, so it is logged
+    /// and the mount goes on.
+    fn record_device(&self, connection: &mut Connection) {
+        if connection.device_recorded {
+            return;
+        }
+        match devices::record_this_device(
+            connection.directory.as_ref(),
+            &self.app,
+            self.secrets.as_ref(),
+        ) {
+            Ok(()) => connection.device_recorded = true,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "recording this Mac's device ID")
+            }
+        }
     }
 
     /// Drive `drive_id`, the Coordinator and 0G, for mounting it, connecting first if need be.
@@ -288,6 +336,7 @@ impl DriveState {
         let mut slot = lock(&self.connection);
         let connection = self.connected(&mut slot)?;
         let drive = drives::open_by_id(connection.directory.as_ref(), &connection.keys, drive_id)?;
+        self.record_device(connection);
         let storage = match &connection.storage {
             Some(storage) => Arc::clone(storage),
             None => {
@@ -335,46 +384,69 @@ impl Client {
     }
 
     /// Makes a Drive called `name`, setting slashfs up on this Mac first if need be. The
-    /// account's first Drive also makes the Master Key, and returns its Recovery Phrase for
-    /// the app to show once. It is not mounted.
+    /// account's first Drive also makes the Master Key, which the app never shows unless
+    /// asked. It is not mounted.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::DriveNameInvalid`] or [`ClientError::DriveNameTaken`] for a
-    /// name it can't have, [`ClientError::NeedsRecoveryPhrase`] if the account has Drives
+    /// name it can't have, [`ClientError::NeedsRecoveryKey`] if the account has Drives
     /// this Mac can't open yet, and [`ClientError::Failed`] if nobody is signed in or the
     /// Coordinator or the Keychain fails.
-    pub async fn create_drive(&self, name: String) -> Result<CreatedDrive, ClientError> {
+    pub async fn create_drive(&self, name: String) -> Result<DriveInfo, ClientError> {
         let state = Arc::clone(&self.drives);
         Ok(on_thread(move || state.create(&name)).await??)
     }
 
-    /// Keeps the Master Key `phrase` spells on this Mac, once it opens the account's
-    /// personal Workspace, and returns the Drives as this Mac now sees them.
+    /// Keeps the Master Key that `recovery_key` spells, as the 24 words or the code, on this
+    /// Mac, once it opens the account's personal Workspace, and returns the Drives as this
+    /// Mac now sees them.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::RecoveryPhraseInvalid`] if `phrase` is not a Recovery Phrase,
+    /// Returns [`ClientError::RecoveryKeyInvalid`] if the text is not a Recovery Key,
     /// [`ClientError::NothingToRecover`] if the account is not set up yet, and
-    /// [`ClientError::RecoveryPhraseOpensNoDrives`] if it does not open it; nothing is kept
-    /// then. Returns [`ClientError::Failed`] if nobody is signed in or the Coordinator or the
+    /// [`ClientError::WrongRecoveryKey`] if it does not open it; nothing is kept then.
+    /// Returns [`ClientError::Failed`] if nobody is signed in or the Coordinator or the
     /// Keychain fails.
-    pub async fn recover(&self, phrase: String) -> Result<DriveList, ClientError> {
+    pub async fn recover(&self, recovery_key: String) -> Result<DriveList, ClientError> {
         let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || state.recover(&phrase)).await??)
+        Ok(on_thread(move || state.recover(&recovery_key)).await??)
     }
 
-    /// The Recovery Phrase of the Master Key this Mac keeps for the signed-in account, if it
-    /// keeps one. The app shows it only while setting up, until the user has retyped some
-    /// of its words.
+    /// The Recovery Key of the Master Key this Mac keeps for the signed-in account, if it
+    /// keeps one, for "Show Recovery Key". The app asks for the Mac's login password or
+    /// Touch ID first.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator or the
     /// Keychain fails.
-    pub async fn recovery_phrase(&self) -> Result<Option<String>, ClientError> {
+    pub async fn recovery_key(&self) -> Result<Option<RecoveryKey>, ClientError> {
         let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || state.recovery_phrase()).await??)
+        Ok(on_thread(move || state.recovery_key()).await??)
+    }
+
+    /// Records that the user copied their Recovery Key, so no Mac reminds them again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator fails.
+    pub async fn recovery_key_copied(&self) -> Result<(), ClientError> {
+        let state = Arc::clone(&self.drives);
+        Ok(on_thread(move || state.recovery_key_copied()).await??)
+    }
+
+    /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master
+    /// Key, the account has opened Drives on at most one Mac, and the user hasn't copied it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Failed`] if nobody is signed in, or the Coordinator or the
+    /// Keychain fails.
+    pub async fn reminds_of_recovery_key(&self) -> Result<bool, ClientError> {
+        let state = Arc::clone(&self.drives);
+        Ok(on_thread(move || state.reminds_of_recovery_key()).await??)
     }
 
     /// Starts mounting Drive `drive_id` at `~/slashfs/<name>`. It returns once the mount

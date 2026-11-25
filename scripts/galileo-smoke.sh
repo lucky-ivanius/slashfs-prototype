@@ -5,8 +5,8 @@
 #
 # It signs in with your own `slashfs login` session and uses your own Master Key from the
 # macOS Keychain, so run `slashfs login` first. The first time, it makes the Drive
-# `galileo-smoke` in your account; if this is your first Drive, `slashfs init` prints your
-# Recovery Phrase. Each run commits about 2.5 MiB, counted as your uploaded bytes and paid
+# `galileo-smoke` in your account; if this is your first Drive, `slashfs init` makes your
+# Master Key (`slashfs recovery-key` shows it). Each run commits about 2.5 MiB, counted as your uploaded bytes and paid
 # with the dev Coordinator's gas. Run it from anywhere:
 #
 #   scripts/galileo-smoke.sh
@@ -25,8 +25,7 @@ name="${SLASHFS_SMOKE_DRIVE:-galileo-smoke}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Make the Drive unless an earlier run did. `init` prints a Recovery Phrase to stdout, which
-# is left on the terminal; only its messages are read here.
+# Make the Drive unless an earlier run did. Only `init`'s messages are read here.
 if ! "$slashfs" init "$name" 2>"$work/init.log"; then
   if ! grep -q "already have a Drive named" "$work/init.log"; then
     cat "$work/init.log" >&2

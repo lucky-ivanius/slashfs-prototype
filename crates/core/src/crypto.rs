@@ -14,9 +14,9 @@
 //!
 //! Above the Drive Keys sits their Workspace's [`WorkspaceKey`], which wraps each Drive Key,
 //! together with the Drive's name, for the Drive's Durable Object (ADR-0009, ADR-0016).
-//! Above that sits the user's [`MasterKey`], shown once as a 24-word BIP39 Recovery Phrase.
-//! It wraps the Workspace Key of the user's personal Workspace, and the account's X25519 key
-//! pair is derived from it (SPEC §5.1).
+//! Above that sits the user's [`MasterKey`]. It wraps the Workspace Key of the user's
+//! personal Workspace, and the account's X25519 key pair is derived from it (SPEC §5.1).
+//! `slashfs-client` writes it out for the user as the Recovery Key.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -166,14 +166,11 @@ impl std::fmt::Debug for WorkspaceKey {
     }
 }
 
-/// How many words a Recovery Phrase has: BIP39 for 256 bits (SPEC §5.1).
-pub const RECOVERY_PHRASE_WORDS: usize = 24;
-
 /// The user's 256-bit Master Key, which wraps their personal Workspace's Workspace Key and
 /// gives their account key pair (SPEC §5.1).
 ///
-/// It never leaves the user's Macs. It is shown to the user once as a Recovery Phrase and
-/// kept in the macOS Keychain. Its `Debug` output leaves the key out.
+/// It never leaves the user's devices. It is kept in the Keychain, and shown to the user
+/// only as the Recovery Key, when they ask for it. Its `Debug` output leaves the key out.
 pub struct MasterKey([u8; 32]);
 
 impl std::fmt::Debug for MasterKey {
@@ -210,52 +207,6 @@ impl MasterKey {
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
-    }
-
-    /// The key as its 24-word BIP39 Recovery Phrase, words separated by single spaces.
-    #[must_use]
-    pub fn recovery_phrase(&self) -> String {
-        bip39::Mnemonic::from_entropy(&self.0)
-            .expect("32 bytes is valid BIP39 entropy")
-            .to_string()
-    }
-
-    /// The Master Key a Recovery Phrase spells. Case and spacing do not matter.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::RecoveryPhrase`] if the phrase is not 24 BIP39 English words, or
-    /// its checksum does not match, which catches most typos.
-    pub fn from_recovery_phrase(phrase: &str) -> Result<Self> {
-        let words: Vec<String> = phrase.split_whitespace().map(str::to_lowercase).collect();
-        if words.len() != RECOVERY_PHRASE_WORDS {
-            return Err(Error::RecoveryPhrase(format!(
-                "it has {} words, but a Recovery Phrase has {RECOVERY_PHRASE_WORDS}",
-                words.len()
-            )));
-        }
-        let mnemonic =
-            bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &words.join(" "))
-                .map_err(|e| {
-                    Error::RecoveryPhrase(match e {
-                        bip39::Error::UnknownWord(i) => {
-                            format!(
-                                "word {} ({:?}) is not a Recovery Phrase word",
-                                i + 1,
-                                words[i]
-                            )
-                        }
-                        bip39::Error::InvalidChecksum => {
-                            "its words do not fit together; check each one for a typo".to_string()
-                        }
-                        other => other.to_string(),
-                    })
-                })?;
-        let (entropy, len) = mnemonic.to_entropy_array();
-        let bytes: [u8; 32] = entropy[..len]
-            .try_into()
-            .expect("24 words always hold 32 bytes");
-        Ok(Self(bytes))
     }
 
     /// Wraps a personal Workspace's Workspace Key for the Coordinator (ADR-0016). The result
@@ -598,55 +549,6 @@ mod tests {
         let sealed = cipher.seal_chunk(b"data").expect("seal");
         // Opening a Chunk with the Manifest key must fail: the subkeys differ.
         assert!(cipher.open_manifest(&sealed).is_err());
-    }
-
-    #[test]
-    fn a_master_key_is_shown_as_its_bip39_recovery_phrase() {
-        // The BIP39 reference vector for 256 bits of zeros.
-        let key = MasterKey::from_bytes([0; 32]);
-        let expected = format!("{}art", "abandon ".repeat(23));
-        assert_eq!(key.recovery_phrase(), expected);
-    }
-
-    #[test]
-    fn the_recovery_phrase_gives_back_the_same_master_key() {
-        let key = MasterKey::generate();
-        let phrase = key.recovery_phrase();
-
-        assert_eq!(phrase.split(' ').count(), 24);
-        let back = MasterKey::from_recovery_phrase(&phrase).expect("phrase");
-        assert_eq!(back.to_bytes(), key.to_bytes());
-    }
-
-    #[test]
-    fn a_recovery_phrase_may_be_typed_in_any_case_and_spacing() {
-        let typed = format!("  {}ART\n", "Abandon  ".repeat(23));
-        let key = MasterKey::from_recovery_phrase(&typed).expect("phrase");
-        assert_eq!(key.to_bytes(), [0; 32]);
-    }
-
-    #[test]
-    fn a_mistyped_recovery_phrase_is_refused() {
-        // The last word carries the checksum: "abandon" there does not match.
-        let typo = "abandon ".repeat(24);
-        assert!(matches!(
-            MasterKey::from_recovery_phrase(&typo),
-            Err(Error::RecoveryPhrase(_))
-        ));
-        let unknown = format!("{}notaword", "abandon ".repeat(23));
-        assert!(matches!(
-            MasterKey::from_recovery_phrase(&unknown),
-            Err(Error::RecoveryPhrase(_))
-        ));
-    }
-
-    #[test]
-    fn a_12_word_phrase_is_refused_because_master_keys_are_256_bits() {
-        let short = format!("{}about", "abandon ".repeat(11));
-        let err = MasterKey::from_recovery_phrase(&short)
-            .map(|_| ())
-            .unwrap_err();
-        assert!(err.to_string().contains("24"), "{err}");
     }
 
     #[test]

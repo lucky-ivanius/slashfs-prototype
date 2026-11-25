@@ -1,22 +1,18 @@
 import Foundation
 
-/// Where setting slashfs up stands, as the setup window shows it (SPEC §5.8). The two paths
-/// are: sign in, choose, name the first Drive, read the Recovery Phrase, retype 3 of its
-/// words, read about the network-volume prompt, and mount; or sign in, choose, enter the
-/// Recovery Phrase, pick Drives, read about the prompt, and mount.
+/// Where setting slashfs up stands, as the setup window shows it (SPEC §5.8, ADR-0019). It
+/// shows no phrase and no key. A new account signs in, names its first Drive, reads about the
+/// network-volume prompt, and mounts it. A Mac whose Keychain already has the Master Key,
+/// through iCloud Keychain, signs in, picks Drives, reads about the prompt, and mounts. A Mac
+/// without it, for an account that is set up, enters the Recovery Key first.
 public enum OnboardingStep: Equatable, Sendable {
     /// Nobody is signed in. ``MenuModel/signIn`` says how a sign-in is going.
     case signIn
-    /// "Create a Drive" (a first Mac) or "Enter Recovery Phrase" (another Mac).
-    case choose
-    /// Naming the first Drive.
+    /// Naming the account's first Drive.
     case nameDrive
-    /// The Recovery Phrase's 24 words, shown until the user has retyped some of them.
-    case recoveryPhrase([String])
-    /// Retyping the words at these positions, counted from 0, in order.
-    case retype(positions: [Int])
-    /// Entering the Recovery Phrase of the account's Master Key.
-    case enterPhrase
+    /// Entering the Recovery Key, as the 24 words or the code, on a Mac without the Master
+    /// Key.
+    case enterRecoveryKey
     /// Picking which of these Drives, by name, to mount. ``MenuModel/pickedDrives`` holds
     /// the picks.
     case pickDrives([DriveInfo])
@@ -30,14 +26,10 @@ public enum OnboardingStep: Equatable, Sendable {
 }
 
 /// How far setup went, kept between launches so a relaunch resumes at the same step. It
-/// holds Drive IDs, which are public, and never a name or a word of the Recovery Phrase.
+/// holds Drive IDs, which are public, and never a name or a key. Naming the first Drive and
+/// entering the Recovery Key are not kept: a relaunch works them out again from the Drives.
 public enum OnboardingProgress: Codable, Equatable, Sendable {
-    case naming
-    case enteringPhrase
-    /// The Drive is made and the Recovery Phrase is showing.
-    case showingPhrase(driveID: String)
-    case retyping(driveID: String)
-    /// The Recovery Phrase is kept on this Mac, and the user picks Drives.
+    /// This Mac opens the account's Drives, and the user picks which to mount.
     case pickingDrives
     case explainingPrompt(driveIDs: [String])
     case opening(driveIDs: [String])
@@ -45,8 +37,7 @@ public enum OnboardingProgress: Codable, Equatable, Sendable {
     /// The Drives this progress names, once setup has made or picked them.
     var driveIDs: [String]? {
         switch self {
-        case .naming, .enteringPhrase, .pickingDrives: nil
-        case .showingPhrase(let id), .retyping(let id): [id]
+        case .pickingDrives: nil
         case .explainingPrompt(let ids), .opening(let ids): ids
         }
     }
@@ -71,6 +62,7 @@ public final class DefaultsOnboardingProgress: OnboardingProgressStore {
 
     public var progress: OnboardingProgress? {
         get {
+            // Progress an older build kept, such as a phrase step, reads as none.
             defaults.data(forKey: Self.key).flatMap {
                 try? JSONDecoder().decode(OnboardingProgress.self, from: $0)
             }
@@ -89,18 +81,14 @@ public final class DefaultsOnboardingProgress: OnboardingProgressStore {
 public enum SetupProblem: Equatable, Sendable {
     case nameInvalid(DriveNameProblem)
     case nameTaken
-    /// The account has Drives this Mac can't open without the Recovery Phrase.
-    case needsRecoveryPhrase
-    /// The account has no Drives for a Recovery Phrase to open.
+    /// The account has Drives this Mac can't open without the Recovery Key.
+    case needsRecoveryKey
+    /// The account has no Drives for a Recovery Key to open.
     case nothingToRecover
-    /// The text is not a Recovery Phrase. It holds the Client's detail.
-    case phraseInvalid(String)
-    /// The phrase opens none of the account's Drives, so nothing was kept.
-    case phraseOpensNoDrives
-    /// These retyped words, numbered from 1, don't match the phrase.
-    case wrongWords([Int])
-    /// This Mac no longer keeps the Master Key whose phrase setup was showing.
-    case phraseUnavailable
+    /// The text is not a Recovery Key, and this is what is wrong with it. Nothing was kept.
+    case recoveryKeyInvalid(RecoveryKeyProblem)
+    /// The Recovery Key is another account's, so nothing was kept.
+    case wrongRecoveryKey
     /// The Drive named `drive` didn't mount. It holds the Client's detail.
     case mountFailed(drive: String, String)
     /// Anything else. It holds the Client's detail.
@@ -111,10 +99,10 @@ public enum SetupProblem: Equatable, Sendable {
             switch error as? ClientError {
             case .DriveNameInvalid(let problem): .nameInvalid(problem)
             case .DriveNameTaken: .nameTaken
-            case .NeedsRecoveryPhrase: .needsRecoveryPhrase
+            case .NeedsRecoveryKey: .needsRecoveryKey
             case .NothingToRecover: .nothingToRecover
-            case .RecoveryPhraseInvalid(let detail): .phraseInvalid(detail)
-            case .RecoveryPhraseOpensNoDrives: .phraseOpensNoDrives
+            case .RecoveryKeyInvalid(let problem): .recoveryKeyInvalid(problem)
+            case .WrongRecoveryKey: .wrongRecoveryKey
             case .Failed(let detail): .failed(detail)
             case .SignInCancelled, .SignInTimedOut, .SignInDeclined, nil:
                 .failed(String(describing: error))
@@ -133,17 +121,17 @@ public enum SetupProblem: Equatable, Sendable {
         case .nameInvalid(.controlCharacter):
             String(localized: "A Drive name can’t have tabs or line breaks in it")
         case .nameTaken: String(localized: "You already have a Drive with that name")
-        case .needsRecoveryPhrase: String(localized: "Your account already has Drives")
+        case .needsRecoveryKey: String(localized: "Your account already has Drives")
         case .nothingToRecover: String(localized: "Your account has no Drives yet")
-        case .phraseInvalid: String(localized: "That isn’t a Recovery Phrase")
-        case .phraseOpensNoDrives: String(localized: "That phrase doesn’t open your Drives")
-        case .wrongWords(let numbers) where numbers.count == 1:
-            String(localized: "Word \(numbers[0]) doesn’t match")
-        case .wrongWords(let numbers):
-            String(
-                localized:
-                    "Words \(numbers.map(String.init).formatted(.list(type: .and))) don’t match")
-        case .phraseUnavailable: String(localized: "This Mac no longer has your Recovery Phrase")
+        case .recoveryKeyInvalid(.wordCount): String(localized: "That isn’t a Recovery Key")
+        case .recoveryKeyInvalid(.unknownWord(let position)):
+            String(localized: "Word \(position) isn’t a Recovery Key word")
+        case .recoveryKeyInvalid(.wordsDontFit): String(localized: "These words don’t fit together")
+        case .recoveryKeyInvalid(.codeLength): String(localized: "That code is the wrong length")
+        case .recoveryKeyInvalid(.codeCharacter(let position)):
+            String(localized: "Character \(position) can’t be in a Recovery Key")
+        case .recoveryKeyInvalid(.codeChecksum): String(localized: "That code has a typo")
+        case .wrongRecoveryKey: String(localized: "That Recovery Key isn’t this account’s")
         case .mountFailed(let drive, _): String(localized: "Couldn’t mount \(drive)")
         case .failed: String(localized: "slashfs couldn’t do that")
         }
@@ -151,20 +139,28 @@ public enum SetupProblem: Equatable, Sendable {
 
     /// What to do about it, or the Client's detail.
     public var detail: String? {
-        switch self {
+        let nothingStored = String(localized: "Nothing was stored.")
+        return switch self {
         case .nameInvalid, .nameTaken: nil
-        case .needsRecoveryPhrase:
-            String(localized: "Enter your Recovery Phrase to open them on this Mac.")
+        case .needsRecoveryKey:
+            String(localized: "Enter your Recovery Key to open them on this Mac.")
         case .nothingToRecover:
-            String(localized: "Create a Drive instead. You get your Recovery Phrase then.")
-        case .phraseInvalid(let detail):
-            Self.sentence(detail) + " " + String(localized: "Nothing was stored.")
-        case .phraseOpensNoDrives:
-            String(localized: "Nothing was stored. Check each word and try again.")
-        case .wrongWords:
-            String(localized: "Check them against the copy you wrote down.")
-        case .phraseUnavailable:
-            String(localized: "Enter your Recovery Phrase to open your Drives on this Mac.")
+            String(localized: "Name your first Drive instead.")
+        case .recoveryKeyInvalid(.wordCount(let found)):
+            String(localized: "It has \(found) words, but a Recovery Key has 24.") + " " + nothingStored
+        case .recoveryKeyInvalid(.unknownWord), .recoveryKeyInvalid(.codeCharacter):
+            String(localized: "Check it against your copy.") + " " + nothingStored
+        case .recoveryKeyInvalid(.wordsDontFit):
+            String(localized: "One of them is mistyped. Check each word against your copy.") + " "
+                + nothingStored
+        case .recoveryKeyInvalid(.codeLength(let found)):
+            String(localized: "It has \(found) characters, but a Recovery Key’s code has 56.") + " "
+                + nothingStored
+        case .recoveryKeyInvalid(.codeChecksum):
+            String(localized: "Check each character against your copy.") + " " + nothingStored
+        case .wrongRecoveryKey:
+            nothingStored + " "
+                + String(localized: "Check that you signed in with the account it belongs to.")
         case .mountFailed(_, let detail), .failed(let detail): Self.sentence(detail)
         }
     }

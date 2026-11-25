@@ -2,8 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- The app's own group in the data protection keychain, where it keeps its session
-	     (ADR-0013). The first group is the one the app uses. -->
+	<!-- The app's own group in the data protection keychain, where it keeps its session,
+	     its device ID and the Master Key, which syncs through iCloud Keychain (ADR-0013,
+	     ADR-0019). The first group is the one the app uses. -->
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>

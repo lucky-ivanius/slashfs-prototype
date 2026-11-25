@@ -17,10 +17,6 @@ pub enum Error {
     #[error("decryption failed: ciphertext was truncated or tampered with")]
     Decrypt,
 
-    /// Text the user entered as a Recovery Phrase does not spell a Master Key.
-    #[error("that is not a valid Recovery Phrase: {0}")]
-    RecoveryPhrase(String),
-
     /// A Manifest node could not be (de)serialized.
     #[error("manifest node is malformed")]
     Manifest(#[source] Box<bincode::ErrorKind>),
