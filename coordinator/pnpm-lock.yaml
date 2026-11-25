@@ -179,6 +179,9 @@ importers:
 
   .:
     dependencies:
+      '@clerk/backend':
+        specifier: ^3.26.6
+        version: 3.26.6
       '@clerk/hono':
         specifier: ^0.1.97
         version: 0.1.97(hono@4.13.16)

@@ -46,6 +46,9 @@
       { "name": "WORKSPACE_STATE", "class_name": "WorkspaceState" },
       // One instance per Clerk user: their account's public key.
       { "name": "ACCOUNT_STATE", "class_name": "AccountState" },
+      // One instance per Agent API key, named by its SHA-256: what Clerk said about it,
+      // kept for 5 minutes.
+      { "name": "AGENT_KEY", "class_name": "AgentKey" },
     ],
   },
   // The Durable Object classes, declared by state rather than as a list of migrations.
@@ -56,6 +59,7 @@
     "DriveState": { "type": "durable-object", "storage": "sqlite" },
     "WorkspaceState": { "type": "durable-object", "storage": "sqlite" },
     "AccountState": { "type": "durable-object", "storage": "sqlite" },
+    "AgentKey": { "type": "durable-object", "storage": "sqlite" },
   },
   "env": {
     "production": {
@@ -81,6 +85,7 @@
           { "name": "DRIVE_STATE", "class_name": "DriveState" },
           { "name": "WORKSPACE_STATE", "class_name": "WorkspaceState" },
           { "name": "ACCOUNT_STATE", "class_name": "AccountState" },
+          { "name": "AGENT_KEY", "class_name": "AgentKey" },
         ],
       },
     },

@@ -21,7 +21,8 @@ import { flowAddress, publicClient, sponsorAccount } from "../lib/chain.ts";
 import { type CommitRequest, chargedBytes, packSectors } from "../lib/commit-request.ts";
 import { CoordinatorError, errorMessage } from "../lib/errors.ts";
 import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "../lib/flow.ts";
-import { getDrive } from "./drives.ts";
+import type { Caller } from "../types.ts";
+import { getDrive, readOnly } from "./drives.ts";
 
 /** Gas headroom over the node's estimate, in percent (the 0G SDKs use the same). */
 const GAS_BUFFER_PERCENT = 120n;
@@ -46,15 +47,21 @@ const markets = new Map<Address, Promise<Address>>();
 
 export async function submitCommit(
   env: CloudflareBindings,
-  userId: string,
+  caller: Caller,
   request: CommitRequest,
 ): Promise<CommitResult> {
-  // Only the Members of a Drive's Workspace may add to it, so nobody else's Packs carry its
-  // tag.
-  await getDrive(env, userId, request.driveId);
+  // Only the Members of a Drive's Workspace, and its read-write Agents, may add to it, so
+  // nobody else's Packs carry its tag or spend the sponsor wallet.
+  const drive = await getDrive(env, caller, request.driveId);
+  if ("access" in drive && drive.access !== "read_write") {
+    throw readOnly();
+  }
 
+  // An Agent's uploads count against the account that owns its Workspace: for a personal
+  // Workspace, its ID is that account's.
+  const account = caller.kind === "agent" ? caller.workspaceId : caller.userId;
   const bytes = chargedBytes(request);
-  const usage = env.USER_USAGE.getByName(userId);
+  const usage = env.USER_USAGE.getByName(account);
   const usedBytes = await usage.add(bytes);
 
   const client = publicClient(env);
