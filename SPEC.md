@@ -205,6 +205,9 @@ unwrapped keys. It provides:
     the current Head. If the generation is older than the Drive's, it refuses with
     `old_generation`. Either way it changes nothing. Each move is pushed to every mount
     connected to the Drive's Live Sync WebSocket.
+  - `GET /v1/drives/:driveId/live` opens the Live Sync WebSocket. It sends
+    `{ "type": "current", "head": … }` first and in answer to `{ "type": "ask" }`, and
+    `{ "type": "head", "head": … }` on every move, in the order the Head moved.
   - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
     sets the account up. The same key again changes nothing; another one is refused with
     `account_key_exists`, which tells a second Mac setting up the account at the same time
@@ -362,10 +365,13 @@ files only.
     an edit, a delete or a rename.
 
   It then Commits again on top of the new Head. Every retry is one more 0G transaction.
-- **Live Sync.** Every mount keeps a WebSocket to its Drive's Durable Object, which pushes each
-  Head move. The mount switches to the new Head for every path it has nothing Pending for,
-  within seconds and with no remount. A mount that loses the connection reconnects and reads
-  the Head again.
+- **Live Sync** ([ADR-0020](docs/adr/0020-live-sync-over-durable-object-websockets.md)).
+  Every mount keeps a WebSocket to its Drive's Durable Object, which says what the Head is
+  first, then pushes each Head move. The mount switches to the new Head for every path it
+  has nothing Pending for, within seconds and with no remount. A mount that loses the
+  connection reconnects and reads the Head again. After each of its own Commits, a mount
+  asks for the Head again before it follows any more moves, since a move pushed just before
+  its Commit can arrive after it.
 - **Replaced changes.** The writer whose version of a path was replaced gets a notice ("Bob
   replaced your changes to notes.md") with **Restore mine**, which Commits that version again.
   It works because every past Head stays a complete version (§5.3). `slashfs status` lists the
@@ -529,7 +535,8 @@ so that it can stop a logout, restart or shutdown (§5.7).
 | Quota | none; uploaded bytes counted per account |
 | Membership cache | 5 minutes, dropped at once by Clerk's removal webhook |
 | Agent API key cache | 5 minutes, dropped at once when the Agent is removed |
-| Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard` |
+| Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard`, `actimeo=1` |
+| Live Sync | ping after 20 s without a word, lost after 10 s more; reconnect after 1 s, doubling to 30 s |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
 
 ## 7. 0G facts this design relies on

@@ -5,15 +5,17 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord};
-use slashfs_core::view::{DriveView, ROOT};
+use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
 
-use crate::drives::{DriveDirectory, Listing};
+use crate::drives::{DriveDirectory, Listing, LiveConnection};
 use crate::keys::MasterKeys;
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
 use crate::mount::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
@@ -91,15 +93,47 @@ impl SecretStore for MemorySecrets {
 }
 
 /// One account's public key, personal Workspace and Drives, kept the way the Coordinator
-/// keeps them.
+/// keeps them. Its Live Sync pushes every Head move to each connection on the Drive, as the
+/// Drive's Durable Object does, and can be cut off.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
     account_key: Mutex<Option<[u8; 32]>>,
     workspaces: Mutex<Vec<WorkspaceRecord>>,
-    drives: Mutex<Vec<DriveRecord>>,
+    /// Shared with the Live Sync connections, which read the Head under the same lock as
+    /// moves push it, so they hear everything in the order it happened.
+    drives: Arc<Mutex<Vec<DriveRecord>>>,
+    live: Arc<FakeLiveSync>,
     /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
+}
+
+/// The open Live Sync connections, and whether Live Sync is cut off.
+#[derive(Debug, Default)]
+struct FakeLiveSync {
+    connections: Mutex<Vec<Listener>>,
+    cut: AtomicBool,
+    next_id: AtomicU64,
+}
+
+/// The Durable Object's end of one Live Sync connection.
+#[derive(Debug)]
+struct Listener {
+    id: u64,
+    drive_id: [u8; 32],
+    tx: mpsc::Sender<Heard>,
+}
+
+impl FakeLiveSync {
+    /// Tells every connection on Drive `drive_id` that its Head moved.
+    fn push(&self, drive_id: &[u8; 32], head: Head) {
+        for listener in lock(&self.connections).iter() {
+            if listener.drive_id == *drive_id {
+                // A connection whose mount went has nobody to tell.
+                let _ = listener.tx.send(Heard::Moved(head));
+            }
+        }
+    }
 }
 
 impl Default for FakeDirectory {
@@ -117,7 +151,8 @@ impl FakeDirectory {
             user_id: user_id.to_string(),
             account_key: Mutex::default(),
             workspaces: Mutex::default(),
-            drives: Mutex::default(),
+            drives: Arc::default(),
+            live: Arc::default(),
             failing_creates: Mutex::new(0),
         }
     }
@@ -146,7 +181,8 @@ impl FakeDirectory {
         lock(&self.drives).push(record);
     }
 
-    /// Moves a Drive's Head as another writer's Commit would.
+    /// Moves a Drive's Head as another writer's Commit would, and pushes the move over Live
+    /// Sync.
     ///
     /// # Panics
     ///
@@ -158,6 +194,19 @@ impl FakeDirectory {
             .find(|d| d.drive_id == *drive_id)
             .expect("the account has this Drive");
         drive.head = Some(head);
+        self.live.push(drive_id, head);
+    }
+
+    /// Drops every Live Sync connection, and refuses new ones until
+    /// [`restore_live_sync`](Self::restore_live_sync), as when the network goes.
+    pub fn cut_live_sync(&self) {
+        self.live.cut.store(true, Ordering::SeqCst);
+        lock(&self.live.connections).clear();
+    }
+
+    /// Lets Live Sync connect again.
+    pub fn restore_live_sync(&self) {
+        self.live.cut.store(false, Ordering::SeqCst);
     }
 }
 
@@ -255,7 +304,79 @@ impl DriveDirectory for FakeDirectory {
             .into());
         }
         drive.head = Some(head);
+        self.live.push(drive_id, head);
         Ok(())
+    }
+
+    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
+        if self.live.cut.load(Ordering::SeqCst) {
+            bail!("the Coordinator is unreachable");
+        }
+        let drives = lock(&self.drives);
+        let head = current_head(&drives, drive_id)?;
+        let (tx, rx) = mpsc::channel();
+        let id = self.live.next_id.fetch_add(1, Ordering::SeqCst);
+        // Said first, under the same lock as every move, as the Durable Object does.
+        let _ = tx.send(Heard::Current(head));
+        lock(&self.live.connections).push(Listener {
+            id,
+            drive_id: *drive_id,
+            tx,
+        });
+        Ok(Box::new(FakeLive {
+            id,
+            drive_id: *drive_id,
+            rx,
+            drives: Arc::clone(&self.drives),
+            live: Arc::clone(&self.live),
+        }))
+    }
+}
+
+/// The Head of Drive `drive_id` among `drives`.
+fn current_head(drives: &[DriveRecord], drive_id: &[u8; 32]) -> Result<Option<Head>> {
+    Ok(drives
+        .iter()
+        .find(|d| d.drive_id == *drive_id)
+        .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?
+        .head)
+}
+
+/// A mount's end of one of [`FakeDirectory`]'s Live Sync connections.
+struct FakeLive {
+    id: u64,
+    drive_id: [u8; 32],
+    rx: mpsc::Receiver<Heard>,
+    drives: Arc<Mutex<Vec<DriveRecord>>>,
+    live: Arc<FakeLiveSync>,
+}
+
+impl LiveConnection for FakeLive {
+    fn next(&mut self, wait: Duration) -> Result<Option<Heard>> {
+        match self.rx.recv_timeout(wait) {
+            Ok(heard) => Ok(Some(heard)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => bail!("the Live Sync connection was lost"),
+        }
+    }
+
+    fn ask_current(&mut self) -> Result<()> {
+        let drives = lock(&self.drives);
+        let connections = lock(&self.live.connections);
+        let listener = connections
+            .iter()
+            .find(|l| l.id == self.id)
+            .ok_or_else(|| anyhow!("the Live Sync connection was lost"))?;
+        let _ = listener
+            .tx
+            .send(Heard::Current(current_head(&drives, &self.drive_id)?));
+        Ok(())
+    }
+}
+
+impl Drop for FakeLive {
+    fn drop(&mut self) {
+        lock(&self.live.connections).retain(|l| l.id != self.id);
     }
 }
 

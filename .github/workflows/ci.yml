@@ -16,7 +16,7 @@ concurrency:
 jobs:
   # Decides which jobs a change needs, on a cheap Linux runner. A manual run does all of them.
   changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     # paths-filter lists a PR's files through the API, which needs pull-requests: read.
     permissions:
@@ -57,8 +57,8 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    # The client targets Apple Silicon only (SPEC §3); Blacksmith macOS runners are M4 (arm64).
-    runs-on: blacksmith-6vcpu-macos-latest
+    # The client targets Apple Silicon only (SPEC §3); GitHub's macos-latest runners are arm64.
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -77,7 +77,7 @@ jobs:
   macos-app:
     needs: changes
     if: needs.changes.outputs.macos-app == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: macos-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -97,7 +97,7 @@ jobs:
   coordinator:
     needs: changes
     if: needs.changes.outputs.coordinator == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:

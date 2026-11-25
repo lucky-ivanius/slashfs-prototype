@@ -10,8 +10,9 @@
 //! 3. serves and mounts the Drive through the platform's [`MountAdapter`], answers on its
 //!    status socket, and Commits saved files a few seconds after the last change. Other
 //!    devices may write to the Drive at the same time: a Commit that finds the Head moved
-//!    is merged with theirs and tried again (SPEC §5.6). The mount keeps showing the Head
-//!    it read, plus its own Commits, until Live Sync arrives;
+//!    is merged with theirs and tried again (SPEC §5.6). Through Live Sync the mount follows
+//!    every Head move within seconds, for every path it has nothing Pending for, and
+//!    reconnects and reads the Head again when the connection drops;
 //! 4. once the Drive is unmounted, by [`MountControl::unmount`] or by the user, Commits
 //!    everything still Pending and waits for it, unless the user discards it
 //!    ([`MountControl::discard`]) or a deadline passes ([`MountControl::quit_by`]). With a
@@ -32,6 +33,7 @@
 //! folder, the status socket and the lost-Pending record, none of which holds any data.
 
 mod adapter;
+mod live;
 mod mounts;
 mod status;
 
@@ -102,6 +104,14 @@ pub struct Timings {
     pub memory_poll: Duration,
     /// When a mount's Commits start and how they retry.
     pub commit: CommitConfig,
+    /// How long Live Sync waits for its next word before it checks whether the view asked
+    /// for the Head, or the mount is quitting.
+    pub live_poll: Duration,
+    /// How long Live Sync waits before connecting again after a failure. The wait doubles
+    /// with each failure in a row.
+    pub live_retry: Duration,
+    /// The longest wait between Live Sync's tries.
+    pub live_max_retry: Duration,
 }
 
 impl Default for Timings {
@@ -115,6 +125,9 @@ impl Default for Timings {
             linger: Duration::from_millis(750),
             memory_poll: Duration::from_secs(1),
             commit: CommitConfig::default(),
+            live_poll: Duration::from_millis(250),
+            live_retry: Duration::from_secs(1),
+            live_max_retry: Duration::from_secs(30),
         }
     }
 }
@@ -560,6 +573,12 @@ impl<A: MountAdapter> Mount<'_, A> {
             Box::new(move || view.status())
         });
         memory::watch(&view, Arc::clone(&env.memory), env.timings.memory_poll);
+        let live = live::Follower::start(
+            Arc::clone(&view),
+            Arc::clone(&directory),
+            self.drive.drive.id,
+            &env.timings,
+        )?;
         let committer = Committer::start(
             Arc::clone(&view),
             Arc::new(DriveHeads::new(directory)) as Arc<dyn HeadStore>,
@@ -576,6 +595,8 @@ impl<A: MountAdapter> Mount<'_, A> {
         });
 
         let served_ok = self.watch(&mut served, &mountpoint);
+        // Nothing shows the Drive any more, so there is nothing to keep up to date.
+        drop(live);
         if served_ok.is_ok() {
             (self.events)(MountEvent::Unmounted {
                 mountpoint: mountpoint.clone(),

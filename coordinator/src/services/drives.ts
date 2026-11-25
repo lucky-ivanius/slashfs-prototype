@@ -11,6 +11,7 @@
 import type { Hex } from "viem";
 
 import type { DriveRecord } from "../durable-objects/drive-state.ts";
+import { LIVE_USER_HEADER } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_WORKSPACE } from "../durable-objects/workspace-state.ts";
 import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
 import { CoordinatorError } from "../lib/errors.ts";
@@ -143,6 +144,33 @@ export async function moveHead(
       return _exhaustive;
     }
   }
+}
+
+/**
+ * Hands a Live Sync WebSocket upgrade to the Drive's {@link DriveState}, which pushes each
+ * Head move to it (SPEC §5.6).
+ *
+ * @throws {CoordinatorError} 426 `upgrade_required` if `request` is not a WebSocket upgrade;
+ *   404 if `userId` reaches no such Drive.
+ */
+export async function openLiveSync(
+  env: CloudflareBindings,
+  userId: string,
+  driveId: Hex,
+  request: Request,
+): Promise<Response> {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    throw new CoordinatorError(
+      426,
+      "upgrade_required",
+      "Live Sync is a WebSocket; send `Upgrade: websocket`",
+    );
+  }
+  // Checked first, so nobody learns anything about a Drive that isn't theirs.
+  await getDrive(env, userId, driveId);
+  const forwarded = new Request(request);
+  forwarded.headers.set(LIVE_USER_HEADER, userId);
+  return env.DRIVE_STATE.getByName(driveId).fetch(forwarded);
 }
 
 function driveNotFound(driveId: Hex): CoordinatorError {

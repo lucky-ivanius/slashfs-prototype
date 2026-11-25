@@ -46,12 +46,15 @@ pub fn drive_tag_of(source_name: &str) -> Option<&str> {
 /// `rsize` is 1 MiB to match the advertised FSINFO read size. `wsize` stays at 256 KiB,
 /// since larger writes stall the macOS client when replies are delayed (ADR-0001).
 /// `locallocks` because `nfsserve` has no lock manager, and `hard` so a slow reply is
-/// waited for rather than failed by the client.
+/// waited for rather than failed by the client. `actimeo=1` keeps the client's attribute
+/// cache to a second: by default it trusts what it cached for up to a minute, which would
+/// hide a file another writer changed long after Live Sync showed it (SPEC §5.6). Every
+/// `GETATTR` is answered from RAM, so asking more often costs little.
 #[must_use]
 pub fn mount_options(port: u16) -> String {
     format!(
         "vers=3,tcp,port={port},mountport={port},locallocks,\
-         rsize=1048576,wsize=262144,hard"
+         rsize=1048576,wsize=262144,hard,actimeo=1"
     )
 }
 
@@ -193,6 +196,7 @@ mod tests {
             "rsize=1048576",
             "wsize=262144",
             "hard",
+            "actimeo=1",
         ] {
             assert!(options.split(',').any(|o| o == option), "missing {option}");
         }
