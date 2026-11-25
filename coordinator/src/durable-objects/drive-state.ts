@@ -13,6 +13,10 @@
  * tries again. Each method reads and writes storage with no `await` in between, so two calls
  * can't interleave and a stale Head can't win.
  *
+ * The Drive's Agents (ADR-0018) each have a grant here: their access, read-only or
+ * read-write, and the Drive Key sealed to their public key for one Drive Key Generation. An
+ * Agent reaches only the Drives it has a grant on, and only a read-write Agent moves the Head.
+ *
  * Live Sync (SPEC §5.6): every mount of the Drive keeps a WebSocket here, accepted through
  * {@link DriveState.fetch} once the Worker has checked the caller reaches the Drive. Each
  * socket hears, in the order they happened:
@@ -29,6 +33,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Hex } from "viem";
 
+import type { AgentAccess, AgentDriveGrant } from "../lib/agent-request.ts";
 import { type Head, type MoveHeadRequest, sameHead } from "../lib/drive-request.ts";
 
 /** What Live Sync sends a mount. */
@@ -36,9 +41,18 @@ type LiveMessage = { type: "current"; head: Head | null } | { type: "head"; head
 
 /**
  * The header the Worker names the caller in when it hands the Durable Object a Live Sync
- * socket. Only the Worker can reach the object, so the header can't come from a client.
+ * socket: a Clerk user ID, or {@link agentTag} of an Agent ID. Only the Worker can reach the
+ * object, so the header can't come from a client.
  */
-export const LIVE_USER_HEADER = "x-slashfs-user-id";
+export const LIVE_CALLER_HEADER = "x-slashfs-caller";
+
+/** What an Agent's Live Sync sockets are tagged with. */
+export function agentTag(agentId: Hex): string {
+  return `agent:${agentId}`;
+}
+
+/** The close code an Agent's Live Sync socket gets when the Agent is removed. */
+export const REMOVED_CLOSE_CODE = 4001;
 
 /** A Drive as the Members of its Workspace see it. */
 export type DriveRecord = {
@@ -50,8 +64,32 @@ export type DriveRecord = {
   head: Head | null;
 };
 
+/** A Drive as one of its Agents sees it: its Drive Key sealed to the Agent, not wrapped. */
+export type AgentDriveRecord = {
+  workspaceId: string;
+  driveId: Hex;
+  access: AgentAccess;
+  /** The Drive Key Generation `sealedKey` holds, from 1. */
+  generation: number;
+  sealedKey: Hex;
+  head: Head | null;
+};
+
 /** Which Workspaces a caller can reach, by ID. */
 export type Reachable = readonly string[];
+
+/**
+ * Who asks to move the Head: a Member, with the Workspaces they reach, or an Agent, which
+ * reaches the Drive only through a grant on it.
+ */
+export type Mover = { kind: "member"; reachable: Reachable } | { kind: "agent"; agentId: Hex };
+
+/**
+ * - `granted`: the Agent may use the Drive.
+ * - `not_found`: the Drive isn't in the Workspace.
+ * - `old_generation`: the key was sealed for another generation than the Drive's.
+ */
+export type GrantResult = { outcome: "granted" | "not_found" | "old_generation" };
 
 /**
  * - `created`: the Drive is new.
@@ -68,17 +106,22 @@ export type CreateResult =
  * - `moved`: the Head was `expected` and is now the new Head.
  * - `conflict`: the Head had moved on; it is `head`, and nothing changed.
  * - `not_found`: the caller reaches no Drive with this ID.
+ * - `read_only`: the caller is a read-only Agent, which never moves the Head.
  */
 export type MoveResult =
   | { outcome: "moved"; head: Head }
   | { outcome: "conflict"; head: Head | null }
-  | { outcome: "not_found" };
+  | { outcome: "not_found" | "read_only" };
 
 /** What is stored. A Drive made before Workspaces lacks the Workspace and generation. */
 type Stored = Omit<DriveRecord, "workspaceId" | "generation"> &
   Partial<Pick<DriveRecord, "workspaceId" | "generation">>;
 
+/** An Agent's grant, as stored. */
+type Grant = Omit<AgentDriveGrant, "driveId">;
+
 const KEY = "drive";
+const AGENT_PREFIX = "agent:";
 
 export class DriveState extends DurableObject<CloudflareBindings> {
   /** Creates the Drive in `workspaceId`, unless this ID is already in use. */
@@ -102,11 +145,51 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     return this.#reached(reachable);
   }
 
+  /** The Drive, if `agentId` has a grant on it. */
+  getForAgent(agentId: Hex): AgentDriveRecord | null {
+    const drive = this.#drive();
+    const grant = this.#grant(agentId);
+    if (drive === null || grant === undefined) {
+      return null;
+    }
+    const { workspaceId, driveId, head } = drive;
+    return { workspaceId, driveId, head, ...grant };
+  }
+
+  /** Lets the Agent `agentId` of `workspaceId` use the Drive, with its Drive Key sealed to it. */
+  grantAgent(workspaceId: string, agentId: Hex, grant: AgentDriveGrant): GrantResult {
+    const drive = this.#drive();
+    if (drive === null || drive.workspaceId !== workspaceId) {
+      return { outcome: "not_found" };
+    }
+    if (grant.generation !== drive.generation) {
+      return { outcome: "old_generation" };
+    }
+    const { access, generation, sealedKey } = grant;
+    this.ctx.storage.kv.put<Grant>(AGENT_PREFIX + agentId, { access, generation, sealedKey });
+    return { outcome: "granted" };
+  }
+
+  /** Takes the Agent's grant away, and closes its Live Sync sockets. */
+  revokeAgent(agentId: Hex): void {
+    this.ctx.storage.kv.delete(AGENT_PREFIX + agentId);
+    for (const ws of this.ctx.getWebSockets(agentTag(agentId))) {
+      try {
+        ws.close(REMOVED_CLOSE_CODE, "the Agent was removed");
+      } catch {
+        // Already closing.
+      }
+    }
+  }
+
   /** Moves the Head from `expected` to `head`, if it is still at `expected`. */
-  moveHead(reachable: Reachable, { expected, head }: MoveHeadRequest): MoveResult {
-    const stored = this.#reached(reachable);
+  moveHead(mover: Mover, { expected, head }: MoveHeadRequest): MoveResult {
+    const stored = this.#reachedBy(mover);
     if (stored === null) {
       return { outcome: "not_found" };
+    }
+    if (mover.kind === "agent" && this.#grant(mover.agentId)?.access !== "read_write") {
+      return { outcome: "read_only" };
     }
     if (!sameHead(stored.head, expected)) {
       return { outcome: "conflict", head: stored.head };
@@ -118,17 +201,17 @@ export class DriveState extends DurableObject<CloudflareBindings> {
 
   /**
    * Accepts a Live Sync socket and sends it the Head now. The Worker calls this only for a
-   * WebSocket upgrade from a caller it has checked reaches the Drive, with their user ID in
-   * {@link LIVE_USER_HEADER}; each socket is tagged with it.
+   * WebSocket upgrade from a caller it has checked reaches the Drive, named in
+   * {@link LIVE_CALLER_HEADER}; each socket is tagged with it.
    */
   override fetch(request: Request): Response {
     const drive = this.#drive();
-    const userId = request.headers.get(LIVE_USER_HEADER);
-    if (drive === null || userId === null) {
+    const caller = request.headers.get(LIVE_CALLER_HEADER);
+    if (drive === null || caller === null) {
       return new Response(null, { status: 404 });
     }
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server, [userId]);
+    this.ctx.acceptWebSocket(server, [caller]);
     server.send(JSON.stringify(current(drive)));
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -163,6 +246,17 @@ export class DriveState extends DurableObject<CloudflareBindings> {
         // The socket is closing; its mount reads the Head again when it reconnects.
       }
     }
+  }
+
+  #reachedBy(mover: Mover): DriveRecord | null {
+    if (mover.kind === "member") {
+      return this.#reached(mover.reachable);
+    }
+    return this.#grant(mover.agentId) === undefined ? null : this.#drive();
+  }
+
+  #grant(agentId: Hex): Grant | undefined {
+    return this.ctx.storage.kv.get<Grant>(AGENT_PREFIX + agentId);
   }
 
   #reached(reachable: Reachable): DriveRecord | null {

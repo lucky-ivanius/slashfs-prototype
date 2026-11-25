@@ -48,6 +48,8 @@ struct MenuContent: View {
             model.showUploadWait()
         case .showRecoveryKey:
             Task { await model.showRecoveryKey() }
+        case .showAgents:
+            openWindow.inFront(id: AgentsView.windowID)
         }
     }
 }

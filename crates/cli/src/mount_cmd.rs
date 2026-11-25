@@ -11,6 +11,10 @@
 //! The Drive is named: its Head comes from the Coordinator and its Drive Key from the
 //! Keychain's Master Key (issue #8). Several Macs may mount and write to one Drive at once
 //! (SPEC §5.6).
+//!
+//! With `SLASHFS_AGENT_TOKEN` set, `mount` signs in as that Agent instead (ADR-0018): it
+//! touches no Keychain, keeps the token in RAM, and mounts only the Agent's Drives, a
+//! read-only Agent's read-only.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,12 +22,15 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use slashfs_client::Network;
+use slashfs_client::agents::{self, AgentConnection, AgentToken};
+use slashfs_client::drives::{HeadDirectory, NamedDrive};
 use slashfs_client::macos;
 use slashfs_client::mount::{
     self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountControl, MountEvent,
     MountOptions, MountPhase, NotAnswering, ServerStopped, StoppedWithPending,
 };
-use slashfs_client::network::Access;
+use slashfs_client::network::{Access, Services};
+use slashfs_core::coordinator::DriveAccess;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::drives;
@@ -53,26 +60,48 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
     // Check the mountpoint first: it needs nothing from the network.
     let mountpoint = mount::prepare_mountpoint(&env.adapter, &mountpoint)?;
 
-    let (directory, keys) = drives::signed_in(network)?;
-    let target = drives::open(&directory, &keys, name)?;
+    let (directory, target, access) = open_drive(network, name)?;
     // The mount checks again, but this way nothing connects to 0G for nothing.
     if mount::is_mounted_here(&env, &target.drive.id) {
         return Err(already_mounted(name));
     }
-    let store = slashfs_client::network::connect(network, Access::Write(Keychain::shared()))?;
+    let read_only = target.access == DriveAccess::ReadOnly;
+    let store = slashfs_client::network::connect(network, access)?;
     // Before mounting: a signal that killed the process once the Drive is mounted would
     // leave a hard mount on a dead server.
     let signals = Signals::listen()?;
     let handle = mount::start(
         &env,
         Arc::new(store),
-        Arc::new(directory),
+        directory,
         target,
         MountOptions::new(&mountpoint),
-        report(name),
+        report(name, read_only),
     )?;
     signals.forward_to(handle.control(), mountpoint)?;
     handle.wait().map_err(|e| explain(name, e))
+}
+
+/// The Drive called `name`, with the Coordinator connection that keeps its Head and how 0G
+/// is reached: as the Agent in `SLASHFS_AGENT_TOKEN` if it is set, and otherwise as the
+/// user signed in with the Keychain.
+fn open_drive(
+    network: Network,
+    name: &str,
+) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
+    let Some(token) = AgentToken::from_env()? else {
+        let (directory, keys) = drives::signed_in(network)?;
+        let target = drives::open(&directory, &keys, name)?;
+        return Ok((
+            Arc::new(directory),
+            target,
+            Access::Write(Keychain::shared()),
+        ));
+    };
+    let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
+    let target = agents::open(&connection, &token, name)
+        .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
+    Ok((Arc::new(connection), target, Access::Agent(token)))
 }
 
 /// The process's Ctrl-C and SIGTERM, listened for.
@@ -146,12 +175,17 @@ fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
 }
 
 /// Tells the user, on stderr, what happens to the mount of Drive `name`.
-fn report(name: &str) -> impl Fn(MountEvent) + Send + Sync + 'static {
+fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 'static {
     let name = name.to_string();
     move |event| match event {
         MountEvent::DeadMountCleared { mountpoint } => eprintln!(
             "slashfs: Drive {name:?} was still mounted at {} from a server that stopped; \
              unmounted it first.",
+            mountpoint.display()
+        ),
+        MountEvent::Mounted { mountpoint } if read_only => eprintln!(
+            "slashfs: mounted Drive {name:?} at {}, read-only: this Agent may only read it. \
+             Unmount with `slashfs unmount` or Ctrl-C.",
             mountpoint.display()
         ),
         MountEvent::Mounted { mountpoint } => eprintln!(

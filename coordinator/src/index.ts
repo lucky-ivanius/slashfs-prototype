@@ -15,11 +15,13 @@
  *   Workspaces.
  * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in, the devices
  *   that have opened their Drives, and whether they copied their Recovery Key.
- * - `/v1/workspaces`: lists the caller's Workspaces, and sets up their personal one.
+ * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, and lets
+ *   its Admins make, list and remove its Agents.
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
  *
- * Every route but `/health` needs a Clerk sign-in token.
+ * Every route but `/health` needs a Clerk sign-in token. The Drive and Commit routes also
+ * take an Agent's Clerk API key (ADR-0018).
  *
  * Errors are JSON: `{ "error": "<code>", "message": "<sentence>", ...details }`.
  */
@@ -36,6 +38,7 @@ import { workspaces } from "./routes/workspaces.ts";
 import type { AppEnv } from "./types.ts";
 
 export { AccountState } from "./durable-objects/account-state.ts";
+export { AgentKey } from "./durable-objects/agent-key.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
 export { UserUsage } from "./durable-objects/user-usage.ts";

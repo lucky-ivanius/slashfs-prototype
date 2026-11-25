@@ -62,6 +62,14 @@ public protocol SlashfsClient: AnyObject, Sendable {
     func takeLostPending(driveId: String) async throws -> UInt64?
     /// Tells `listener` about every mount now, then whenever one changes.
     func watchMounts(listener: any MountListener) throws
+
+    /// The Admin's Agents, each with its Drives, their access and when it last connected.
+    func agents() async throws -> [AgentInfo]
+    /// Makes an Agent called `name` for `drives`, and returns it with its token, which
+    /// exists only in the answer: the app shows it once and keeps it nowhere.
+    func createAgent(name: String, drives: [AgentDriveChoice]) async throws -> CreatedAgent
+    /// Removes an Agent. Its token stops working at once.
+    func removeAgent(workspaceId: String, agentId: String) async throws
 }
 
 extension Client: SlashfsClient {}

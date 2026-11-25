@@ -12,6 +12,7 @@
     "deploy:production": "CLOUDFLARE_ENV=production vp build && wrangler deploy"
   },
   "dependencies": {
+    "@clerk/backend": "^3.26.6",
     "@clerk/hono": "^0.1.97",
     "hono": "^4.13.16",
     "viem": "^2.57.16"

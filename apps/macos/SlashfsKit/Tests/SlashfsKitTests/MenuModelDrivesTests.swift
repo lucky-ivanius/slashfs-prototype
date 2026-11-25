@@ -60,6 +60,7 @@ struct MenuModelDrivesTests {
                         .toggle("Mounted", isOn: false, .setMounted("work", true)),
                     ]),
                 .button("New Drive…", .newDrive),
+                .button("Agents…", .showAgents),
                 .divider,
                 .label("Ada Lovelace"),
                 .button("Sign Out", .signOut),

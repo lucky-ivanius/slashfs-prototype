@@ -12,6 +12,8 @@
 //!   mount's state as a [`mount::DriveStatus`] and [`mount::MountEvent`]s. Several mounts,
 //!   on this device or others, may write to one Drive at once (SPEC §5.6). [`records`]
 //!   keeps the lost-Pending record.
+//! - [`agents`] makes, lists and removes an Admin's Agents, and, in an Agent's sandbox,
+//!   signs in with the Agent token and opens the Agent's Drives (ADR-0018).
 //! - [`network`] says which Coordinator and Clerk app each 0G network uses, and connects to 0G.
 //!
 //! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
@@ -23,6 +25,7 @@
 //!
 //! [`testing`] has in-memory stand-ins for the Coordinator, the stores and the mount adapter.
 
+pub mod agents;
 pub mod devices;
 pub mod drives;
 pub mod keys;

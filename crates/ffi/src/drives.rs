@@ -270,6 +270,14 @@ impl DriveState {
     }
 
     /// Runs `work` with the Coordinator and the Master Keys, connecting first if need be.
+    pub(crate) fn with_directory<T>(
+        &self,
+        work: impl FnOnce(&dyn DriveDirectory, &MasterKeys) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_connection(|c| work(c.directory.as_ref(), &c.keys))
+    }
+
+    /// Runs `work` with the Coordinator and the Master Keys, connecting first if need be.
     fn with_connection<T>(
         &self,
         work: impl FnOnce(&Connection) -> anyhow::Result<T>,
@@ -554,7 +562,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `bytes` in lowercase hex.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
         .iter()
@@ -566,7 +574,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A Drive ID from its lowercase hex.
-fn parse_drive_id(hex: &str) -> Result<[u8; 32], ClientError> {
+pub(crate) fn parse_drive_id(hex: &str) -> Result<[u8; 32], ClientError> {
     let invalid = || ClientError::Failed {
         detail: format!("{hex:?} is not a Drive ID"),
     };

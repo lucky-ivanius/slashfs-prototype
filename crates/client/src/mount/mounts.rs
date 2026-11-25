@@ -22,7 +22,7 @@ use super::{
     AlreadyMounted, DriveStatus, MountAdapter, MountControl, MountEnv, MountOptions, MountPhase,
     lock,
 };
-use crate::drives::{DriveDirectory, NamedDrive};
+use crate::drives::{HeadDirectory, NamedDrive};
 
 /// One mount of a Drive, as [`Mounts`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +101,7 @@ fn start_mount<A: MountAdapter, S: Storage + Send + Sync + 'static>(
     table: &Arc<Table>,
     entries: &mut Entries,
     storage: Arc<S>,
-    directory: Arc<dyn DriveDirectory>,
+    directory: Arc<dyn HeadDirectory>,
     drive: NamedDrive,
     options: MountOptions,
 ) -> Result<()> {
@@ -162,7 +162,7 @@ impl<A: MountAdapter> Mounts<A> {
     pub fn mount<S: Storage + Send + Sync + 'static>(
         &self,
         storage: Arc<S>,
-        directory: Arc<dyn DriveDirectory>,
+        directory: Arc<dyn HeadDirectory>,
         drive: NamedDrive,
         options: MountOptions,
     ) -> Result<()> {

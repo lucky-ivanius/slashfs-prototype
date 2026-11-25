@@ -8,7 +8,12 @@ use slashfs_client::mount::DriveStatus;
 
 /// `status` as `slashfs status` shows it, under a heading naming the mountpoint.
 pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> String {
-    let mut out = format!("Drive {:?} at {}\n", status.drive, mountpoint.display());
+    let read_only = if status.read_only { " (read-only)" } else { "" };
+    let mut out = format!(
+        "Drive {:?} at {}{read_only}\n",
+        status.drive,
+        mountpoint.display()
+    );
     let pending = match (status.pending, status.pending_bytes) {
         (false, _) => "nothing".to_string(),
         (true, 0) => "no file content, only names or sizes".to_string(),
@@ -82,6 +87,7 @@ mod tests {
         DriveStatus {
             drive: "Drive".to_string(),
             state: MountState::Mounted,
+            read_only: false,
             pending_bytes: 3 * 1024 * 1024 / 2,
             pending: true,
             committing: true,
@@ -124,6 +130,19 @@ mod tests {
         assert!(shown.contains("none since this mount started"), "{shown}");
         assert!(
             shown.contains("trying again: storage error: offline"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn status_says_when_an_agents_drive_is_read_only() {
+        let mut s = status();
+        s.read_only = true;
+
+        let shown = describe(&s, Path::new("/m"), SystemTime::now());
+
+        assert!(
+            shown.starts_with("Drive \"Drive\" at /m (read-only)\n"),
             "{shown}"
         );
     }

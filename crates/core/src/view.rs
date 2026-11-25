@@ -226,6 +226,8 @@ pub struct DriveView<S> {
     known: Mutex<HashMap<ChunkId, Location>>,
     /// Held while a Head heard over Live Sync is being followed, so only one is at a time.
     follow_lock: Mutex<()>,
+    /// Whether every change is refused with [`Error::ReadOnly`], as for a read-only Agent.
+    read_only: bool,
 }
 
 /// The tree and the Commit bookkeeping, under one lock.
@@ -391,7 +393,30 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             changed: Condvar::new(),
             known: Mutex::new(HashMap::new()),
             follow_lock: Mutex::new(()),
+            read_only: false,
         }
+    }
+
+    /// The same view, refusing every change with [`Error::ReadOnly`], as a read-only Agent's
+    /// mount does (ADR-0018). It still follows the Head.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Whether the view refuses every change.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Refuses a change to a read-only view.
+    fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
     }
 
     /// The root folder's node number.
@@ -506,8 +531,10 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// # Errors
     ///
     /// Returns [`Error::WrongKind`] if `id` is a folder, [`Error::TooLarge`] if the file
-    /// would pass [`MAX_FILE_SIZE`], or the errors of [`getattr`](Self::getattr).
+    /// would pass [`MAX_FILE_SIZE`], [`Error::ReadOnly`] if the view is read-only, or the
+    /// errors of [`getattr`](Self::getattr).
     pub fn write(&self, id: NodeId, offset: u64, data: &[u8]) -> Result<Attr> {
+        self.check_writable()?;
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|&end| end <= MAX_FILE_SIZE)
@@ -547,6 +574,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         size: Option<u64>,
         mtime: Option<SystemTime>,
     ) -> Result<Attr> {
+        self.check_writable()?;
         if size.is_some_and(|size| size > MAX_FILE_SIZE) {
             return Err(Error::TooLarge);
         }
@@ -586,6 +614,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// `exclusive`), [`Error::InvalidName`] or [`Error::NameTooLong`] for a bad name, or
     /// the errors of [`lookup`](Self::lookup).
     pub fn create_file(&self, dir: NodeId, name: &str, exclusive: bool) -> Result<Attr> {
+        self.check_writable()?;
         check_name(name)?;
         let deadline = self.deadline();
         self.load_dir(dir, deadline)?;
@@ -616,6 +645,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// Returns [`Error::Exists`] if the name is taken, [`Error::InvalidName`] or
     /// [`Error::NameTooLong`] for a bad name, or the errors of [`lookup`](Self::lookup).
     pub fn mkdir(&self, dir: NodeId, name: &str) -> Result<Attr> {
+        self.check_writable()?;
         check_name(name)?;
         self.load_dir(dir, self.deadline())?;
         self.add_child(dir, name, Body::Dir(Some(BTreeMap::new())))
@@ -629,6 +659,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// Returns [`Error::NotFound`] if there is no such child, [`Error::NotEmpty`] if it
     /// is a folder with children, or the errors of [`lookup`](Self::lookup).
     pub fn remove(&self, dir: NodeId, name: &str) -> Result<()> {
+        self.check_writable()?;
         let deadline = self.deadline();
         self.load_dir(dir, deadline)?;
         let (id, kind) = {
@@ -670,6 +701,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// children, [`Error::InvalidName`] or [`Error::NameTooLong`] for a bad new name, or
     /// the errors of [`lookup`](Self::lookup).
     pub fn rename(&self, from_dir: NodeId, from: &str, to_dir: NodeId, to: &str) -> Result<()> {
+        self.check_writable()?;
         check_name(to)?;
         let deadline = self.deadline();
         self.load_dir(from_dir, deadline)?;
