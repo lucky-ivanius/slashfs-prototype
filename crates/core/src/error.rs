@@ -109,6 +109,11 @@ pub enum Error {
     #[error("the Drive can take no more writes")]
     WritesStopped,
 
+    /// The Drive is mounted read-only, as for a read-only Agent (ADR-0018), so nothing in it
+    /// can change. A mount answers `EROFS`.
+    #[error("the Drive is read-only")]
+    ReadOnly,
+
     /// The Coordinator could not move the Head, for a reason other than [`Error::HeadMoved`].
     #[error("could not move the Drive's Head")]
     Coordinator(#[source] Box<dyn std::error::Error + Send + Sync>),

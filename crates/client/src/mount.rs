@@ -12,7 +12,8 @@
 //!    devices may write to the Drive at the same time: a Commit that finds the Head moved
 //!    is merged with theirs and tried again (SPEC §5.6). Through Live Sync the mount follows
 //!    every Head move within seconds, for every path it has nothing Pending for, and
-//!    reconnects and reads the Head again when the connection drops;
+//!    reconnects and reads the Head again when the connection drops. A read-only Agent's
+//!    Drive ([`NamedDrive::access`]) is mounted read-only: every change fails with `EROFS`;
 //! 4. once the Drive is unmounted, by [`MountControl::unmount`] or by the user, Commits
 //!    everything still Pending and waits for it, unless the user discards it
 //!    ([`MountControl::discard`]) or a deadline passes ([`MountControl::quit_by`]). With a
@@ -44,6 +45,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use slashfs_core::coordinator::DriveAccess;
 use slashfs_core::view::{DriveView, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, HeadStore, Status, Storage};
 
@@ -51,7 +53,7 @@ pub use adapter::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
 pub use mounts::{MountReport, MountWatch, Mounts};
 pub use status::{DriveStatus, LastCommit, MountState};
 
-use crate::drives::{DriveDirectory, DriveHeads, NamedDrive};
+use crate::drives::{DriveHeads, HeadDirectory, NamedDrive};
 use crate::memory::{self, MemoryPressureSignal};
 use crate::records::{self, RecordStore};
 
@@ -312,6 +314,8 @@ struct Control {
 /// What a mount's thread and its handles share.
 struct Shared {
     drive: String,
+    /// Whether the Drive is mounted read-only, for a read-only Agent.
+    read_only: bool,
     unmount: Unmounter,
     control: Mutex<Control>,
     changed: Condvar,
@@ -347,6 +351,7 @@ impl Shared {
         DriveStatus {
             drive: self.drive.clone(),
             state,
+            read_only: self.read_only,
             pending_bytes: view.as_ref().map_or(0, |s| s.pending_bytes),
             pending: view.as_ref().is_some_and(|s| s.pending),
             committing: view.as_ref().is_some_and(|s| s.committing),
@@ -481,7 +486,7 @@ impl MountHandle {
 pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
     env: &Arc<MountEnv<A>>,
     storage: Arc<S>,
-    directory: Arc<dyn DriveDirectory>,
+    directory: Arc<dyn HeadDirectory>,
     drive: NamedDrive,
     options: MountOptions,
     events: impl Fn(MountEvent) + Send + Sync + 'static,
@@ -495,6 +500,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
     };
     let shared = Arc::new(Shared {
         drive: drive.name.clone(),
+        read_only: drive.access == DriveAccess::ReadOnly,
         unmount: Box::new(unmount),
         control: Mutex::new(Control {
             phase: MountPhase::Starting,
@@ -542,7 +548,7 @@ impl<A: MountAdapter> Mount<'_, A> {
     fn run<S: Storage + Send + Sync + 'static>(
         &self,
         storage: Arc<S>,
-        directory: Arc<dyn DriveDirectory>,
+        directory: Arc<dyn HeadDirectory>,
         options: MountOptions,
     ) -> Result<()> {
         let (env, name) = (self.env, &self.drive.name);
@@ -567,7 +573,12 @@ impl<A: MountAdapter> Mount<'_, A> {
         let head = directory
             .head(&self.drive.drive.id)
             .with_context(|| format!("reading the Head of Drive {name:?}"))?;
-        let view = Arc::new(DriveView::new(storage, &self.drive.drive, head, env.reader));
+        let mut view = DriveView::new(storage, &self.drive.drive, head, env.reader);
+        if self.drive.access == DriveAccess::ReadOnly {
+            // A read-only Agent's: every change is refused, and the mount answers `EROFS`.
+            view = view.read_only();
+        }
+        let view = Arc::new(view);
         self.shared.view.get_or_init(|| {
             let view = Arc::clone(&view);
             Box::new(move || view.status())

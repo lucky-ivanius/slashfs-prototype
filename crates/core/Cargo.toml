@@ -21,6 +21,12 @@ sha2 = "0.10"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 # Randomness for nonces and Drive IDs.
 rand = "0.8"
+# HPKE (RFC 9180) seals each Drive Key to the X25519 public key of an Agent that uses the
+# Drive (ADR-0018), with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305. The
+# release whose X25519, HKDF and ChaCha20-Poly1305 crates are the ones above.
+hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
+# The randomness hpke's ephemeral keys take, in the `rand_core` release it uses.
+rand_core = { version = "0.9", features = ["os_rng"] }
 # Serialization of encrypted Manifest nodes.
 serde = { version = "1", features = ["derive"] }
 bincode = "1"

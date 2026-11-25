@@ -16,7 +16,7 @@ use slashfs_core::Storage;
 use slashfs_core::view::DriveView;
 
 use super::{Timings, lock};
-use crate::drives::{DriveDirectory, LiveConnection};
+use crate::drives::{HeadDirectory, LiveConnection};
 
 /// A mount's Live Sync thread, which has its view follow the Drive's Head. Dropping it stops the thread and waits for it.
 pub(super) struct Follower {
@@ -51,7 +51,7 @@ impl Follower {
     /// Starts following Drive `drive_id`'s Head into `view`.
     pub(super) fn start<S: Storage + Send + Sync + 'static>(
         view: Arc<DriveView<S>>,
-        directory: Arc<dyn DriveDirectory>,
+        directory: Arc<dyn HeadDirectory>,
         drive_id: [u8; 32],
         timings: &Timings,
     ) -> Result<Self> {
@@ -85,7 +85,7 @@ impl Drop for Follower {
 /// told to stop.
 fn run<S: Storage + Send + Sync + 'static>(
     view: &DriveView<S>,
-    directory: &dyn DriveDirectory,
+    directory: &dyn HeadDirectory,
     drive_id: &[u8; 32],
     stop: &Stop,
     timings: &Timings,

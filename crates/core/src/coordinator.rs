@@ -27,9 +27,16 @@
 //! lives for hours, like a mount's, keeps working as tokens expire. Getting and refreshing
 //! the token is the [`AccessToken`]'s job.
 //!
+//! An Admin's Client makes, lists and removes a Workspace's Agents
+//! ([`CoordinatorClient::create_agent`], [`CoordinatorClient::list_agents`],
+//! [`CoordinatorClient::remove_agent`]). An Agent's Client signs in with the Agent's Clerk
+//! API key in place of a sign-in token, and reads the Drives it was made for with
+//! [`CoordinatorClient::list_agent_drives`] (ADR-0018).
+//!
 //! [`CoordinatorClient::live_sync`] opens Live Sync, the WebSocket on which a Drive's
 //! Durable Object pushes each Head move to a mount (SPEC §5.6, [`LiveSync`]).
 
+mod agents;
 mod live;
 
 use std::sync::Arc;
@@ -39,6 +46,10 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub use agents::{
+    AgentDriveListing, AgentDriveRecord, AgentGrant, AgentRecord, CreatedAgent, DriveAccess,
+    NewAgent,
+};
 pub use live::LiveSync;
 
 use crate::engine::Head;
@@ -217,6 +228,14 @@ pub enum CoordinatorError {
     /// The Coordinator answered with something this client cannot read.
     #[error("the Coordinator sent an answer slashfs cannot read: {0}")]
     BadResponse(String),
+
+    /// The caller is a read-only Agent, which can't change the Drive (ADR-0018).
+    #[error("{0}")]
+    ReadOnly(String),
+
+    /// The Workspace has no Agent with this ID.
+    #[error("{0}")]
+    AgentNotFound(String),
 
     /// The Live Sync connection could not open, or it was lost (SPEC §5.6).
     #[error("the Live Sync connection to the Coordinator failed: {0}")]
@@ -518,6 +537,19 @@ impl CoordinatorClient {
         body: Option<&B>,
         timeout: Duration,
     ) -> Result<T, CoordinatorError> {
+        let text = self.send(method, path, body, timeout).await?;
+        serde_json::from_str(&text).map_err(|e| CoordinatorError::BadResponse(e.to_string()))
+    }
+
+    /// Calls the Coordinator and returns the text of a successful answer, turning a refusal
+    /// into a [`CoordinatorError`].
+    async fn send<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<String, CoordinatorError> {
         let url = format!("{}{path}", self.base_url);
         let unreachable = |source| CoordinatorError::Unreachable {
             url: url.clone(),
@@ -536,8 +568,7 @@ impl CoordinatorClient {
         let status = response.status();
         let text = response.text().await.map_err(unreachable)?;
         if status.is_success() {
-            return serde_json::from_str(&text)
-                .map_err(|e| CoordinatorError::BadResponse(e.to_string()));
+            return Ok(text);
         }
         Err(refusal(status, &text))
     }
@@ -569,6 +600,8 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "drive_exists" => CoordinatorError::DriveExists(refusal.message),
         "workspace_exists" => CoordinatorError::WorkspaceExists(refusal.message),
         "account_key_exists" => CoordinatorError::AccountKeyExists(refusal.message),
+        "read_only" => CoordinatorError::ReadOnly(refusal.message),
+        "agent_not_found" => CoordinatorError::AgentNotFound(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },

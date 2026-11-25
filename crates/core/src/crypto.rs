@@ -17,6 +17,9 @@
 //! Above that sits the user's [`MasterKey`]. It wraps the Workspace Key of the user's
 //! personal Workspace, and the account's X25519 key pair is derived from it (SPEC §5.1).
 //! `slashfs-client` writes it out for the user as the Recovery Key.
+//!
+//! An Agent holds no Workspace Key: each Drive Key it uses is sealed to its own X25519 key
+//! with HPKE ([`agent`], ADR-0018).
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -25,6 +28,8 @@ use rand::RngCore;
 use sha2::Sha256;
 
 use crate::error::{Error, Result};
+
+pub mod agent;
 
 /// The length of an XChaCha20-Poly1305 nonce, in bytes.
 const NONCE_LEN: usize = 24;

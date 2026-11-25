@@ -18,7 +18,9 @@
 //!   Drive on the account.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
 //!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
-//!   [`DriveDirectory::live_sync`] hears each move, for a mount to follow.
+//!   [`HeadDirectory::live_sync`] hears each move, for a mount to follow. A mount needs only
+//!   a [`HeadDirectory`], which an Agent's Coordinator connection also is
+//!   ([`crate::agents`]).
 //!
 //! The failures a front end words itself come as a [`DriveError`] inside the
 //! [`anyhow::Error`]; text that isn't a Recovery Key at all is a
@@ -29,8 +31,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
-    AccountRecord, CoordinatorClient, CoordinatorError, DriveRecord, LiveSync, NewDrive,
-    WorkspaceRecord,
+    AccountRecord, AgentRecord, CoordinatorClient, CoordinatorError, CreatedAgent, DriveAccess,
+    DriveRecord, LiveSync, NewAgent, NewDrive, WorkspaceRecord,
 };
 use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
@@ -70,9 +72,24 @@ impl Listing {
     }
 }
 
-/// The Coordinator's record of the user's account, Workspaces and Drives (SPEC §4.2). It is
-/// shared between threads: several mounts' Commits move Heads at once.
-pub trait DriveDirectory: Send + Sync {
+/// The Coordinator's record of the Heads of the Drives the caller reaches, a person or an
+/// Agent: what a mount reads, moves and follows (SPEC §4.2, §5.6). It is shared between
+/// threads: several mounts' Commits move Heads at once.
+pub trait HeadDirectory: Send + Sync {
+    /// A Drive's Head now, or `None` before its first Commit.
+    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>>;
+    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap. Fails with
+    /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`, and with
+    /// [`CoordinatorError::ReadOnly`] for a read-only Agent.
+    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
+    /// Opens Live Sync for a Drive: a connection on which its Durable Object says what the
+    /// Head is now, then each Head move, in the order the Head moved (SPEC §5.6).
+    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>>;
+}
+
+/// The Coordinator's record of the user's account, Workspaces, Drives and Agents (SPEC
+/// §4.2).
+pub trait DriveDirectory: HeadDirectory {
     /// The account's Workspaces and their Drives, and which account they are signed in as.
     fn list(&self) -> Result<Listing>;
     /// Stores the account's X25519 public key. Fails with
@@ -91,14 +108,14 @@ pub trait DriveDirectory: Send + Sync {
     fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()>;
     /// Creates a Drive in one of the account's Workspaces, with no Head yet.
     fn create(&self, drive: &NewDrive) -> Result<()>;
-    /// A Drive's Head now, or `None` before its first Commit.
-    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>>;
-    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap. Fails with
-    /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`.
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
-    /// Opens Live Sync for a Drive: a connection on which its Durable Object says what the
-    /// Head is now, then each Head move, in the order the Head moved (SPEC §5.6).
-    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>>;
+    /// The Agents of a Workspace the account is an Admin of.
+    fn agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>>;
+    /// Makes an Agent of a Workspace the account is an Admin of, and returns it with the
+    /// Clerk API key it signs in with, which the Coordinator shows only now.
+    fn create_agent(&self, workspace_id: &str, agent: &NewAgent) -> Result<CreatedAgent>;
+    /// Removes an Agent, whose API key stops working at once. Fails with
+    /// [`CoordinatorError::AgentNotFound`] if the Workspace has no such Agent.
+    fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()>;
 }
 
 /// One Live Sync connection to a Drive's Durable Object, as a mount follows it. The first
@@ -206,26 +223,72 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(())
     }
 
+    fn agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>> {
+        Ok(self
+            .runtime
+            .block_on(self.client.list_agents(workspace_id))?)
+    }
+
+    fn create_agent(&self, workspace_id: &str, agent: &NewAgent) -> Result<CreatedAgent> {
+        Ok(self
+            .runtime
+            .block_on(self.client.create_agent(workspace_id, agent))?)
+    }
+
+    fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.remove_agent(workspace_id, agent_id))?)
+    }
+}
+
+impl HeadDirectory for CoordinatorDirectory {
     fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
-        Ok(self.runtime.block_on(self.client.get_drive(drive_id))?.head)
+        coordinator_head(&self.runtime, &self.client, drive_id)
     }
 
     fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        Ok(self
-            .runtime
-            .block_on(self.client.move_head(drive_id, expected, head))?)
+        coordinator_move_head(&self.runtime, &self.client, drive_id, expected, head)
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
-        // A runtime of its own, so a connection waiting for its next word holds up no
-        // other call.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("starting Live Sync")?;
-        let live = runtime.block_on(self.client.live_sync(drive_id))?;
-        Ok(Box::new(CoordinatorLive { runtime, live }))
+        coordinator_live_sync(&self.client, drive_id)
     }
+}
+
+/// A Drive's Head through `client`, a person's or an Agent's.
+pub(crate) fn coordinator_head(
+    runtime: &tokio::runtime::Runtime,
+    client: &CoordinatorClient,
+    drive_id: &[u8; 32],
+) -> Result<Option<Head>> {
+    Ok(runtime.block_on(client.drive_head(drive_id))?)
+}
+
+/// Moves a Drive's Head through `client`, a person's or an Agent's.
+pub(crate) fn coordinator_move_head(
+    runtime: &tokio::runtime::Runtime,
+    client: &CoordinatorClient,
+    drive_id: &[u8; 32],
+    expected: Option<Head>,
+    head: Head,
+) -> Result<()> {
+    Ok(runtime.block_on(client.move_head(drive_id, expected, head))?)
+}
+
+/// Opens Live Sync through `client`, a person's or an Agent's.
+pub(crate) fn coordinator_live_sync(
+    client: &CoordinatorClient,
+    drive_id: &[u8; 32],
+) -> Result<Box<dyn LiveConnection>> {
+    // A runtime of its own, so a connection waiting for its next word holds up no other
+    // call.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting Live Sync")?;
+    let live = runtime.block_on(client.live_sync(drive_id))?;
+    Ok(Box::new(CoordinatorLive { runtime, live }))
 }
 
 /// Live Sync through the Coordinator, on its own runtime.
@@ -245,7 +308,7 @@ impl LiveConnection for CoordinatorLive {
 }
 
 /// Drives' Heads, through the Coordinator: the [`HeadStore`] a mount's Committer, or a seed,
-/// moves them with. `P` is a reference or a pointer to a [`DriveDirectory`].
+/// moves them with. `P` is a reference or a pointer to a [`HeadDirectory`].
 pub struct DriveHeads<P> {
     directory: P,
 }
@@ -253,7 +316,7 @@ pub struct DriveHeads<P> {
 impl<P> DriveHeads<P>
 where
     P: std::ops::Deref + Send + Sync,
-    P::Target: DriveDirectory,
+    P::Target: HeadDirectory,
 {
     /// The Heads `directory` keeps.
     pub fn new(directory: P) -> Self {
@@ -264,7 +327,7 @@ where
 impl<P> HeadStore for DriveHeads<P>
 where
     P: std::ops::Deref + Send + Sync,
-    P::Target: DriveDirectory,
+    P::Target: HeadDirectory,
 {
     fn move_head(
         &self,
@@ -278,6 +341,7 @@ where
                 Some(CoordinatorError::HeadMoved { current }) => {
                     slashfs_core::Error::HeadMoved { current: *current }
                 }
+                Some(CoordinatorError::ReadOnly(_)) => slashfs_core::Error::ReadOnly,
                 _ => slashfs_core::Error::Coordinator(e.into()),
             })
     }
@@ -311,7 +375,7 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// One of the user's Drives, unwrapped.
+/// One of the user's Drives, or an Agent's, unwrapped.
 #[derive(Debug, Clone)]
 pub struct NamedDrive {
     /// The Drive's name.
@@ -320,6 +384,13 @@ pub struct NamedDrive {
     pub drive: Drive,
     /// Its Head, or `None` before its first Commit.
     pub head: Option<Head>,
+    /// The Workspace it belongs to.
+    pub workspace_id: String,
+    /// The Drive Key Generation its key is.
+    pub generation: u32,
+    /// What the caller may do with it: a Member always reads and writes, and a read-only
+    /// Agent's mount is read-only.
+    pub access: DriveAccess,
 }
 
 /// Why making or recovering a Drive failed, for a front end to tell apart. The CLI shows
@@ -476,6 +547,9 @@ impl Unlocked {
                         key: unwrapped.key,
                     },
                     head: record.head,
+                    workspace_id: record.workspace_id,
+                    generation: record.generation,
+                    access: DriveAccess::ReadWrite,
                 }),
                 None => unopened += 1,
             }
@@ -609,6 +683,9 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
         name: name.to_string(),
         drive,
         head: None,
+        workspace_id: workspace.id.clone(),
+        generation: workspace.generation,
+        access: DriveAccess::ReadWrite,
     })
 }
 
@@ -717,17 +794,30 @@ pub struct DriveList {
 ///
 /// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
+    Ok(list_for_account(directory, keys)?.1)
+}
+
+/// [`list`], with the Clerk user ID of the account the Drives were listed for.
+pub(crate) fn list_for_account(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+) -> Result<(String, DriveList)> {
     let listing = directory.list()?;
-    let Some(master) = keys.load(&listing.user_id)? else {
-        return Ok(DriveList {
-            drives: Vec::new(),
-            unopened: listing.drives.len(),
-        });
+    let user_id = listing.user_id.clone();
+    let Some(master) = keys.load(&user_id)? else {
+        let unopened = listing.drives.len();
+        return Ok((
+            user_id,
+            DriveList {
+                drives: Vec::new(),
+                unopened,
+            },
+        ));
     };
     let Unlocked {
         drives, unopened, ..
     } = Unlocked::new(&master, listing);
-    Ok(DriveList { drives, unopened })
+    Ok((user_id, DriveList { drives, unopened }))
 }
 
 /// The account's Drives that this Mac's Master Key opens.

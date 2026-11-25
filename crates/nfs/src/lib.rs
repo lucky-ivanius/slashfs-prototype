@@ -4,7 +4,8 @@
 //! [`DriveFs`] answers NFS calls from a [`DriveView`]. Reads, writes, new files and
 //! folders, size changes, renames and removals all go to the view. A WRITE is answered
 //! as `FILE_SYNC` as soon as its bytes are sealed in RAM (ADR-0005); the Drive's
-//! Committer carries them to 0G a few seconds later. [`mount`] holds the `mount_nfs` and
+//! Committer carries them to 0G a few seconds later. A read-only view, a read-only
+//! Agent's, has every change answered `NFS3ERR_ROFS`, which apps see as `EROFS`. [`mount`] holds the `mount_nfs` and
 //! `umount` side.
 //!
 //! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
@@ -146,6 +147,7 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
         Error::InvalidName(_) | Error::InvalidMove => nfsstat3::NFS3ERR_INVAL,
         Error::NameTooLong => nfsstat3::NFS3ERR_NAMETOOLONG,
         Error::TooLarge => nfsstat3::NFS3ERR_FBIG,
+        Error::ReadOnly => nfsstat3::NFS3ERR_ROFS,
         Error::Timeout => {
             tracing::warn!(op, "0G did not answer in time; replying EIO");
             nfsstat3::NFS3ERR_IO
@@ -229,7 +231,13 @@ fn without_attached_appledouble(
 #[async_trait]
 impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     fn capabilities(&self) -> VFSCapabilities {
-        VFSCapabilities::ReadWrite
+        // A read-only Agent's Drive: the server answers every change `NFS3ERR_ROFS`, which
+        // apps see as `EROFS` (ADR-0018).
+        if self.view.is_read_only() {
+            VFSCapabilities::ReadOnly
+        } else {
+            VFSCapabilities::ReadWrite
+        }
     }
 
     fn root_dir(&self) -> fileid3 {

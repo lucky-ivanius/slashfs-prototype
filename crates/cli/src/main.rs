@@ -18,6 +18,9 @@
 //!   `slashfs unmount [mountpoint]` unmounts it, and waits until nothing is Pending.
 //! - `slashfs status` shows each mounted Drive's Pending bytes and its last Commit.
 //!
+//! With `SLASHFS_AGENT_TOKEN` set to an Agent token, `mount` signs in as that Agent, with no
+//! Keychain and no `login`, and mounts only the Agent's Drives (ADR-0018).
+//!
 //! Drives are named: the Head comes from the Coordinator and the keys from the Keychain
 //! (ADR-0009). Drive *content* never touches local disk (SPEC §1): a seeded folder is only
 //! ever read, `cat` output goes to stdout, and a mount keeps what is saved in RAM.
@@ -145,7 +148,10 @@ enum Command {
     ///
     /// Several Macs may write to one Drive at once. Changes to different files all land;
     /// when two Macs change the same file, the later Commit wins. Changes made on another
-    /// Mac show here after a remount.
+    /// Mac show here within seconds.
+    ///
+    /// With SLASHFS_AGENT_TOKEN set, it signs in as that Agent instead of with `slashfs
+    /// login`, and mounts one of the Agent's Drives, read-only if the Agent is.
     Mount {
         /// The Drive's name.
         drive: String,
@@ -388,6 +394,7 @@ mod tests {
 
     use slashfs_core::storage::fake::FakeStorage;
 
+    use slashfs_client::drives::HeadDirectory;
     use slashfs_client::testing::{FakeDirectory, MemorySecrets};
 
     use super::*;
@@ -495,6 +502,27 @@ mod tests {
             self.inner.create(drive)
         }
 
+        fn agents(
+            &self,
+            workspace_id: &str,
+        ) -> anyhow::Result<Vec<slashfs_core::coordinator::AgentRecord>> {
+            self.inner.agents(workspace_id)
+        }
+
+        fn create_agent(
+            &self,
+            workspace_id: &str,
+            agent: &slashfs_core::coordinator::NewAgent,
+        ) -> anyhow::Result<slashfs_core::coordinator::CreatedAgent> {
+            self.inner.create_agent(workspace_id, agent)
+        }
+
+        fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> anyhow::Result<()> {
+            self.inner.remove_agent(workspace_id, agent_id)
+        }
+    }
+
+    impl HeadDirectory for RacedDirectory<'_> {
         fn head(&self, drive_id: &[u8; 32]) -> anyhow::Result<Option<Head>> {
             self.inner.head(drive_id)
         }

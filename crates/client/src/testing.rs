@@ -8,17 +8,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
-    AccountRecord, CoordinatorError, DriveRecord, NewDrive, WorkspaceRecord,
+    AccountRecord, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError, CreatedAgent,
+    DriveAccess, DriveRecord, NewAgent, NewDrive, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
 
+use crate::agents::AgentDirectory;
 use crate::devices::DeviceId;
-use crate::drives::{DriveDirectory, Listing, LiveConnection};
+use crate::drives::{DriveDirectory, HeadDirectory, Listing, LiveConnection};
 use crate::keys::MasterKeys;
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
 use crate::mount::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
@@ -90,9 +92,10 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// One account's public key, personal Workspace and Drives, kept the way the Coordinator
-/// keeps them. Its Live Sync pushes every Head move to each connection on the Drive, as the
-/// Drive's Durable Object does, and can be cut off.
+/// One account's public key, personal Workspace, Drives and Agents, kept the way the
+/// Coordinator keeps them. Its Live Sync pushes every Head move to each connection on the
+/// Drive, as the Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent)
+/// reaches it as one of its Agents.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -105,8 +108,18 @@ pub struct FakeDirectory {
     /// moves push it, so they hear everything in the order it happened.
     drives: Arc<Mutex<Vec<DriveRecord>>>,
     live: Arc<FakeLiveSync>,
+    /// The account's Agents, shared with their [`FakeAgentDirectory`]s.
+    agents: Arc<Mutex<Vec<FakeAgent>>>,
     /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
+}
+
+/// One Agent as the fake keeps it: its record, its API key and its grants.
+#[derive(Debug, Clone)]
+struct FakeAgent {
+    record: AgentRecord,
+    api_key: String,
+    grants: Vec<AgentGrant>,
 }
 
 /// The open Live Sync connections, and whether Live Sync is cut off.
@@ -156,8 +169,31 @@ impl FakeDirectory {
             workspaces: Mutex::default(),
             drives: Arc::default(),
             live: Arc::default(),
+            agents: Arc::default(),
             failing_creates: Mutex::new(0),
         }
+    }
+
+    /// The Coordinator as the Agent whose API key is `api_key` reaches it. It refuses every
+    /// call once the Agent is removed, as the Coordinator does.
+    #[must_use]
+    pub fn as_agent(&self, api_key: &str) -> FakeAgentDirectory {
+        FakeAgentDirectory {
+            api_key: api_key.to_string(),
+            drives: Arc::clone(&self.drives),
+            live: Arc::clone(&self.live),
+            agents: Arc::clone(&self.agents),
+        }
+    }
+
+    /// The grants of the account's Agents, by Agent ID, as the Drives' Durable Objects keep
+    /// them.
+    #[must_use]
+    pub fn agent_grants(&self) -> Vec<([u8; 16], Vec<AgentGrant>)> {
+        lock(&self.agents)
+            .iter()
+            .map(|a| (a.record.agent_id, a.grants.clone()))
+            .collect()
     }
 
     /// Every Drive the account has, as the Coordinator keeps it.
@@ -310,6 +346,72 @@ impl DriveDirectory for FakeDirectory {
         Ok(())
     }
 
+    fn agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>> {
+        if workspace_id != self.user_id {
+            bail!("you have no Workspace with ID {workspace_id}");
+        }
+        Ok(lock(&self.agents)
+            .iter()
+            .map(|a| a.record.clone())
+            .collect())
+    }
+
+    fn create_agent(&self, workspace_id: &str, agent: &NewAgent) -> Result<CreatedAgent> {
+        if workspace_id != self.user_id || !self.workspaces().iter().any(|w| w.personal) {
+            bail!("you have no Workspace with ID {workspace_id}");
+        }
+        let drives = self.drives();
+        for grant in &agent.drives {
+            match drives.iter().find(|d| d.drive_id == grant.drive_id) {
+                Some(d) if d.workspace_id == workspace_id && d.generation == grant.generation => {}
+                Some(d) if d.workspace_id == workspace_id => {
+                    bail!("a Drive Key was sealed for another Drive Key Generation")
+                }
+                _ => return Err(CoordinatorError::DriveNotFound("no such Drive".into()).into()),
+            }
+        }
+        let mut agents = lock(&self.agents);
+        let n = agents.len() + 1;
+        let mut agent_id = [0u8; 16];
+        agent_id[8..].copy_from_slice(&(n as u64).to_be_bytes());
+        let record = AgentRecord {
+            agent_id,
+            workspace_id: workspace_id.to_string(),
+            name: agent.name.clone(),
+            public_key: agent.public_key,
+            drives: agent
+                .drives
+                .iter()
+                .map(|g| (g.drive_id, g.access))
+                .collect(),
+            created_at: SystemTime::now(),
+            last_connected_at: None,
+        };
+        let api_key = format!("ak_fake_{n}");
+        agents.push(FakeAgent {
+            record: record.clone(),
+            api_key: api_key.clone(),
+            grants: agent.drives.clone(),
+        });
+        Ok(CreatedAgent {
+            agent: record,
+            api_key,
+        })
+    }
+
+    fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()> {
+        let mut agents = lock(&self.agents);
+        let before = agents.len();
+        agents
+            .retain(|a| !(a.record.workspace_id == workspace_id && a.record.agent_id == *agent_id));
+        if agents.len() == before {
+            return Err(CoordinatorError::AgentNotFound("no such Agent".into()).into());
+        }
+        Ok(())
+    }
+}
+
+impl HeadDirectory for FakeDirectory {
     fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
         Ok(self
             .drives()
@@ -320,45 +422,138 @@ impl DriveDirectory for FakeDirectory {
     }
 
     fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        let mut drives = lock(&self.drives);
-        let drive = drives
-            .iter_mut()
-            .find(|d| d.drive_id == *drive_id)
-            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
-        if drive.head != expected {
-            return Err(CoordinatorError::HeadMoved {
-                current: drive.head,
-            }
-            .into());
-        }
-        drive.head = Some(head);
-        self.live.push(drive_id, head);
-        Ok(())
+        swap_head(&self.drives, &self.live, drive_id, expected, head)
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
-        if self.live.cut.load(Ordering::SeqCst) {
-            bail!("the Coordinator is unreachable");
-        }
-        let drives = lock(&self.drives);
-        let head = current_head(&drives, drive_id)?;
-        let (tx, rx) = mpsc::channel();
-        let id = self.live.next_id.fetch_add(1, Ordering::SeqCst);
-        // Said first, under the same lock as every move, as the Durable Object does.
-        let _ = tx.send(Heard::Current(head));
-        lock(&self.live.connections).push(Listener {
-            id,
-            drive_id: *drive_id,
-            tx,
-        });
-        Ok(Box::new(FakeLive {
-            id,
-            drive_id: *drive_id,
-            rx,
-            drives: Arc::clone(&self.drives),
-            live: Arc::clone(&self.live),
-        }))
+        connect_live_sync(&self.drives, &self.live, drive_id)
     }
+}
+
+/// The Coordinator as one Agent of a [`FakeDirectory`]'s account reaches it: only the Drives
+/// it was made for, with their keys sealed to it, and their Heads, which it moves only if it
+/// is read-write. Every call is refused once the Agent is removed.
+#[derive(Debug)]
+pub struct FakeAgentDirectory {
+    api_key: String,
+    drives: Arc<Mutex<Vec<DriveRecord>>>,
+    live: Arc<FakeLiveSync>,
+    agents: Arc<Mutex<Vec<FakeAgent>>>,
+}
+
+impl FakeAgentDirectory {
+    /// The Agent's grant on `drive_id`, recording that it connected.
+    fn grant(&self, drive_id: &[u8; 32]) -> Result<AgentGrant> {
+        self.signed_in()?
+            .into_iter()
+            .find(|g| g.drive_id == *drive_id)
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
+    }
+
+    /// The Agent's grants, if its API key still signs it in, recording that it connected.
+    fn signed_in(&self) -> Result<Vec<AgentGrant>> {
+        let mut agents = lock(&self.agents);
+        let agent = agents
+            .iter_mut()
+            .find(|a| a.api_key == self.api_key)
+            .ok_or_else(|| CoordinatorError::NotSignedIn("the Agent token is not valid".into()))?;
+        agent.record.last_connected_at = Some(SystemTime::now());
+        Ok(agent.grants.clone())
+    }
+}
+
+impl AgentDirectory for FakeAgentDirectory {
+    fn drives(&self) -> Result<Vec<AgentDriveRecord>> {
+        let grants = self.signed_in()?;
+        let drives = lock(&self.drives);
+        Ok(grants
+            .into_iter()
+            .filter_map(|grant| {
+                let drive = drives.iter().find(|d| d.drive_id == grant.drive_id)?;
+                Some(AgentDriveRecord {
+                    workspace_id: drive.workspace_id.clone(),
+                    drive_id: grant.drive_id,
+                    access: grant.access,
+                    generation: grant.generation,
+                    sealed_key: grant.sealed_key,
+                    head: drive.head,
+                })
+            })
+            .collect())
+    }
+}
+
+impl HeadDirectory for FakeAgentDirectory {
+    fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
+        self.grant(drive_id)?;
+        current_head(&lock(&self.drives), drive_id)
+    }
+
+    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
+        if self.grant(drive_id)?.access != DriveAccess::ReadWrite {
+            return Err(CoordinatorError::ReadOnly("this Agent may only read".into()).into());
+        }
+        swap_head(&self.drives, &self.live, drive_id, expected, head)
+    }
+
+    fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
+        self.grant(drive_id)?;
+        connect_live_sync(&self.drives, &self.live, drive_id)
+    }
+}
+
+/// Moves Drive `drive_id`'s Head from `expected` to `head` among `drives`, and pushes the
+/// move over Live Sync, as the Drive's Durable Object does.
+fn swap_head(
+    drives: &Mutex<Vec<DriveRecord>>,
+    live: &FakeLiveSync,
+    drive_id: &[u8; 32],
+    expected: Option<Head>,
+    head: Head,
+) -> Result<()> {
+    let mut drives = lock(drives);
+    let drive = drives
+        .iter_mut()
+        .find(|d| d.drive_id == *drive_id)
+        .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
+    if drive.head != expected {
+        return Err(CoordinatorError::HeadMoved {
+            current: drive.head,
+        }
+        .into());
+    }
+    drive.head = Some(head);
+    live.push(drive_id, head);
+    Ok(())
+}
+
+/// Opens a Live Sync connection on Drive `drive_id`, which first hears the Head now.
+fn connect_live_sync(
+    drives: &Arc<Mutex<Vec<DriveRecord>>>,
+    live: &Arc<FakeLiveSync>,
+    drive_id: &[u8; 32],
+) -> Result<Box<dyn LiveConnection>> {
+    if live.cut.load(Ordering::SeqCst) {
+        bail!("the Coordinator is unreachable");
+    }
+    let records = lock(drives);
+    let head = current_head(&records, drive_id)?;
+    let (tx, rx) = mpsc::channel();
+    let id = live.next_id.fetch_add(1, Ordering::SeqCst);
+    // Said first, under the same lock as every move, as the Durable Object does.
+    let _ = tx.send(Heard::Current(head));
+    lock(&live.connections).push(Listener {
+        id,
+        drive_id: *drive_id,
+        tx,
+    });
+    Ok(Box::new(FakeLive {
+        id,
+        drive_id: *drive_id,
+        rx,
+        drives: Arc::clone(drives),
+        live: Arc::clone(live),
+    }))
 }
 
 /// The Head of Drive `drive_id` among `drives`.

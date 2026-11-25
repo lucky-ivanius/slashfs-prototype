@@ -1010,3 +1010,40 @@ fn the_pending_cap_is_an_eighth_of_ram_between_256_mib_and_1_gib() {
     );
     assert_eq!(pending_cap(64 * GIB), GIB, "a big Mac gets the ceiling");
 }
+
+#[test]
+fn a_read_only_view_refuses_every_change_and_still_reads() {
+    let m = mount_new(quick());
+    let docs = m.view.mkdir(ROOT, "docs").unwrap().id;
+    m.save(docs, "a.txt", b"agent, read this");
+    assert!(m.view.wait_until_committed(Duration::from_secs(10)));
+    m.committer.stop();
+    let view = DriveView::new(
+        Arc::clone(&m.store),
+        &m.drive,
+        m.heads.get(),
+        ReaderConfig::default(),
+    )
+    .read_only();
+    let docs = view.lookup(ROOT, "docs").unwrap();
+    let file = view.lookup(docs, "a.txt").unwrap();
+
+    let refused = [
+        view.write(file, 0, b"x").map(drop),
+        view.set_attr(file, Some(0), None).map(drop),
+        view.create_file(docs, "b.txt", false).map(drop),
+        view.mkdir(ROOT, "more").map(drop),
+        view.remove(docs, "a.txt"),
+        view.rename(docs, "a.txt", ROOT, "moved.txt"),
+    ];
+
+    for result in refused {
+        assert!(matches!(result, Err(Error::ReadOnly)), "{result:?}");
+    }
+    assert!(view.is_read_only());
+    assert_eq!(
+        view.read(file, 0, 4096).unwrap(),
+        (b"agent, read this".to_vec(), true)
+    );
+    assert!(!view.status().pending, "nothing became Pending");
+}

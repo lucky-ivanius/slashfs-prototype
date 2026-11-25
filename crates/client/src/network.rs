@@ -17,6 +17,7 @@ use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
 
 use std::sync::Arc;
 
+use crate::agents::AgentToken;
 use crate::secrets::SecretStore;
 use crate::sign_in::{self, ClerkApp};
 
@@ -108,6 +109,8 @@ pub enum Access {
     /// Each Commit takes the session's token afresh, so a mount keeps committing after its
     /// first token expires.
     Write(Arc<dyn SecretStore>),
+    /// Commits as an Agent, signed in with its token's API key, which doesn't expire.
+    Agent(AgentToken),
 }
 
 impl std::fmt::Debug for Access {
@@ -115,6 +118,7 @@ impl std::fmt::Debug for Access {
         f.write_str(match self {
             Self::Read => "Read",
             Self::Write(_) => "Write",
+            Self::Agent(_) => "Agent",
         })
     }
 }
@@ -141,6 +145,13 @@ pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
             Some(CoordinatorClient::with_token(
                 &services.coordinator_url,
                 Arc::new(token),
+            ))
+        }
+        Access::Agent(token) => {
+            let services = Services::for_network(network)?;
+            Some(CoordinatorClient::new(
+                &services.coordinator_url,
+                token.api_key().to_string(),
             ))
         }
     };

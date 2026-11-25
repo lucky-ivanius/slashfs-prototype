@@ -32,6 +32,10 @@ pub struct DriveStatus {
     pub drive: String,
     /// Whether the Drive is mounted.
     pub state: MountState,
+    /// Whether it is mounted read-only, because the Agent mounting it is read-only. Every
+    /// change to it fails with `EROFS`.
+    #[serde(default)]
+    pub read_only: bool,
     /// The Pending bytes of file content: what is not yet uploaded.
     pub pending_bytes: u64,
     /// Whether anything at all is Pending, file content or not.
