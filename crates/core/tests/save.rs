@@ -79,13 +79,25 @@ impl Heads {
 }
 
 impl HeadStore for Heads {
-    fn move_head(&self, _drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
+    fn move_head(
+        &self,
+        _drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        _generation: u32,
+    ) -> Result<()> {
         let mut current = self.head.lock().unwrap();
         if *current != expected {
             return Err(Error::HeadMoved { current: *current });
         }
         *current = Some(head);
         Ok(())
+    }
+
+    fn newest_keys(&self, _drive_id: &[u8; 32]) -> Result<slashfs_core::crypto::DriveKeys> {
+        Err(Error::Internal(
+            "this Drive never gets a new Drive Key Generation",
+        ))
     }
 }
 

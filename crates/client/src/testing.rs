@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError, CreatedAgent,
-    DriveAccess, DriveRecord, NewAgent, NewDrive, WorkspaceRecord,
+    DriveAccess, DriveAgent, DriveRecord, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
@@ -21,6 +21,7 @@ use slashfs_core::{Head, Storage};
 use crate::agents::AgentDirectory;
 use crate::devices::DeviceId;
 use crate::drives::{DriveDirectory, HeadDirectory, Listing, LiveConnection};
+use crate::generations::SealedKeys;
 use crate::keys::MasterKeys;
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
 use crate::mount::{MountAdapter, MountedAt, MountedDrive, ServedMount, Serving};
@@ -95,7 +96,8 @@ impl SecretStore for MemorySecrets {
 /// One account's public key, personal Workspace, Drives and Agents, kept the way the
 /// Coordinator keeps them. Its Live Sync pushes every Head move to each connection on the
 /// Drive, as the Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent)
-/// reaches it as one of its Agents.
+/// reaches it as one of its Agents. Removing an Agent marks its Drives as needing a new
+/// Drive Key Generation, and Live Sync says so (ADR-0017).
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -141,12 +143,25 @@ struct Listener {
 impl FakeLiveSync {
     /// Tells every connection on Drive `drive_id` that its Head moved.
     fn push(&self, drive_id: &[u8; 32], head: Head) {
+        self.say(drive_id, Heard::Moved(head));
+    }
+
+    /// Tells every connection on Drive `drive_id` `heard`.
+    fn say(&self, drive_id: &[u8; 32], heard: Heard) {
         for listener in lock(&self.connections).iter() {
             if listener.drive_id == *drive_id {
                 // A connection whose mount went has nobody to tell.
-                let _ = listener.tx.send(Heard::Moved(head));
+                let _ = listener.tx.send(heard);
             }
         }
+    }
+}
+
+/// What Live Sync says of `drive`'s Drive Key Generation.
+fn generation_heard(drive: &DriveRecord) -> Heard {
+    Heard::Generation {
+        generation: drive.generation,
+        needed: drive.needs_generation,
     }
 }
 
@@ -196,10 +211,36 @@ impl FakeDirectory {
             .collect()
     }
 
-    /// Every Drive the account has, as the Coordinator keeps it.
+    /// Every Drive the account has, as the Coordinator keeps it, each with the Agents a new
+    /// generation is to be sealed to while it needs one.
     #[must_use]
     pub fn drives(&self) -> Vec<DriveRecord> {
-        lock(&self.drives).clone()
+        let agents = lock(&self.agents);
+        lock(&self.drives)
+            .iter()
+            .map(|drive| {
+                let mut drive = drive.clone();
+                if drive.needs_generation {
+                    drive.agents = agents
+                        .iter()
+                        .filter(|a| a.grants.iter().any(|g| g.drive_id == drive.drive_id))
+                        .map(|a| DriveAgent {
+                            agent_id: a.record.agent_id,
+                            public_key: a.record.public_key,
+                        })
+                        .collect();
+                }
+                drive
+            })
+            .collect()
+    }
+
+    /// The Drive `drive_id`, as [`drives`](Self::drives) lists it.
+    fn drive(&self, drive_id: &[u8; 32]) -> Result<DriveRecord> {
+        self.drives()
+            .into_iter()
+            .find(|d| d.drive_id == *drive_id)
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
     }
 
     /// The account's public key, once a Mac has stored it.
@@ -341,6 +382,9 @@ impl DriveDirectory for FakeDirectory {
             drive_id: drive.drive_id,
             generation: drive.generation,
             wrapped_key: drive.wrapped_key.clone(),
+            previous_keys: Vec::new(),
+            needs_generation: false,
+            agents: Vec::new(),
             head: None,
         });
         Ok(())
@@ -401,11 +445,23 @@ impl DriveDirectory for FakeDirectory {
 
     fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()> {
         let mut agents = lock(&self.agents);
-        let before = agents.len();
-        agents
-            .retain(|a| !(a.record.workspace_id == workspace_id && a.record.agent_id == *agent_id));
-        if agents.len() == before {
+        let Some(i) = agents
+            .iter()
+            .position(|a| a.record.workspace_id == workspace_id && a.record.agent_id == *agent_id)
+        else {
             return Err(CoordinatorError::AgentNotFound("no such Agent".into()).into());
+        };
+        let removed = agents.remove(i);
+        drop(agents);
+        // Each of its Drives needs a new generation, and every mount of it hears so.
+        let mut drives = lock(&self.drives);
+        for grant in &removed.grants {
+            if let Some(drive) = drives.iter_mut().find(|d| d.drive_id == grant.drive_id)
+                && !drive.needs_generation
+            {
+                drive.needs_generation = true;
+                self.live.say(&drive.drive_id, generation_heard(drive));
+            }
         }
         Ok(())
     }
@@ -421,8 +477,67 @@ impl HeadDirectory for FakeDirectory {
             .head)
     }
 
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        swap_head(&self.drives, &self.live, drive_id, expected, head)
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()> {
+        swap_head(
+            &self.drives,
+            &self.live,
+            drive_id,
+            expected,
+            head,
+            generation,
+        )
+    }
+
+    fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys> {
+        Ok(SealedKeys::from(&self.drive(drive_id)?))
+    }
+
+    fn add_generation(&self, drive_id: &[u8; 32], next: &NewGeneration) -> Result<()> {
+        // The Drive's lock is held throughout, as the Durable Object runs one call at a time.
+        let mut agents = lock(&self.agents);
+        let mut drives = lock(&self.drives);
+        let drive = drives
+            .iter_mut()
+            .find(|d| d.drive_id == *drive_id)
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
+        if !drive.needs_generation || next.generation != drive.generation + 1 {
+            return Err(CoordinatorError::OldGeneration("another app made it".into()).into());
+        }
+        let mut granted: Vec<[u8; 16]> = agents
+            .iter()
+            .filter(|a| a.grants.iter().any(|g| g.drive_id == *drive_id))
+            .map(|a| a.record.agent_id)
+            .collect();
+        let mut sealed_to: Vec<[u8; 16]> = next.agents.iter().map(|a| a.agent_id).collect();
+        granted.sort_unstable();
+        sealed_to.sort_unstable();
+        if granted != sealed_to {
+            return Err(CoordinatorError::AgentsChanged("the Agents changed".into()).into());
+        }
+        for agent in agents.iter_mut() {
+            let sealed = next
+                .agents
+                .iter()
+                .find(|a| a.agent_id == agent.record.agent_id);
+            for grant in agent.grants.iter_mut().filter(|g| g.drive_id == *drive_id) {
+                if let Some(sealed) = sealed {
+                    grant.generation = next.generation;
+                    grant.sealed_key.clone_from(&sealed.sealed_key);
+                }
+            }
+        }
+        drive.generation = next.generation;
+        drive.wrapped_key.clone_from(&next.wrapped_key);
+        drive.previous_keys.push(next.previous_key.clone());
+        drive.needs_generation = false;
+        self.live.say(drive_id, generation_heard(drive));
+        Ok(())
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
@@ -476,6 +591,7 @@ impl AgentDirectory for FakeAgentDirectory {
                     access: grant.access,
                     generation: grant.generation,
                     sealed_key: grant.sealed_key,
+                    previous_keys: drive.previous_keys.clone(),
                     head: drive.head,
                 })
             })
@@ -489,11 +605,37 @@ impl HeadDirectory for FakeAgentDirectory {
         current_head(&lock(&self.drives), drive_id)
     }
 
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()> {
         if self.grant(drive_id)?.access != DriveAccess::ReadWrite {
             return Err(CoordinatorError::ReadOnly("this Agent may only read".into()).into());
         }
-        swap_head(&self.drives, &self.live, drive_id, expected, head)
+        swap_head(
+            &self.drives,
+            &self.live,
+            drive_id,
+            expected,
+            head,
+            generation,
+        )
+    }
+
+    fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys> {
+        self.grant(drive_id)?;
+        self.drives()?
+            .iter()
+            .find(|d| d.drive_id == *drive_id)
+            .map(SealedKeys::from)
+            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
+    }
+
+    fn add_generation(&self, _drive_id: &[u8; 32], _generation: &NewGeneration) -> Result<()> {
+        bail!("an Agent can't make a Drive Key Generation")
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
@@ -510,12 +652,18 @@ fn swap_head(
     drive_id: &[u8; 32],
     expected: Option<Head>,
     head: Head,
+    generation: u32,
 ) -> Result<()> {
     let mut drives = lock(drives);
     let drive = drives
         .iter_mut()
         .find(|d| d.drive_id == *drive_id)
         .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?;
+    if generation != drive.generation {
+        return Err(
+            CoordinatorError::OldGeneration("the Drive has a newer generation".into()).into(),
+        );
+    }
     if drive.head != expected {
         return Err(CoordinatorError::HeadMoved {
             current: drive.head,
@@ -542,6 +690,9 @@ fn connect_live_sync(
     let id = live.next_id.fetch_add(1, Ordering::SeqCst);
     // Said first, under the same lock as every move, as the Durable Object does.
     let _ = tx.send(Heard::Current(head));
+    if let Some(drive) = records.iter().find(|d| d.drive_id == *drive_id) {
+        let _ = tx.send(generation_heard(drive));
+    }
     lock(&live.connections).push(Listener {
         id,
         drive_id: *drive_id,

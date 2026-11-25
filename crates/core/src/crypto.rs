@@ -1,11 +1,19 @@
 //! Keys, Chunk IDs and authenticated encryption (ADR-0002, SPEC §5.1).
 //!
-//! A Drive has one 256-bit [`DriveKey`]. Three purpose-specific subkeys are derived
-//! from it with HKDF-SHA256, one per purpose (SPEC §5.1):
+//! A Drive has one 256-bit [`DriveKey`] per Drive Key Generation. Three purpose-specific
+//! subkeys are derived from it with HKDF-SHA256, one per purpose (SPEC §5.1):
 //!
 //! - the Chunk ID key, which keys the BLAKE3 hash that names a Chunk;
 //! - the Chunk encryption key, which seals Chunk plaintext;
 //! - the Manifest encryption key, which seals Manifest node plaintext.
+//!
+//! Removing an Agent or a Member starts a new generation (ADR-0017). [`DriveKeys`] holds a
+//! Drive's generations: each Drive Key from the second on holds the previous one, encrypted
+//! under it, so the newest opens all of them. New Chunks and Manifest nodes are sealed with
+//! the newest generation, and each is opened with the generation that sealed it. Nothing
+//! on 0G says which one that is, so a [`Cipher`] tries the newest first and then each older
+//! one; the authentication tag tells a wrong key at once. The Chunk ID key comes from the
+//! first generation and never changes, so deduplication works across generations.
 //!
 //! Chunk IDs are keyed BLAKE3 of the plaintext, so the same bytes always get the same
 //! ID within a Drive and dedup within the Drive works (ADR-0002). Encryption is
@@ -47,6 +55,10 @@ pub const CHUNK_ID_LEN: usize = 32;
 const INFO_CHUNK_ID: &[u8] = b"slashfs/v1/chunk-id";
 const INFO_CHUNK_ENC: &[u8] = b"slashfs/v1/chunk-encryption";
 const INFO_MANIFEST_ENC: &[u8] = b"slashfs/v1/manifest-encryption";
+
+/// HKDF `info` for the key, derived from a Drive Key, that encrypts the previous
+/// generation's Drive Key (ADR-0017).
+const INFO_PREVIOUS_DRIVE_KEY: &[u8] = b"slashfs/v1/previous-drive-key";
 
 /// HKDF `info` for the key, derived from a Workspace Key, that wraps Drive Keys.
 const INFO_DRIVE_KEY_WRAP: &[u8] = b"slashfs/v1/drive-key-wrap";
@@ -293,15 +305,156 @@ impl DriveKey {
         derive(&self.0, info)
     }
 
-    /// Derives the cipher suite (Chunk IDs + encryption) for this Drive.
+    /// Derives the cipher suite (Chunk IDs + encryption) of a Drive that has only this key,
+    /// at its first generation.
+    #[must_use]
+    pub fn cipher(&self) -> Cipher {
+        DriveKeys::first(self.clone()).cipher()
+    }
+
+    /// The key that encrypts the previous generation's Drive Key under this one.
+    fn previous_key_key(&self) -> Key {
+        Key::clone_from_slice(&self.derive(INFO_PREVIOUS_DRIVE_KEY))
+    }
+}
+
+impl std::fmt::Debug for DriveKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DriveKey(..)")
+    }
+}
+
+/// Every Drive Key Generation of one Drive, from the first to the newest (ADR-0017).
+///
+/// The Coordinator keeps the newest Drive Key wrapped or sealed for each caller, and, for
+/// each generation from the second on, the previous Drive Key encrypted under that
+/// generation's: its *previous key*. [`open`](Self::open) unrolls them from the newest.
+/// Each previous key is bound to its Drive and its generation, so the Coordinator can't
+/// pass one Drive's chain off as another's or reorder it. `Debug` output leaves the keys
+/// out.
+#[derive(Clone)]
+pub struct DriveKeys {
+    /// Generation 1 first, the newest last. Never empty.
+    keys: Vec<DriveKey>,
+}
+
+impl DriveKeys {
+    /// A Drive's keys at its first generation, with only `key`.
+    #[must_use]
+    pub fn first(key: DriveKey) -> Self {
+        Self { keys: vec![key] }
+    }
+
+    /// A Drive's keys at `generation`, from its newest Drive Key and every previous key, in
+    /// generation order: `previous_keys[0]` is the one generation 2 holds, and the last the
+    /// one `generation` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decrypt`] if `generation` is 0, the chain doesn't have
+    /// `generation - 1` previous keys, or one of them doesn't open with the generation that
+    /// holds it, for this Drive.
+    pub fn open(
+        drive_id: &[u8; 32],
+        generation: u32,
+        newest: DriveKey,
+        previous_keys: &[Vec<u8>],
+    ) -> Result<Self> {
+        let expected = usize::try_from(generation.checked_sub(1).ok_or(Error::Decrypt)?)
+            .map_err(|_| Error::Decrypt)?;
+        if previous_keys.len() != expected {
+            return Err(Error::Decrypt);
+        }
+        let mut keys = Vec::with_capacity(previous_keys.len() + 1);
+        keys.push(newest);
+        for (held_by, sealed) in (2..=generation).rev().zip(previous_keys.iter().rev()) {
+            let holder = keys.last().expect("starts with the newest");
+            let plain = open_bound(
+                &holder.previous_key_key(),
+                &previous_key_binding(drive_id, held_by),
+                sealed,
+            )?;
+            keys.push(DriveKey(plain.try_into().map_err(|_| Error::Decrypt)?));
+        }
+        keys.reverse();
+        Ok(Self { keys })
+    }
+
+    /// The next generation: a fresh random Drive Key that holds the newest one. Returns the
+    /// keys at that generation and its previous key, for the Coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encrypt`] if the Drive already has `u32::MAX` generations or the
+    /// AEAD backend rejects the input.
+    pub fn next(&self, drive_id: &[u8; 32]) -> Result<(Self, Vec<u8>)> {
+        let generation = self.generation().checked_add(1).ok_or(Error::Encrypt)?;
+        let key = DriveKey::generate();
+        let previous_key = seal_bound(
+            &key.previous_key_key(),
+            &previous_key_binding(drive_id, generation),
+            &self.newest().0,
+        )?;
+        let mut keys = self.keys.clone();
+        keys.push(key);
+        Ok((Self { keys }, previous_key))
+    }
+
+    /// The newest generation, from 1.
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        u32::try_from(self.keys.len()).expect("a Drive has at most u32::MAX generations")
+    }
+
+    /// The newest generation's Drive Key, which is what the Coordinator keeps wrapped or
+    /// sealed.
+    #[must_use]
+    pub fn newest(&self) -> &DriveKey {
+        self.keys.last().expect("never empty")
+    }
+
+    /// The Drive Key of the first generation.
+    #[must_use]
+    pub fn oldest(&self) -> &DriveKey {
+        &self.keys[0]
+    }
+
+    /// Derives the cipher suite: Chunk IDs from the first generation, sealing with the
+    /// newest, and opening with whichever generation sealed an item.
     #[must_use]
     pub fn cipher(&self) -> Cipher {
         Cipher {
-            chunk_id_key: self.derive(INFO_CHUNK_ID),
-            chunk_key: Key::clone_from_slice(&self.derive(INFO_CHUNK_ENC)),
-            manifest_key: Key::clone_from_slice(&self.derive(INFO_MANIFEST_ENC)),
+            chunk_id_key: self.oldest().derive(INFO_CHUNK_ID),
+            generations: (1..=self.generation())
+                .zip(&self.keys)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|(generation, key)| GenerationKeys {
+                    generation,
+                    chunk_key: Key::clone_from_slice(&key.derive(INFO_CHUNK_ENC)),
+                    manifest_key: Key::clone_from_slice(&key.derive(INFO_MANIFEST_ENC)),
+                })
+                .collect(),
         }
     }
+}
+
+impl std::fmt::Debug for DriveKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriveKeys")
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The associated data that binds a previous key to its Drive and to the generation that
+/// holds it.
+fn previous_key_binding(drive_id: &[u8; 32], held_by: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + 4);
+    aad.extend_from_slice(drive_id);
+    aad.extend_from_slice(&held_by.to_be_bytes());
+    aad
 }
 
 /// A Chunk ID: keyed BLAKE3 of the Chunk's plaintext (ADR-0002).
@@ -331,14 +484,41 @@ impl std::fmt::Debug for ChunkId {
     }
 }
 
-/// The keys and operations derived from one Drive Key.
+/// The keys and operations derived from a Drive's [`DriveKeys`].
 pub struct Cipher {
+    /// From the first generation, so a Chunk keeps its ID across generations.
     chunk_id_key: [u8; 32],
+    /// Each generation's keys, the newest first. Never empty.
+    generations: Vec<GenerationKeys>,
+}
+
+/// The encryption keys of one Drive Key Generation.
+struct GenerationKeys {
+    generation: u32,
     chunk_key: Key,
     manifest_key: Key,
 }
 
 impl Cipher {
+    /// The newest generation, which everything sealed now is sealed with.
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        self.newest().generation
+    }
+
+    fn newest(&self) -> &GenerationKeys {
+        &self.generations[0]
+    }
+
+    /// Opens `sealed` with the generation that sealed it, trying the newest first, and
+    /// returns the plaintext and that generation.
+    fn open_any(&self, key: fn(&GenerationKeys) -> &Key, sealed: &[u8]) -> Result<(Vec<u8>, u32)> {
+        self.generations
+            .iter()
+            .find_map(|g| open(key(g), sealed).ok().map(|plain| (plain, g.generation)))
+            .ok_or(Error::Decrypt)
+    }
+
     /// Computes the Chunk ID of some plaintext: keyed BLAKE3 (ADR-0002).
     #[must_use]
     pub fn chunk_id(&self, plaintext: &[u8]) -> ChunkId {
@@ -346,41 +526,63 @@ impl Cipher {
         ChunkId(*hash.as_bytes())
     }
 
-    /// Seals Chunk plaintext with XChaCha20-Poly1305 and a fresh random nonce.
+    /// Seals Chunk plaintext with the newest generation, XChaCha20-Poly1305 and a fresh
+    /// random nonce.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Encrypt`] if the AEAD backend rejects the input.
     pub fn seal_chunk(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        seal(&self.chunk_key, plaintext)
+        seal(&self.newest().chunk_key, plaintext)
     }
 
-    /// Opens a sealed Chunk, checking its authentication tag.
+    /// Opens a sealed Chunk with the generation that sealed it, checking its
+    /// authentication tag.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Decrypt`] if the ciphertext was truncated or even one byte
-    /// changed, because XChaCha20-Poly1305 is authenticated (ADR-0002).
+    /// changed, because XChaCha20-Poly1305 is authenticated (ADR-0002), or no generation
+    /// of these keys sealed it.
     pub fn open_chunk(&self, sealed: &[u8]) -> Result<Vec<u8>> {
-        open(&self.chunk_key, sealed)
+        Ok(self.open_any(|g| &g.chunk_key, sealed)?.0)
     }
 
-    /// Seals a Manifest node with XChaCha20-Poly1305 and a fresh random nonce.
+    /// Seals a Manifest node with the newest generation, XChaCha20-Poly1305 and a fresh
+    /// random nonce.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Encrypt`] if the AEAD backend rejects the input.
     pub fn seal_manifest(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        seal(&self.manifest_key, plaintext)
+        seal(&self.newest().manifest_key, plaintext)
     }
 
-    /// Opens a sealed Manifest node, checking its authentication tag.
+    /// Opens a sealed Manifest node with the generation that sealed it, checking its
+    /// authentication tag.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Decrypt`] if the node was tampered with.
+    /// Returns [`Error::Decrypt`] if the node was tampered with, or no generation of these
+    /// keys sealed it.
     pub fn open_manifest(&self, sealed: &[u8]) -> Result<Vec<u8>> {
-        open(&self.manifest_key, sealed)
+        Ok(self.open_any(|g| &g.manifest_key, sealed)?.0)
+    }
+
+    /// Opens a sealed Manifest node only if the newest generation sealed it. A Head rebuilt
+    /// from the chain is accepted only this way, so a removed Member or Agent can't plant
+    /// a root sealed with the key they kept (SPEC §5.2, ADR-0017).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OldGeneration`] if an older generation sealed it, or
+    /// [`Error::Decrypt`] if none did.
+    pub fn open_newest_manifest(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        let (plain, generation) = self.open_any(|g| &g.manifest_key, sealed)?;
+        if generation != self.generation() {
+            return Err(Error::OldGeneration);
+        }
+        Ok(plain)
     }
 }
 
@@ -663,6 +865,144 @@ mod tests {
                 Err(Error::Decrypt)
             ));
         }
+    }
+
+    const DRIVE: [u8; 32] = [7; 32];
+
+    /// A Drive's keys after `removals` removals, and the previous keys the Coordinator
+    /// keeps for it.
+    fn generations(removals: u32) -> (DriveKeys, Vec<Vec<u8>>) {
+        let mut keys = DriveKeys::first(DriveKey::generate());
+        let mut previous = Vec::new();
+        for _ in 0..removals {
+            let (next, previous_key) = keys.next(&DRIVE).expect("next generation");
+            keys = next;
+            previous.push(previous_key);
+        }
+        (keys, previous)
+    }
+
+    #[test]
+    fn the_newest_generation_opens_everything_every_earlier_one_sealed() {
+        let first = DriveKeys::first(DriveKey::generate());
+        let old_chunk = first.cipher().seal_chunk(b"before").expect("seal");
+        let old_node = first.cipher().seal_manifest(b"node").expect("seal");
+        let (second, link2) = first.next(&DRIVE).expect("next");
+        let middle_chunk = second.cipher().seal_chunk(b"between").expect("seal");
+        let (third, link3) = second.next(&DRIVE).expect("next");
+
+        // What a Client has after fetching the Drive: the newest key and the chain.
+        let opened =
+            DriveKeys::open(&DRIVE, 3, third.newest().clone(), &[link2, link3]).expect("open");
+        let cipher = opened.cipher();
+
+        assert_eq!(opened.generation(), 3);
+        assert_eq!(cipher.generation(), 3);
+        assert_eq!(cipher.open_chunk(&old_chunk).unwrap(), b"before");
+        assert_eq!(cipher.open_manifest(&old_node).unwrap(), b"node");
+        assert_eq!(cipher.open_chunk(&middle_chunk).unwrap(), b"between");
+        assert_eq!(opened.oldest().to_bytes(), first.newest().to_bytes());
+    }
+
+    #[test]
+    fn what_a_newer_generation_seals_does_not_open_with_an_older_key() {
+        // A removed Agent kept the key of the generation before its removal.
+        let (before, _) = generations(1);
+        let (after, _) = before.next(&DRIVE).expect("next");
+
+        let chunk = after
+            .cipher()
+            .seal_chunk(b"after the removal")
+            .expect("seal");
+        let node = after.cipher().seal_manifest(b"new folder").expect("seal");
+
+        assert!(matches!(
+            before.cipher().open_chunk(&chunk),
+            Err(Error::Decrypt)
+        ));
+        assert!(matches!(
+            before.cipher().open_manifest(&node),
+            Err(Error::Decrypt)
+        ));
+    }
+
+    #[test]
+    fn a_chunk_keeps_its_id_in_every_generation_so_deduplication_still_finds_it() {
+        let first = DriveKeys::first(DriveKey::generate());
+        let (later, _) = first.next(&DRIVE).unwrap().0.next(&DRIVE).unwrap();
+
+        assert_eq!(
+            first.cipher().chunk_id(b"same bytes"),
+            later.cipher().chunk_id(b"same bytes")
+        );
+        // The encryption keys do change.
+        let sealed = later.cipher().seal_chunk(b"x").unwrap();
+        assert!(first.cipher().open_chunk(&sealed).is_err());
+    }
+
+    #[test]
+    fn a_chain_opens_only_for_its_drive_and_in_its_order() {
+        let (keys, previous) = generations(2);
+        let newest = || keys.newest().clone();
+
+        let mut tampered = previous.clone();
+        tampered[0][30] ^= 1;
+        let swapped = vec![previous[1].clone(), previous[0].clone()];
+        for (drive, generation, chain) in [
+            (&[8; 32], 3, previous.clone()),
+            (&DRIVE, 3, swapped),
+            (&DRIVE, 3, tampered),
+            (&DRIVE, 2, previous.clone()),
+            (&DRIVE, 3, previous[1..].to_vec()),
+            (&DRIVE, 0, Vec::new()),
+        ] {
+            assert!(
+                matches!(
+                    DriveKeys::open(drive, generation, newest(), &chain),
+                    Err(Error::Decrypt)
+                ),
+                "generation {generation}, {} previous keys",
+                chain.len()
+            );
+        }
+        assert!(DriveKeys::open(&DRIVE, 3, newest(), &previous).is_ok());
+    }
+
+    #[test]
+    fn a_previous_key_does_not_hold_the_key_in_plaintext() {
+        let first = DriveKeys::first(DriveKey::generate());
+        let (_, previous_key) = first.next(&DRIVE).unwrap();
+        let old = first.newest().to_bytes();
+
+        assert!(!previous_key.windows(32).any(|w| w == old));
+    }
+
+    #[test]
+    fn a_rebuilt_head_is_accepted_only_if_the_newest_generation_sealed_its_root() {
+        let (before, _) = generations(1);
+        let (after, _) = before.next(&DRIVE).unwrap();
+        let planted = before.cipher().seal_manifest(b"planted root").unwrap();
+        let real = after.cipher().seal_manifest(b"real root").unwrap();
+        let cipher = after.cipher();
+
+        assert_eq!(cipher.open_newest_manifest(&real).unwrap(), b"real root");
+        assert!(matches!(
+            cipher.open_newest_manifest(&planted),
+            Err(Error::OldGeneration)
+        ));
+        // Read through the Coordinator's Head, the old root still opens.
+        assert_eq!(cipher.open_manifest(&planted).unwrap(), b"planted root");
+        assert!(matches!(
+            cipher.open_newest_manifest(b"not sealed at all, just noise...."),
+            Err(Error::Decrypt)
+        ));
+    }
+
+    #[test]
+    fn drive_keys_never_print_a_key() {
+        let (keys, _) = generations(1);
+        assert_eq!(format!("{keys:?}"), "DriveKeys { generation: 2, .. }");
+        assert_eq!(format!("{:?}", keys.newest()), "DriveKey(..)");
     }
 
     #[test]

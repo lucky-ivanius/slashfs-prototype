@@ -98,6 +98,9 @@ pub struct AgentDriveRecord {
     pub generation: u32,
     /// The Drive Key, with the Drive's name, sealed to the Agent.
     pub sealed_key: Vec<u8>,
+    /// Each earlier Drive Key, encrypted under the one after it: the one generation 2
+    /// holds first (ADR-0017).
+    pub previous_keys: Vec<Vec<u8>>,
     /// The Head, or `None` before the Drive's first Commit.
     pub head: Option<Head>,
 }
@@ -206,6 +209,23 @@ impl CoordinatorClient {
         })
     }
 
+    /// One of the signed-in Agent's Drives, with its keys at the newest generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::DriveNotFound`] if the Agent has no such Drive, or another
+    /// [`CoordinatorError`] if the call fails or its answer is malformed.
+    pub async fn get_agent_drive(
+        &self,
+        drive_id: &[u8; 32],
+    ) -> Result<AgentDriveRecord, CoordinatorError> {
+        let path = format!("/v1/drives/{}", hex_bytes(drive_id));
+        let drive: AgentDriveBody = self
+            .call(Method::GET, &path, None::<&()>, DRIVE_TIMEOUT)
+            .await?;
+        drive.parse()
+    }
+
     /// A Drive's Head now, for a Member or an Agent.
     ///
     /// # Errors
@@ -302,6 +322,8 @@ struct AgentDriveBody {
     access: DriveAccess,
     generation: u32,
     sealed_key: String,
+    #[serde(default)]
+    previous_keys: Vec<String>,
     head: Option<HeadBody>,
 }
 
@@ -313,6 +335,7 @@ impl AgentDriveBody {
             access: self.access,
             generation: self.generation,
             sealed_key: from_hex(&self.sealed_key)?,
+            previous_keys: super::parse_previous_keys(&self.previous_keys)?,
             head: self.head.map(Head::from),
         })
     }
@@ -507,6 +530,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_reads_one_drive_with_its_newest_sealed_key_and_the_previous_keys() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let id = format!("0x{}", "01".repeat(32));
+        coordinator
+            .mock("GET", format!("/v1/drives/{id}").as_str())
+            .match_header("authorization", format!("Bearer {AGENT_KEY}").as_str())
+            .with_body(
+                json!({ "workspaceId": "user_alice", "driveId": id, "access": "read_only",
+                    "generation": 3, "sealedKey": "0xbeef", "previousKeys": ["0x01", "0x02"],
+                    "head": null })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), AGENT_KEY.to_string());
+        let drive = client.get_agent_drive(&[1; 32]).await.unwrap();
+
+        assert_eq!(drive.generation, 3);
+        assert_eq!(drive.previous_keys, vec![vec![1], vec![2]]);
+        assert_eq!(drive.access, DriveAccess::ReadOnly);
+    }
+
+    #[tokio::test]
     async fn a_read_only_agents_head_move_is_refused_as_read_only() {
         let mut coordinator = mockito::Server::new_async().await;
         coordinator
@@ -529,7 +576,7 @@ mod tests {
                 length: 1,
             },
         };
-        let err = client.move_head(&[1; 32], None, head).await.unwrap_err();
+        let err = client.move_head(&[1; 32], None, head, 1).await.unwrap_err();
 
         assert!(matches!(err, CoordinatorError::ReadOnly(_)), "{err:?}");
     }

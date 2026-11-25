@@ -83,7 +83,7 @@ pub fn land<S: Storage>(
     base: Option<Head>,
     ours: Head,
 ) -> Result<Head> {
-    let cipher = drive.key.cipher();
+    let cipher = drive.keys.cipher();
     let load = |at: Location| {
         let sealed = storage.read_range(at.tx_seq, at.offset, at.length)?;
         Ok(Arc::new(cipher.open_manifest(&sealed)?))
@@ -122,7 +122,13 @@ impl<S: Storage> Merger<'_, S> {
                     merges,
                 });
             }
-            match move_head(heads, self.drive_id, theirs, target) {
+            match move_head(
+                heads,
+                self.drive_id,
+                theirs,
+                target,
+                self.cipher.generation(),
+            ) {
                 Ok(()) => {
                     return Ok(Landing {
                         head: target,
@@ -176,13 +182,16 @@ fn move_head(
     drive_id: &[u8; 32],
     expected: Option<Head>,
     head: Head,
+    generation: u32,
 ) -> Result<()> {
     let mut attempt = 1;
     loop {
-        match heads.move_head(drive_id, expected, head) {
+        match heads.move_head(drive_id, expected, head, generation) {
             Ok(()) => return Ok(()),
             Err(Error::HeadMoved { current }) if current == Some(head) => return Ok(()),
-            Err(err @ Error::HeadMoved { .. }) => return Err(err),
+            Err(err @ (Error::HeadMoved { .. } | Error::OldGeneration | Error::ReadOnly)) => {
+                return Err(err);
+            }
             Err(err) if attempt >= HEAD_ATTEMPTS => return Err(err),
             Err(_) => {
                 attempt += 1;

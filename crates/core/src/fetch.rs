@@ -14,7 +14,7 @@
 //! Nothing here touches local disk (SPEC §1).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::crypto::{ChunkId, Cipher};
@@ -38,7 +38,9 @@ impl<S> Clone for Fetcher<S> {
 
 struct Inner<S> {
     storage: Arc<S>,
-    cipher: Cipher,
+    /// The Drive's keys now. A new Drive Key Generation replaces them (ADR-0017); the newest
+    /// still opens everything an older one sealed, so nothing cached is dropped.
+    cipher: RwLock<Arc<Cipher>>,
     /// Decrypted Manifest nodes, by location. Never evicted: they are small, and old
     /// nodes never change.
     manifest: Mutex<HashMap<Location, Arc<Vec<u8>>>>,
@@ -48,6 +50,12 @@ struct Inner<S> {
     fetches: Mutex<HashMap<Location, Arc<Fetch>>>,
     /// The fetch workers' queue.
     queue: Arc<FetchQueue>,
+}
+
+impl<S> Inner<S> {
+    fn cipher(&self) -> Arc<Cipher> {
+        Arc::clone(&self.cipher.read().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 impl<S> Drop for Inner<S> {
@@ -66,7 +74,7 @@ impl<S: Storage + Send + Sync + 'static> Fetcher<S> {
         Self {
             inner: Arc::new(Inner {
                 storage,
-                cipher,
+                cipher: RwLock::new(Arc::new(cipher)),
                 manifest: Mutex::new(HashMap::new()),
                 chunks: Mutex::new(ChunkCache::new(cache_bytes)),
                 fetches: Mutex::new(HashMap::new()),
@@ -85,9 +93,22 @@ impl<S: Storage + Send + Sync + 'static> Fetcher<S> {
         lock(&self.inner.chunks).set_capacity(capacity);
     }
 
-    /// The Drive's cipher.
-    pub(crate) fn cipher(&self) -> &Cipher {
-        &self.inner.cipher
+    /// The Drive's cipher now.
+    pub(crate) fn cipher(&self) -> Arc<Cipher> {
+        self.inner.cipher()
+    }
+
+    /// Replaces the Drive's cipher with `cipher`, if it is for a newer Drive Key
+    /// Generation.
+    pub(crate) fn set_newer_cipher(&self, cipher: Cipher) {
+        let mut current = self
+            .inner
+            .cipher
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cipher.generation() > current.generation() {
+            *current = Arc::new(cipher);
+        }
     }
 
     /// The storage the fetcher reads from.
@@ -103,7 +124,7 @@ impl<S: Storage + Send + Sync + 'static> Fetcher<S> {
             priority,
             move |inner| lock(&inner.chunks).get(&id),
             move |inner, sealed| {
-                let plain = Arc::new(inner.cipher.open_chunk(&sealed)?);
+                let plain = Arc::new(inner.cipher().open_chunk(&sealed)?);
                 lock(&inner.chunks).insert(id, Arc::clone(&plain));
                 Ok(plain)
             },
@@ -117,7 +138,7 @@ impl<S: Storage + Send + Sync + 'static> Fetcher<S> {
             Priority::Waited,
             |inner| lock(&inner.manifest).get(&at).cloned(),
             move |inner, sealed| {
-                let plain = Arc::new(inner.cipher.open_manifest(&sealed)?);
+                let plain = Arc::new(inner.cipher().open_manifest(&sealed)?);
                 lock(&inner.manifest).insert(at, Arc::clone(&plain));
                 Ok(plain)
             },

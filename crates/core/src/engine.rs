@@ -23,32 +23,34 @@
 use std::collections::HashMap;
 
 use crate::chunk::chunk_file;
-use crate::crypto::{ChunkId, Cipher, DriveKey, SEAL_OVERHEAD};
+use crate::crypto::{ChunkId, Cipher, DriveKey, DriveKeys, SEAL_OVERHEAD};
 use crate::error::{Error, Result};
 use crate::manifest::{ChunkRef, Entry, FileNode, FolderNode, Kind, Location, PackRef, Ref};
 use crate::pack::{Pack, PackSet, PackSlot};
 use crate::source::{SourceDir, SourceEntry};
 use crate::storage::{Storage, TxSeq};
 
-/// A Drive as a client holds it: its ID and its Drive Key (SPEC §5.1).
+/// A Drive as a client holds it: its ID and its Drive Keys, one per Drive Key Generation
+/// (SPEC §5.1, ADR-0017).
 ///
-/// The Drive Key reaches the client wrapped under the Master Key, from the Drive's
-/// Durable Object; this is it once unwrapped. Its `Debug` output leaves the key out.
+/// The newest Drive Key reaches the client wrapped under its Workspace Key, or sealed to an
+/// Agent, from the Drive's Durable Object, with the older ones encrypted under it; this is
+/// them once opened. Its `Debug` output leaves the keys out.
 #[derive(Clone)]
 pub struct Drive {
     /// The random 32-byte Drive ID carried in every Pack's 0G tag (SPEC §5.2).
     pub id: [u8; 32],
-    /// The Drive Key.
-    pub key: DriveKey,
+    /// The Drive Keys.
+    pub keys: DriveKeys,
 }
 
 impl Drive {
-    /// A new Drive with a random Drive ID and Drive Key.
+    /// A new Drive with a random Drive ID and Drive Key, at its first generation.
     #[must_use]
     pub fn generate() -> Self {
         Self {
             id: random_drive_id(),
-            key: DriveKey::generate(),
+            keys: DriveKeys::first(DriveKey::generate()),
         }
     }
 }
@@ -89,7 +91,7 @@ pub fn seed<S: Storage>(
     dir: &SourceDir,
     prior: Option<Head>,
 ) -> Result<Head> {
-    let cipher = drive.key.cipher();
+    let cipher = drive.keys.cipher();
 
     // Chunks already in the Drive, from the previous Head, so they are not re-uploaded.
     let known = match prior {
@@ -129,7 +131,7 @@ pub fn read<S: Storage>(
     offset: u64,
     length: u64,
 ) -> Result<Vec<u8>> {
-    let cipher = drive.key.cipher();
+    let cipher = drive.keys.cipher();
     let (file, holder) = resolve_file(storage, &cipher, head.root, path)?;
     read_file_range(storage, &cipher, &file, holder, offset, length)
 }
@@ -140,7 +142,7 @@ pub fn read<S: Storage>(
 ///
 /// Same as [`read`].
 pub fn cat<S: Storage>(storage: &S, drive: &Drive, head: Head, path: &str) -> Result<Vec<u8>> {
-    let cipher = drive.key.cipher();
+    let cipher = drive.keys.cipher();
     let (file, holder) = resolve_file(storage, &cipher, head.root, path)?;
     read_file_range(storage, &cipher, &file, holder, 0, file.size)
 }

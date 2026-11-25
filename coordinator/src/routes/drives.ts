@@ -11,24 +11,44 @@
  * - `GET /v1/drives/:driveId`: one of those Drives.
  * - `PUT /v1/drives/:driveId/head`: moves a Drive's Head by compare-and-swap. Several
  *   writers may Commit to one Drive (ADR-0014). A read-only Agent is refused with
- *   `read_only`.
+ *   `read_only`, and a Commit sealed with an older Drive Key Generation with
+ *   `old_generation`.
+ * - `POST /v1/drives/:driveId/generations`: stores the Drive's next Drive Key Generation,
+ *   which a Member's app makes once someone lost access to the Drive (ADR-0017). Only a
+ *   person calls it. Answers with the Drive.
  * - `GET /v1/drives/:driveId/live`: Live Sync, a WebSocket on which the Drive's Durable
  *   Object pushes every Head move (SPEC §5.6). See `durable-objects/drive-state.ts` for the
  *   messages. 426 without `Upgrade: websocket`.
  *
  * A Drive is `{ "workspaceId": "user_…", "driveId": "0x…", "generation": 1,
- * "wrappedKey": "0x…", "head": { txSeq, offset, length } }`, with a `null` head until its
- * first Commit. An Agent sees `{ "workspaceId", "driveId", "access": "read_write" |
- * "read_only", "generation", "sealedKey": "0x…", "head" }`, with its Drive Key sealed to it.
+ * "wrappedKey": "0x…", "previousKeys": ["0x…"], "needsGeneration": false, "agents": [],
+ * "head": { txSeq, offset, length } }`, with a `null` head until its first Commit.
+ * `previousKeys` holds each earlier Drive Key under the one after it, and `agents` lists
+ * `{ "agentId", "publicKey" }` of each Agent the next generation is to be sealed to, while
+ * `needsGeneration`. An Agent sees `{ "workspaceId", "driveId", "access": "read_write" |
+ * "read_only", "generation", "sealedKey": "0x…", "previousKeys", "head" }`, with its Drive
+ * Key sealed to it.
  */
 
 import { Hono } from "hono";
 
-import { parseCreateDrive, parseDriveId, parseMoveHead } from "../lib/drive-request.ts";
+import {
+  parseCreateDrive,
+  parseDriveId,
+  parseMoveHead,
+  parseNewGeneration,
+} from "../lib/drive-request.ts";
 import { readJson } from "../lib/validate.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import { requireCaller } from "../middleware/auth.ts";
-import { createDrive, getDrive, listDrives, moveHead, openLiveSync } from "../services/drives.ts";
+import {
+  addGeneration,
+  createDrive,
+  getDrive,
+  listDrives,
+  moveHead,
+  openLiveSync,
+} from "../services/drives.ts";
 import type { AppEnv } from "../types.ts";
 
 export const drives = new Hono<AppEnv>()
@@ -61,6 +81,15 @@ export const drives = new Hono<AppEnv>()
     const driveId = parseDriveId(c.req.param("driveId"));
     const request = parseMoveHead(await readJson(c.req));
     return c.json({ head: await moveHead(c.env, c.var.caller, driveId, request) });
+  })
+  .post("/v1/drives/:driveId/generations", async (c) => {
+    const { caller } = c.var;
+    if (caller.kind === "agent") {
+      throw new CoordinatorError(403, "not_for_agents", "an Agent can't make this call");
+    }
+    const driveId = parseDriveId(c.req.param("driveId"));
+    const next = parseNewGeneration(await readJson(c.req));
+    return c.json(await addGeneration(c.env, caller.userId, driveId, next));
   })
   .get("/v1/drives/:driveId/live", async (c) => {
     const driveId = parseDriveId(c.req.param("driveId"));

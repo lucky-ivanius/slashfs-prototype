@@ -111,8 +111,47 @@ pub struct DriveRecord {
     /// The Drive Key, with the Drive's name, wrapped under the Workspace Key, as a Member's
     /// Mac sealed it.
     pub wrapped_key: Vec<u8>,
+    /// Each earlier Drive Key, encrypted under the one after it: the one generation 2
+    /// holds first (ADR-0017). Empty at the first generation.
+    pub previous_keys: Vec<Vec<u8>>,
+    /// Whether someone lost access to the Drive since `generation` was made, so a Member's
+    /// app should make the next one.
+    pub needs_generation: bool,
+    /// The Agents the next generation must be sealed to, while `needs_generation`.
+    pub agents: Vec<DriveAgent>,
     /// The Head, or `None` before the Drive's first Commit.
     pub head: Option<Head>,
+}
+
+/// An Agent that uses a Drive, which a new Drive Key Generation is sealed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveAgent {
+    /// The Agent's ID.
+    pub agent_id: [u8; 16],
+    /// The X25519 public key its Drive Keys are sealed to.
+    pub public_key: [u8; 32],
+}
+
+/// A new Drive Key Generation for a Drive, as a Member's app makes it (ADR-0017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGeneration {
+    /// The new generation: the Drive's current one plus 1.
+    pub generation: u32,
+    /// The new Drive Key, with the Drive's name, wrapped under the Workspace Key for it.
+    pub wrapped_key: Vec<u8>,
+    /// The Drive's previous Drive Key, encrypted under the new one.
+    pub previous_key: Vec<u8>,
+    /// The new Drive Key sealed to each of the Drive's Agents, with HPKE.
+    pub agents: Vec<SealedForAgent>,
+}
+
+/// A new Drive Key sealed to one Agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedForAgent {
+    /// The Agent's ID.
+    pub agent_id: [u8; 16],
+    /// The Drive Key, with the Drive's name, sealed to the Agent's public key.
+    pub sealed_key: Vec<u8>,
 }
 
 /// A Drive to create, with no Head yet.
@@ -232,6 +271,16 @@ pub enum CoordinatorError {
     /// The caller is a read-only Agent, which can't change the Drive (ADR-0018).
     #[error("{0}")]
     ReadOnly(String),
+
+    /// The Drive is at another Drive Key Generation than the call was for (ADR-0017): a
+    /// Head move was sealed with an older one, or another app made the new generation first.
+    #[error("{0}")]
+    OldGeneration(String),
+
+    /// A new Drive Key Generation was not sealed to exactly the Drive's Agents: one was added
+    /// or removed since the Drive was read.
+    #[error("{0}")]
+    AgentsChanged(String),
 
     /// The Workspace has no Agent with this ID.
     #[error("{0}")]
@@ -504,28 +553,65 @@ impl CoordinatorClient {
     }
 
     /// Moves the Drive's Head to `head`, if it is still `expected`, the Head the Commit
-    /// started from (`None` before the Drive's first Commit).
+    /// started from (`None` before the Drive's first Commit). `generation` is the Drive Key
+    /// Generation the Commit was sealed with.
     ///
     /// # Errors
     ///
     /// Returns [`CoordinatorError::HeadMoved`], with the current Head, if the Head moved in
-    /// the meantime; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or
+    /// the meantime; [`CoordinatorError::OldGeneration`] if the Drive is at another
+    /// generation; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or
     /// another [`CoordinatorError`] if the call fails.
     pub async fn move_head(
         &self,
         drive_id: &[u8; 32],
         expected: Option<Head>,
         head: Head,
+        generation: u32,
     ) -> Result<(), CoordinatorError> {
         let body = MoveHead {
             expected: expected.map(HeadBody::from),
             head: HeadBody::from(head),
+            generation,
         };
         let path = format!("/v1/drives/{}/head", hex_bytes(drive_id));
         let _: MovedHead = self
             .call(Method::PUT, &path, Some(&body), DRIVE_TIMEOUT)
             .await?;
         Ok(())
+    }
+
+    /// Stores the next Drive Key Generation of a Drive that needs one, if the Drive is still
+    /// at the generation before it (ADR-0017). Only a Member makes one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::OldGeneration`] if another app made it first, or the
+    /// Drive needs none; [`CoordinatorError::AgentsChanged`] if the Drive's Agents are not
+    /// the ones it was sealed to; or another [`CoordinatorError`] if the call fails.
+    pub async fn add_generation(
+        &self,
+        drive_id: &[u8; 32],
+        generation: &NewGeneration,
+    ) -> Result<DriveRecord, CoordinatorError> {
+        let body = NewGenerationBody {
+            generation: generation.generation,
+            wrapped_key: hex_bytes(&generation.wrapped_key),
+            previous_key: hex_bytes(&generation.previous_key),
+            agents: generation
+                .agents
+                .iter()
+                .map(|a| SealedForAgentBody {
+                    agent_id: hex_bytes(&a.agent_id),
+                    sealed_key: hex_bytes(&a.sealed_key),
+                })
+                .collect(),
+        };
+        let path = format!("/v1/drives/{}/generations", hex_bytes(drive_id));
+        let drive: DriveBody = self
+            .call(Method::POST, &path, Some(&body), DRIVE_TIMEOUT)
+            .await?;
+        drive.parse()
     }
 
     /// Calls the Coordinator and reads its JSON answer, turning a refusal into a
@@ -601,6 +687,8 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "workspace_exists" => CoordinatorError::WorkspaceExists(refusal.message),
         "account_key_exists" => CoordinatorError::AccountKeyExists(refusal.message),
         "read_only" => CoordinatorError::ReadOnly(refusal.message),
+        "old_generation" => CoordinatorError::OldGeneration(refusal.message),
+        "agents_changed" => CoordinatorError::AgentsChanged(refusal.message),
         "agent_not_found" => CoordinatorError::AgentNotFound(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
@@ -737,7 +825,20 @@ struct DriveBody {
     drive_id: String,
     generation: u32,
     wrapped_key: String,
+    #[serde(default)]
+    previous_keys: Vec<String>,
+    #[serde(default)]
+    needs_generation: bool,
+    #[serde(default)]
+    agents: Vec<DriveAgentBody>,
     head: Option<HeadBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveAgentBody {
+    agent_id: String,
+    public_key: String,
 }
 
 impl DriveBody {
@@ -750,15 +851,56 @@ impl DriveBody {
             drive_id,
             generation: self.generation,
             wrapped_key: from_hex(&self.wrapped_key)?,
+            previous_keys: parse_previous_keys(&self.previous_keys)?,
+            needs_generation: self.needs_generation,
+            agents: self
+                .agents
+                .iter()
+                .map(|a| {
+                    Ok(DriveAgent {
+                        agent_id: fixed(&a.agent_id, "an Agent ID")?,
+                        public_key: fixed(&a.public_key, "a public key")?,
+                    })
+                })
+                .collect::<Result<_, CoordinatorError>>()?,
             head: self.head.map(Head::from),
         })
     }
+}
+
+/// The previous keys of a Drive's chain, from hex.
+fn parse_previous_keys(keys: &[String]) -> Result<Vec<Vec<u8>>, CoordinatorError> {
+    keys.iter().map(|k| from_hex(k)).collect()
+}
+
+/// `N` bytes of 0x-prefixed hex, naming `what` if they aren't.
+fn fixed<const N: usize>(text: &str, what: &str) -> Result<[u8; N], CoordinatorError> {
+    from_hex(text)?
+        .try_into()
+        .map_err(|_| CoordinatorError::BadResponse(format!("{text} is not {what}")))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewGenerationBody {
+    generation: u32,
+    wrapped_key: String,
+    previous_key: String,
+    agents: Vec<SealedForAgentBody>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedForAgentBody {
+    agent_id: String,
+    sealed_key: String,
 }
 
 #[derive(Serialize)]
 struct MoveHead {
     expected: Option<HeadBody>,
     head: HeadBody,
+    generation: u32,
 }
 
 #[derive(Deserialize)]
@@ -1033,6 +1175,9 @@ mod tests {
                       "generation": 1, "wrappedKey": "0xaabb", "head": null },
                     { "workspaceId": "org_team", "driveId": format!("0x{}", "cd".repeat(32)),
                       "generation": 3, "wrappedKey": "0x01",
+                      "previousKeys": ["0x02", "0x0304"], "needsGeneration": true,
+                      "agents": [{ "agentId": format!("0x{}", "11".repeat(16)),
+                                   "publicKey": format!("0x{}", "22".repeat(32)) }],
                       "head": { "txSeq": 42, "offset": 4096, "length": 120 } },
                 ] })
                 .to_string(),
@@ -1052,6 +1197,9 @@ mod tests {
                     drive_id: drive(),
                     generation: 1,
                     wrapped_key: vec![0xaa, 0xbb],
+                    previous_keys: Vec::new(),
+                    needs_generation: false,
+                    agents: Vec::new(),
                     head: None,
                 },
                 DriveRecord {
@@ -1059,6 +1207,12 @@ mod tests {
                     drive_id: [0xcd; 32],
                     generation: 3,
                     wrapped_key: vec![1],
+                    previous_keys: vec![vec![2], vec![3, 4]],
+                    needs_generation: true,
+                    agents: vec![DriveAgent {
+                        agent_id: [0x11; 16],
+                        public_key: [0x22; 32],
+                    }],
                     head: Some(head(42)),
                 },
             ]
@@ -1290,7 +1444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moving_the_head_names_the_head_it_expects_and_the_new_one() {
+    async fn moving_the_head_names_the_head_it_expects_the_new_one_and_its_generation() {
         let mut coordinator = mockito::Server::new_async().await;
         let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
         let call = coordinator
@@ -1299,6 +1453,7 @@ mod tests {
             .match_body(Matcher::Json(json!({
                 "expected": null,
                 "head": { "txSeq": 42, "offset": 4096, "length": 120 },
+                "generation": 2,
             })))
             .with_body(
                 json!({ "head": { "txSeq": 42, "offset": 4096, "length": 120 } }).to_string(),
@@ -1307,7 +1462,7 @@ mod tests {
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        client.move_head(&drive(), None, head(42)).await.unwrap();
+        client.move_head(&drive(), None, head(42), 2).await.unwrap();
 
         call.assert_async().await;
     }
@@ -1357,7 +1512,7 @@ mod tests {
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let err = client
-            .move_head(&drive(), Some(head(41)), head(42))
+            .move_head(&drive(), Some(head(41)), head(42), 1)
             .await
             .unwrap_err();
 
@@ -1365,6 +1520,98 @@ mod tests {
             matches!(err, CoordinatorError::HeadMoved { current: Some(h) } if h == head(43)),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_head_move_sealed_with_an_old_generation_is_its_own_error() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let path = format!("/v1/drives/0xab{}01/head", "00".repeat(30));
+        coordinator
+            .mock("PUT", path.as_str())
+            .with_status(409)
+            .with_body(
+                json!({ "error": "old_generation", "message": "the Drive has a newer generation" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let err = client
+            .move_head(&drive(), None, head(1), 1)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CoordinatorError::OldGeneration(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_generation_sends_its_wrapped_key_previous_key_and_each_agents_sealed_key() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let id = format!("0xab{}01", "00".repeat(30));
+        let call = coordinator
+            .mock("POST", format!("/v1/drives/{id}/generations").as_str())
+            .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+            .match_body(Matcher::Json(json!({
+                "generation": 2, "wrappedKey": "0x0102", "previousKey": "0x03",
+                "agents": [{ "agentId": format!("0x{}", "11".repeat(16)), "sealedKey": "0x04" }],
+            })))
+            .with_body(
+                json!({ "workspaceId": "user_alice", "driveId": id, "generation": 2,
+                    "wrappedKey": "0x0102", "previousKeys": ["0x03"], "needsGeneration": false,
+                    "head": null })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let drive = client
+            .add_generation(
+                &drive(),
+                &NewGeneration {
+                    generation: 2,
+                    wrapped_key: vec![1, 2],
+                    previous_key: vec![3],
+                    agents: vec![SealedForAgent {
+                        agent_id: [0x11; 16],
+                        sealed_key: vec![4],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+
+        call.assert_async().await;
+        assert_eq!(drive.generation, 2);
+        assert_eq!(drive.previous_keys, vec![vec![3]]);
+        assert!(!drive.needs_generation);
+    }
+
+    #[tokio::test]
+    async fn a_generation_another_app_made_first_is_an_old_generation() {
+        let mut coordinator = mockito::Server::new_async().await;
+        let path = format!("/v1/drives/0xab{}01/generations", "00".repeat(30));
+        coordinator
+            .mock("POST", path.as_str())
+            .with_status(409)
+            .with_body(
+                json!({ "error": "old_generation", "message": "the Drive is at generation 2" })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
+        let made = NewGeneration {
+            generation: 2,
+            wrapped_key: vec![1],
+            previous_key: vec![2],
+            agents: Vec::new(),
+        };
+        let err = client.add_generation(&drive(), &made).await.unwrap_err();
+
+        assert!(matches!(err, CoordinatorError::OldGeneration(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -1382,7 +1629,10 @@ mod tests {
             .await;
 
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
-        let err = client.move_head(&drive(), None, head(1)).await.unwrap_err();
+        let err = client
+            .move_head(&drive(), None, head(1), 1)
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, CoordinatorError::DriveNotFound(_)), "{err:?}");
     }

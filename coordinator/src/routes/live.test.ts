@@ -44,6 +44,9 @@ function liveSync(authorization: string | undefined, id: Hex, upgrade = true) {
   return exports.default.fetch(`https://coordinator.test/v1/drives/${id}/live`, { headers });
 }
 
+/** What a socket hears right after the Head, for a Drive at its first generation. */
+const FIRST_GENERATION = { type: "generation", generation: 1, needsGeneration: false };
+
 /** Opens a Live Sync socket on Drive `id`, failing the test if the Coordinator refuses. */
 async function connect(authorization: string, id: Hex): Promise<Socket> {
   const response = await liveSync(authorization, id);
@@ -92,8 +95,10 @@ describe("GET /v1/drives/:driveId/live", () => {
     await createDrive(alice, driveId(1));
     const first = await connect(alice, driveId(1));
     const second = await connect(alice, driveId(1));
-    expect(await first.next()).toEqual({ type: "current", head: null });
-    expect(await second.next()).toEqual({ type: "current", head: null });
+    for (const socket of [first, second]) {
+      expect(await socket.next()).toEqual({ type: "current", head: null });
+      expect(await socket.next()).toEqual(FIRST_GENERATION);
+    }
 
     await moveHead(alice, driveId(1), { expected: null, head: head(41) });
     await moveHead(alice, driveId(1), { expected: head(41), head: head(42) });
@@ -112,6 +117,7 @@ describe("GET /v1/drives/:driveId/live", () => {
     await moveHead(alice, driveId(2), { expected: null, head: head(50) });
     const socket = await connect(alice, driveId(2));
     expect(await socket.next()).toEqual({ type: "current", head: head(50) });
+    expect(await socket.next()).toEqual(FIRST_GENERATION);
 
     socket.send({ type: "ask" });
 
@@ -126,6 +132,8 @@ describe("GET /v1/drives/:driveId/live", () => {
     const other = await connect(alice, driveId(4));
     const socket = await connect(alice, driveId(3));
     await other.next();
+    await other.next();
+    await socket.next();
     await socket.next();
 
     await moveHead(alice, driveId(3), { expected: head(1), head: head(60) });

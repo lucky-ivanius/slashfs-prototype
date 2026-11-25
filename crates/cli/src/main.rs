@@ -369,7 +369,7 @@ fn seed_into<S: Storage>(
     slashfs_core::land(
         store,
         &target.drive,
-        &DriveHeads::new(directory),
+        &DriveHeads::new(directory, target.opener.clone()),
         start,
         head,
     )
@@ -532,6 +532,7 @@ mod tests {
             drive_id: &[u8; 32],
             expected: Option<Head>,
             head: Head,
+            generation: u32,
         ) -> anyhow::Result<()> {
             if !self.raced.swap(true, Ordering::SeqCst) {
                 let other = drives::open(self.inner, self.keys, "Drive")?;
@@ -539,9 +540,25 @@ mod tests {
                 saved.insert_file("a.txt", b"one".to_vec());
                 saved.insert_file("theirs.txt", b"saved on another Mac".to_vec());
                 let theirs = slashfs_core::seed(self.store, &other.drive, &saved, other.head)?;
-                self.inner.move_head(drive_id, other.head, theirs)?;
+                self.inner
+                    .move_head(drive_id, other.head, theirs, generation)?;
             }
-            self.inner.move_head(drive_id, expected, head)
+            self.inner.move_head(drive_id, expected, head, generation)
+        }
+
+        fn sealed_keys(
+            &self,
+            drive_id: &[u8; 32],
+        ) -> anyhow::Result<slashfs_client::generations::SealedKeys> {
+            self.inner.sealed_keys(drive_id)
+        }
+
+        fn add_generation(
+            &self,
+            drive_id: &[u8; 32],
+            generation: &slashfs_core::coordinator::NewGeneration,
+        ) -> anyhow::Result<()> {
+            self.inner.add_generation(drive_id, generation)
         }
 
         fn live_sync(

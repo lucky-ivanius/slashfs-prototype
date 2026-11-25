@@ -46,7 +46,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commit::{CommitConfig, Landed, SnapDir, SnapEntry, Snapshot, Status};
-use crate::crypto::{ChunkId, Cipher, PendingKey};
+use crate::crypto::{ChunkId, Cipher, DriveKeys, PendingKey};
 use crate::engine::{Drive, Head};
 use crate::error::{Error, Result};
 use crate::fetch::{Fetcher, Priority, Want, lock};
@@ -199,8 +199,8 @@ pub struct DirEntry {
     pub attr: Attr,
 }
 
-/// What a Drive's Durable Object says about its Head over Live Sync (SPEC §5.6). It says
-/// it in the order the Head moved, so a view takes each in the order it was said.
+/// What a Drive's Durable Object says over Live Sync (SPEC §5.6). It says it in the order
+/// the Head moved, so a view takes each in the order it was said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heard {
     /// The Head moved to this.
@@ -208,6 +208,16 @@ pub enum Heard {
     /// The Head is this now (`None` before the Drive's first Commit). Said when the
     /// connection opens, and when the view asks ([`DriveView::take_head_request`]).
     Current(Option<Head>),
+    /// The Drive's Drive Key Generation now, and whether it needs a new one because someone
+    /// lost access (ADR-0017). Said when the connection opens, and whenever either
+    /// changes. The view has nothing to do with it: whoever holds the Drive's keys fetches
+    /// or makes them and hands them to [`DriveView::set_keys`].
+    Generation {
+        /// The newest generation, from 1.
+        generation: u32,
+        /// Whether a Member's app should make the next one.
+        needed: bool,
+    },
 }
 
 /// A lazily loaded, writable view of one Drive. See the module docs.
@@ -370,7 +380,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
         Self {
             fetcher: Fetcher::new(
                 storage,
-                drive.key.cipher(),
+                drive.keys.cipher(),
                 config.cache_bytes,
                 config.fetch_workers,
             ),
@@ -971,8 +981,22 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
             .wait(deadline, COMMIT_READ_TIMEOUT)
     }
 
-    pub(crate) fn cipher(&self) -> &Cipher {
+    pub(crate) fn cipher(&self) -> Arc<Cipher> {
         self.fetcher.cipher()
+    }
+
+    /// The Drive Key Generation the view seals with now.
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        self.fetcher.cipher().generation()
+    }
+
+    /// Takes the Drive's keys at a newer Drive Key Generation (ADR-0017). Commits from now
+    /// on are sealed with them; everything already read stays, as the newest generation
+    /// opens all older ones. Keys at the generation the view has, or an older one, change
+    /// nothing.
+    pub fn set_keys(&self, keys: &DriveKeys) {
+        self.fetcher.set_newer_cipher(keys.cipher());
     }
 
     pub(crate) fn storage(&self) -> &S {

@@ -104,17 +104,27 @@ function parseGrant(value: unknown): AgentDriveGrant {
   if (!Number.isSafeInteger(generation) || (generation as number) < 1) {
     throw badRequest("generation must be the Drive Key Generation, from 1");
   }
-  if (!isHexBytes(sealedKey, SEALED_KEY_MIN_BYTES, SEALED_KEY_MAX_BYTES)) {
-    throw badRequest(
-      `sealedKey must be ${SEALED_KEY_MIN_BYTES} to ${SEALED_KEY_MAX_BYTES} bytes of 0x-prefixed hex`,
-    );
-  }
   return {
     driveId,
     access,
     generation: generation as number,
-    sealedKey: sealedKey.toLowerCase() as Hex,
+    sealedKey: parseSealedKey(sealedKey),
   };
+}
+
+/**
+ * Validates a Drive Key sealed to an Agent, which the Coordinator can't open, and returns it
+ * in lowercase.
+ *
+ * @throws {CoordinatorError} 400 if it is not hex of a plausible size.
+ */
+export function parseSealedKey(value: unknown): Hex {
+  if (!isHexBytes(value, SEALED_KEY_MIN_BYTES, SEALED_KEY_MAX_BYTES)) {
+    throw badRequest(
+      `sealedKey must be ${SEALED_KEY_MIN_BYTES} to ${SEALED_KEY_MAX_BYTES} bytes of 0x-prefixed hex`,
+    );
+  }
+  return value.toLowerCase() as Hex;
 }
 
 function isAgentName(value: unknown): value is string {

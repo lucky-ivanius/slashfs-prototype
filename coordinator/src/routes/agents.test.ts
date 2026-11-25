@@ -225,6 +225,7 @@ describe("an Agent's token", () => {
           access: "read_write",
           generation: 1,
           sealedKey: sealedKey(1),
+          previousKeys: [],
           head: null,
         },
         {
@@ -233,6 +234,7 @@ describe("an Agent's token", () => {
           access: "read_only",
           generation: 1,
           sealedKey: sealedKey(2),
+          previousKeys: [],
           head: null,
         },
       ],

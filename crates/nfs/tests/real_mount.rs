@@ -41,6 +41,7 @@ impl HeadStore for Heads {
         _drive_id: &[u8; 32],
         expected: Option<Head>,
         head: Head,
+        _generation: u32,
     ) -> slashfs_core::Result<()> {
         let mut current = self.0.lock().unwrap();
         if *current != expected {
@@ -48,6 +49,15 @@ impl HeadStore for Heads {
         }
         *current = Some(head);
         Ok(())
+    }
+
+    fn newest_keys(
+        &self,
+        _drive_id: &[u8; 32],
+    ) -> slashfs_core::Result<slashfs_core::crypto::DriveKeys> {
+        Err(Error::Internal(
+            "this Drive never gets a new Drive Key Generation",
+        ))
     }
 }
 

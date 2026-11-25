@@ -8,7 +8,8 @@
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
 > Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
 > Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
-> (#85). The Coordinator was called the
+> (#85). Removing an Agent starts a new Drive Key Generation since #86. The Coordinator was
+> called the
 > Relayer (`relayer/`) until #76 renamed it.
 
 ---
@@ -201,16 +202,28 @@ unwrapped keys. It provides:
   - `POST /v1/drives` creates a Drive in a Workspace from its ID and wrapped key, with no Head.
     A retry with the same body changes nothing; an ID in use is refused.
   - `GET /v1/drives` lists the Drives the caller can reach, each with its wrapped keys and
-    Head. `GET /v1/drives/:driveId` reads one.
+    Head. `GET /v1/drives/:driveId` reads one. A Drive also has `previousKeys`, each earlier
+    Drive Key encrypted under the one after it, and `needsGeneration`. While that is true, a
+    Member sees `agents`, the ID and public key of each Agent the next generation is to be
+    sealed to.
   - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the Head
     the Commit started from (`null` before the first Commit), the new Head and the Drive Key
     Generation it was sealed with. If the Head has moved on, it refuses with `head_moved` and
-    the current Head. If the generation is older than the Drive's, it refuses with
-    `old_generation`. Either way it changes nothing. Each move is pushed to every mount
+    the current Head. If the generation is another than the Drive's, it refuses with
+    `old_generation`. Either way it changes nothing. A body with no generation, from a Client
+    made before generations, counts as generation 1. Each move is pushed to every mount
     connected to the Drive's Live Sync WebSocket.
+  - `POST /v1/drives/:driveId/generations` stores a Drive's next Drive Key Generation, for a
+    Member: the generation, the new Drive Key wrapped under the Workspace Key, the current
+    Drive Key encrypted under the new one (`previousKey`), and the new key sealed to each of
+    the Drive's Agents. It is stored only if the Drive needs a new generation and is still at
+    the one before; otherwise it answers `old_generation`. It must be sealed to exactly the
+    Drive's Agents, or it answers `agents_changed`. Either way it changes nothing.
   - `GET /v1/drives/:driveId/live` opens the Live Sync WebSocket. It sends
     `{ "type": "current", "head": … }` first and in answer to `{ "type": "ask" }`, and
-    `{ "type": "head", "head": … }` on every move, in the order the Head moved.
+    `{ "type": "head", "head": … }` on every move, in the order the Head moved. After the
+    first `current`, and whenever either changes, it sends
+    `{ "type": "generation", "generation": …, "needsGeneration": … }`.
   - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
     sets the account up. The same key again changes nothing; another one is refused with
     `account_key_exists`, which tells a second Mac setting up the account at the same time
@@ -236,8 +249,8 @@ unwrapped keys. It provides:
     every Drive first, then makes a Clerk API key whose subject is the Workspace (the account
     for a personal one) and whose claims name the Agent and the Workspace, and answers with
     the Agent and the key, once. `DELETE …/agents/:agentId` revokes the key, forgets its
-    cache entry, takes away its grants and closes its Live Sync sockets. A failure in Clerk
-    changes nothing.
+    cache entry, takes away its grants, closes its Live Sync sockets and marks each of its
+    Drives as needing a new Drive Key Generation (§5.6). A failure in Clerk changes nothing.
   - An Agent calls with its API key (`ak_…`) as the bearer token. The Coordinator accepts it
     only if Clerk verifies it, it carries the Agent claim for the Workspace that is its
     subject, it is the key made for the Agent the claim names, and that Agent is still in its
@@ -247,8 +260,8 @@ unwrapped keys. It provides:
     and `POST /v1/commits`. A read-only Agent's Head moves and Commits are refused with
     `read_only`, and every other route answers `not_for_agents`. Its uploads count against
     the account that owns its Workspace.
-  - Routes for Members' sealed keys and new generations, and the Clerk webhook, are added by
-    #75's tickets.
+  - Routes for Members' sealed keys and new Workspace Keys, and the Clerk webhook, are added
+    by #75's tickets.
 
 ## 5. Data model and flows
 

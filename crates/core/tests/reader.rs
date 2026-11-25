@@ -137,7 +137,7 @@ struct Layout {
 }
 
 fn layout(f: &Fixture) -> Layout {
-    let cipher = f.drive.key.cipher();
+    let cipher = f.drive.keys.cipher();
     let mut out = Layout {
         files: Vec::new(),
         folders: Vec::new(),

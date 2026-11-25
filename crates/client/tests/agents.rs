@@ -281,7 +281,7 @@ fn a_read_only_agent_gets_read_only_errors_and_its_head_moves_are_refused() {
         },
     };
     let moved = directory
-        .move_head(&world.notes.drive.id, None, head)
+        .move_head(&world.notes.drive.id, None, head, 1)
         .unwrap_err();
 
     assert!(
@@ -418,7 +418,7 @@ fn each_drive_key_is_sealed_to_the_agent_and_the_coordinator_never_sees_it() {
 
     let [(_, grants)] = world.directory.agent_grants().try_into().unwrap();
     let [grant] = grants.try_into().unwrap();
-    let key = world.notes.drive.key.to_bytes();
+    let key = world.notes.drive.keys.newest().to_bytes();
 
     assert_eq!(grant.generation, world.notes.generation);
     assert!(!grant.sealed_key.windows(32).any(|w| w == key));
