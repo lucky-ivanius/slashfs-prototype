@@ -98,8 +98,8 @@ pub struct AgentDriveRecord {
     pub generation: u32,
     /// The Drive Key, with the Drive's name, sealed to the Agent.
     pub sealed_key: Vec<u8>,
-    /// Each earlier Drive Key, encrypted under the one after it: the one generation 2
-    /// holds first (ADR-0017).
+    /// Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
+    /// oldest first (ADR-0017).
     pub previous_keys: Vec<Vec<u8>>,
     /// The Head, or `None` before the Drive's first Commit.
     pub head: Option<Head>,

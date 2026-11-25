@@ -111,8 +111,8 @@ pub struct DriveRecord {
     /// The Drive Key, with the Drive's name, wrapped under the Workspace Key, as a Member's
     /// Mac sealed it.
     pub wrapped_key: Vec<u8>,
-    /// Each earlier Drive Key, encrypted under the one after it: the one generation 2
-    /// holds first (ADR-0017). Empty at the first generation.
+    /// Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
+    /// oldest first (ADR-0017). Empty at the first generation.
     pub previous_keys: Vec<Vec<u8>>,
     /// Whether someone lost access to the Drive since `generation` was made, so a Member's
     /// app should make the next one.

@@ -209,7 +209,7 @@ unwrapped keys. It provides:
   - `PUT /v1/drives/:driveId/head` moves the Head by compare-and-swap. The body names the Head
     the Commit started from (`null` before the first Commit), the new Head and the Drive Key
     Generation it was sealed with. If the Head has moved on, it refuses with `head_moved` and
-    the current Head. If the generation is another than the Drive's, it refuses with
+    the current Head. If the generation is not the Drive's, it refuses with
     `old_generation`. Either way it changes nothing. A body with no generation, from a Client
     made before generations, counts as generation 1. Each move is pushed to every mount
     connected to the Drive's Live Sync WebSocket.

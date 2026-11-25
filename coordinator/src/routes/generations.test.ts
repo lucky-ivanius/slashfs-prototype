@@ -274,6 +274,24 @@ describe("POST /v1/drives/:driveId/generations", () => {
     expect(await getDrive(staying, id)).toMatchObject({ generation: 1, sealedKey: sealedKey(1) });
   });
 
+  it("must also be sealed to an Agent made while the generation was needed", async () => {
+    const admin = await newAdmin();
+    const id = await newDrive(admin);
+    await removeAgent(admin, await makeAgent(admin, [id]));
+    const latecomer = await makeAgent(admin, [id]);
+
+    expect(await getDrive(admin, id)).toMatchObject({
+      agents: [{ agentId: latecomer.agentId, publicKey: latecomer.publicKey }],
+    });
+    const without = await addGeneration(admin, id, generation(2, []));
+    const with_ = await addGeneration(admin, id, generation(2, [latecomer]));
+
+    expect(without.status).toBe(409);
+    expect(await without.json()).toMatchObject({ error: "agents_changed" });
+    expect(with_.status).toBe(200);
+    expect(await getDrive(latecomer, id)).toMatchObject({ generation: 2, sealedKey: sealedKey(2) });
+  });
+
   it("is for Members only, and answers for another account's Drive as if it didn't exist", async () => {
     const admin = await newAdmin();
     const other = await newAdmin();

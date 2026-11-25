@@ -80,8 +80,8 @@ export type DriveRecord = {
   generation: number;
   wrappedKey: Hex;
   /**
-   * Each earlier Drive Key, encrypted under the one after it: the one generation 2 holds
-   * first. Empty at the first generation.
+   * Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
+   * oldest first. Empty at the first generation.
    */
   previousKeys: Hex[];
   /** Whether someone lost access since `generation` was made. */
@@ -300,7 +300,9 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     if (!drive.needsGeneration || next.generation !== drive.generation + 1) {
       return { outcome: "old_generation" };
     }
-    const grants = this.#grants();
+    // The Agents listed to seal to: a grant with no public key belongs to no Agent of the
+    // Workspace any more, which can't sign in, so it is left at its generation.
+    const grants = this.#grants().filter(([, grant]) => grant.publicKey !== undefined);
     const sealedTo = new Map(next.agents.map((a) => [a.agentId, a.sealedKey]));
     if (sealedTo.size !== grants.length || grants.some(([id]) => !sealedTo.has(id))) {
       return { outcome: "agents_changed" };

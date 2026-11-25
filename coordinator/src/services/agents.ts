@@ -244,8 +244,8 @@ async function takeApart(
   agent: AgentRecord,
   remaining?: { agentId: Hex; publicKey: Hex }[],
 ): Promise<void> {
-  await env.WORKSPACE_STATE.getByName(agent.workspaceId).removeAgent(agent.agentId);
-  await env.AGENT_KEY.getByName(agent.keyHash).forget();
+  // The Drives first and the Workspace last: if a Drive fails, the Agent is still listed,
+  // and removing it again marks every Drive that still needs it.
   await Promise.all(
     agent.drives.map(({ driveId }) => {
       const drive = env.DRIVE_STATE.getByName(driveId);
@@ -254,6 +254,8 @@ async function takeApart(
         : drive.removeAgent(agent.agentId, remaining);
     }),
   );
+  await env.AGENT_KEY.getByName(agent.keyHash).forget();
+  await env.WORKSPACE_STATE.getByName(agent.workspaceId).removeAgent(agent.agentId);
 }
 
 /** What an Admin sees of an Agent: everything but its key's ID and hash. */

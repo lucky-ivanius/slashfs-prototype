@@ -109,7 +109,7 @@ struct Followed<'a, S> {
 impl<S: Storage + Send + Sync + 'static> Followed<'_, S> {
     /// Takes the newest keys when the Drive has a newer generation than the view, making it
     /// first if the Drive needs one and this is a Member's mount.
-    fn keys(&self, generation: u32, needed: bool) -> Result<()> {
+    fn take_generation(&self, generation: u32, needed: bool) -> Result<()> {
         let make = needed && self.opener.is_member();
         if !make && generation <= self.view.generation() {
             return Ok(());
@@ -183,7 +183,7 @@ fn follow<S: Storage + Send + Sync + 'static>(
         if let Heard::Generation { generation, needed } = said {
             // A Commit sealed with old keys is refused and sealed again, so a failure here
             // loses nothing; the next connection says the generation again.
-            if let Err(error) = drive.keys(generation, needed) {
+            if let Err(error) = drive.take_generation(generation, needed) {
                 tracing::warn!(
                     error = format!("{error:#}"),
                     "could not take the Drive's new Drive Key Generation yet"

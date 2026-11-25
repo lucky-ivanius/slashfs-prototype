@@ -37,8 +37,8 @@ pub struct SealedKeys {
     pub generation: u32,
     /// The newest Drive Key, with the Drive's name, wrapped or sealed.
     pub key: Vec<u8>,
-    /// Each earlier Drive Key, encrypted under the one after it, the one generation 2 holds
-    /// first.
+    /// Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
+    /// oldest first.
     pub previous_keys: Vec<Vec<u8>>,
     /// Whether the Drive needs a new generation. Always false for an Agent, which can't make
     /// one.
