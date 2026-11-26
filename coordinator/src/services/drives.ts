@@ -82,22 +82,27 @@ export async function createDrive(
         `the Workspace already has ${MAX_DRIVES_PER_WORKSPACE} Drives, the most one may have`,
       );
     default: {
-      const _exhaustive: never = added.outcome;
+      const _exhaustive: never = added;
       return _exhaustive;
     }
   }
-  const result = await env.DRIVE_STATE.getByName(driveId).create(
-    workspaceId,
-    driveId,
-    generation,
-    wrappedKey,
-  );
+  const state = env.DRIVE_STATE.getByName(driveId);
+  const result = await state.create(workspaceId, driveId, generation, wrappedKey);
   if (result.outcome === "taken") {
     if (!result.yours) {
       // Listed above for nothing: the Drive is another Workspace's.
       await workspace.removeDrive(driveId);
     }
     throw new CoordinatorError(409, "drive_exists", `a Drive with ID ${driveId} exists`);
+  }
+  if (added.outcome === "added" && added.nextGeneration !== null) {
+    // A removed Member still has the Workspace Key this Drive's key is wrapped under, so it
+    // needs a new one too, once the Workspace has its next Workspace Key (ADR-0017).
+    await state.requireWorkspaceGeneration(added.nextGeneration);
+    const drive = await state.get([workspaceId]);
+    if (drive !== null) {
+      return { created: result.outcome === "created", drive };
+    }
   }
   return { created: result.outcome === "created", drive: result.drive };
 }
@@ -209,11 +214,14 @@ export async function moveHead(
 /**
  * Stores the next Drive Key Generation of `driveId` that the Member `userId` made, if the
  * Drive still needs it (ADR-0017). Every mount of the Drive hears of it through Live Sync.
+ * It must be wrapped under the Workspace's newest Workspace Key, and not while the Workspace
+ * needs a new one, which a removed Member would not get.
  *
  * @throws {CoordinatorError} 404 if `userId` reaches no such Drive; 409 `old_generation` if
  *   the Drive is not at the generation before it, or needs none, as when another app made
- *   it first; 409 `agents_changed` if it isn't sealed to exactly the Drive's Agents.
- *   Nothing changes then.
+ *   it first, or if it is wrapped under a Workspace Key that is not the Workspace's newest;
+ *   409 `agents_changed` if it isn't sealed to exactly the Drive's Agents. Nothing changes
+ *   then.
  */
 export async function addGeneration(
   env: CloudflareBindings,
@@ -222,6 +230,20 @@ export async function addGeneration(
   next: NewGeneration,
 ): Promise<DriveRecord> {
   const state = env.DRIVE_STATE.getByName(driveId);
+  const drive = await reaching<DriveRecord | null>(
+    env,
+    userId,
+    async (reachable) => state.get(reachable),
+    (found) => found !== null,
+  );
+  if (drive === null) {
+    throw driveNotFound(driveId);
+  }
+  const workspace = await env.WORKSPACE_STATE.getByName(drive.workspaceId).get();
+  const needed = workspace !== null && !workspace.personal && workspace.needsGeneration === true;
+  if (workspace === null || needed || next.workspaceGeneration !== workspace.generation) {
+    throw oldWorkspaceKey();
+  }
   const result = await reaching<AddGenerationResult>(
     env,
     userId,
@@ -247,11 +269,23 @@ export async function addGeneration(
         "the new Drive Key Generation must be sealed to exactly the Drive's Agents; read the " +
           "Drive again; nothing was changed",
       );
+    case "old_workspace_key":
+      throw oldWorkspaceKey();
     default: {
       const _exhaustive: never = result;
       return _exhaustive;
     }
   }
+}
+
+/** The refusal for a Drive Key wrapped under a Workspace Key that is not the newest. */
+function oldWorkspaceKey(): CoordinatorError {
+  return new CoordinatorError(
+    409,
+    "old_generation",
+    "the new Drive Key must be wrapped under the Workspace's newest Workspace Key, made once " +
+      "it needs no new one; read the Workspace again; nothing was changed",
+  );
 }
 
 /**

@@ -13,12 +13,16 @@
 
 import type { Hex } from "viem";
 
-import type { WorkspaceRecord } from "../durable-objects/workspace-state.ts";
+import type {
+  NewWorkspaceGeneration,
+  WorkspaceRecord,
+} from "../durable-objects/workspace-state.ts";
 import { addOrganizationMember, createOrganization, findUserByEmail } from "../lib/clerk.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import {
   type Membership,
   forgetMemberships,
+  membershipOf,
   memberships,
   personalWorkspaceId,
   requireAdmin,
@@ -28,8 +32,15 @@ import {
 /** What setting a Workspace up did: `created` is false when a retry found it set up. */
 export type CreatedWorkspace = { created: boolean; workspace: ListedWorkspace };
 
-/** A Workspace as one of its Members lists it: its keys, its name and their role. */
-export type ListedWorkspace = WorkspaceRecord & Pick<Membership, "name" | "admin">;
+/**
+ * A Workspace as one of its Members lists it: its keys, its name and their role, and, while
+ * it needs a new generation of its Workspace Key, the Members to seal it to.
+ */
+export type ListedWorkspace = WorkspaceRecord &
+  Pick<Membership, "name" | "admin"> & { members?: MemberKey[] };
+
+/** A Member a new Workspace Key is to be sealed to. */
+export type MemberKey = { userId: string; publicKey: Hex };
 
 /** The caller's Workspaces that are set up, and whether they may make more. */
 export type WorkspaceList = { workspaces: ListedWorkspace[]; canCreateWorkspaces: boolean };
@@ -136,16 +147,86 @@ export async function listWorkspaces(
 ): Promise<WorkspaceList> {
   const { workspaces, canCreateWorkspaces } = await memberships(env, userId);
   const listed = await Promise.all(
-    workspaces.map(async (membership): Promise<ListedWorkspace | null> => {
-      const workspace = await env.WORKSPACE_STATE.getByName(membership.workspaceId).forMember(
-        userId,
-      );
-      return workspace === null
-        ? null
-        : { ...workspace, name: membership.name, admin: membership.admin };
-    }),
+    workspaces.map((membership) => listedWorkspace(env, userId, membership)),
   );
   return { workspaces: listed.filter((w) => w !== null), canCreateWorkspaces };
+}
+
+/**
+ * Keeps the next generation of the shared Workspace `workspaceId`'s Workspace Key, which the
+ * Member `userId`'s app made once a Member was removed (ADR-0017), and returns the Workspace
+ * as `userId` sees it then.
+ *
+ * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is no Member of it, or it
+ *   is personal or not set up; 409 `old_generation` if it needs no new generation or is not
+ *   at the one before, as when another app made it first; 409 `members_changed` if it isn't
+ *   sealed to exactly the Members the Workspace keeps a key for. Nothing changes then.
+ */
+export async function addWorkspaceGeneration(
+  env: CloudflareBindings,
+  userId: string,
+  workspaceId: string,
+  next: NewWorkspaceGeneration,
+): Promise<ListedWorkspace> {
+  const membership = await membershipOf(env, userId, workspaceId);
+  if (membership === null || membership.personal) {
+    throw workspaceNotFound(workspaceId);
+  }
+  const added = await env.WORKSPACE_STATE.getByName(workspaceId).addGeneration(next);
+  switch (added.outcome) {
+    case "added":
+      break;
+    case "not_found":
+      throw workspaceNotFound(workspaceId);
+    case "old_generation":
+      throw new CoordinatorError(
+        409,
+        "old_generation",
+        "the Workspace is not waiting for this generation of its Workspace Key; another app " +
+          "may have made it first, so read the Workspace again; nothing was changed",
+      );
+    case "members_changed":
+      throw new CoordinatorError(
+        409,
+        "members_changed",
+        "the new Workspace Key must be sealed to exactly the Workspace's Members; read the " +
+          "Workspace again; nothing was changed",
+      );
+    default: {
+      const _exhaustive: never = added.outcome;
+      return _exhaustive;
+    }
+  }
+  const workspace = await listedWorkspace(env, userId, membership);
+  if (workspace === null) {
+    throw workspaceNotFound(workspaceId);
+  }
+  return workspace;
+}
+
+/** The Workspace of `membership` as `userId` lists it, or null if it isn't set up. */
+async function listedWorkspace(
+  env: CloudflareBindings,
+  userId: string,
+  membership: Membership,
+): Promise<ListedWorkspace | null> {
+  const state = env.WORKSPACE_STATE.getByName(membership.workspaceId);
+  const workspace = await state.forMember(userId);
+  if (workspace === null) {
+    return null;
+  }
+  const listed: ListedWorkspace = { ...workspace, name: membership.name, admin: membership.admin };
+  if (workspace.needsGeneration) {
+    const ids = await state.members();
+    const keys = await Promise.all(
+      ids.map(async (id) => ({
+        userId: id,
+        publicKey: await env.ACCOUNT_STATE.getByName(id).publicKey(),
+      })),
+    );
+    listed.members = keys.filter((m): m is MemberKey => m.publicKey !== null);
+  }
+  return listed;
 }
 
 /**

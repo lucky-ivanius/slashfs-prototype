@@ -35,6 +35,7 @@ async function newDrive(authorization: string, id: Hex, key: Hex = wrappedKey(1)
     workspaceId: await personalWorkspace(authorization),
     driveId: id,
     generation: 1,
+    workspaceGeneration: 1,
     wrappedKey: key,
   };
 }
@@ -45,6 +46,7 @@ function record(workspaceId: string, id: Hex, key: Hex = wrappedKey(1), at: unkn
     workspaceId,
     driveId: id,
     generation: 1,
+    workspaceGeneration: 1,
     wrappedKey: key,
     previousKeys: [],
     needsGeneration: false,

@@ -2,7 +2,8 @@
  * The bodies of the Drive routes (SPEC §4.2, §5.1).
  *
  * A Drive is created in a Workspace with its ID and its Drive Key wrapped under the
- * Workspace Key, for the Workspace's current Drive Key Generation (ADR-0016):
+ * Workspace Key, naming the Workspace Key's generation, which must be the Workspace's
+ * current one (ADR-0016). The Drive starts at the first Drive Key Generation:
  *
  * ```json
  * { "workspaceId": "user_…", "driveId": "0x<32 bytes>", "generation": 1,
@@ -22,11 +23,14 @@
  * ```
  *
  * A Member's app makes a Drive's next generation once someone lost access to it: the new
- * Drive Key wrapped under the Workspace Key, the Drive's current Drive Key encrypted under
- * the new one, and the new one sealed to each of the Drive's Agents:
+ * Drive Key wrapped under the Workspace's newest Workspace Key, whose generation it names
+ * (1 if it names none, as Clients made before Members could be removed don't), the Drive's
+ * current Drive Key encrypted under the new one, and the new one sealed to each of the
+ * Drive's Agents:
  *
  * ```json
- * { "generation": 2, "wrappedKey": "0x<72 to 512 bytes>", "previousKey": "0x<72 bytes>",
+ * { "generation": 2, "workspaceGeneration": 1, "wrappedKey": "0x<72 to 512 bytes>",
+ *   "previousKey": "0x<72 bytes>",
  *   "agents": [{ "agentId": "0x<16 bytes>", "sealedKey": "0x<80 to 512 bytes>" }] }
  * ```
  */
@@ -45,7 +49,7 @@ export type Head = { txSeq: number; offset: number; length: number };
 export type CreateDriveRequest = {
   workspaceId: string;
   driveId: Hex;
-  /** The Drive Key Generation the key was wrapped for, from 1. */
+  /** The generation of the Workspace Key the key was wrapped under, from 1. */
   generation: number;
   wrappedKey: Hex;
 };
@@ -83,7 +87,7 @@ export function parseCreateDrive(body: unknown): CreateDriveRequest {
   const driveId = parseDriveId(body.driveId);
   const { generation, wrappedKey } = body;
   if (!isCount(generation) || generation === 0) {
-    throw badRequest("generation must be the Drive Key Generation, from 1");
+    throw badRequest("generation must be the Workspace Key's generation, from 1");
   }
   return { workspaceId, driveId, generation, wrappedKey: parseWrappedKey(wrappedKey) };
 }
@@ -116,6 +120,12 @@ export function parseNewGeneration(body: unknown): NewGeneration {
   if (!isCount(generation) || generation < 2) {
     throw badRequest("generation must be the new Drive Key Generation, from 2");
   }
+  const workspaceGeneration = body.workspaceGeneration ?? 1;
+  if (!isCount(workspaceGeneration) || workspaceGeneration === 0) {
+    throw badRequest(
+      "workspaceGeneration must be the generation of the Workspace Key the key is wrapped under",
+    );
+  }
   const wrappedKey = parseWrappedKey(body.wrappedKey);
   if (!isHexBytes(previousKey, PREVIOUS_KEY_BYTES, PREVIOUS_KEY_BYTES)) {
     throw badRequest(`previousKey must be ${PREVIOUS_KEY_BYTES} bytes of 0x-prefixed hex`);
@@ -134,6 +144,7 @@ export function parseNewGeneration(body: unknown): NewGeneration {
   }
   return {
     generation,
+    workspaceGeneration,
     wrappedKey,
     previousKey: previousKey.toLowerCase() as Hex,
     agents: sealed,

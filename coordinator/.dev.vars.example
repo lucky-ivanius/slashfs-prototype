@@ -13,3 +13,7 @@ SPONSOR_PRIVATE_KEY=
 # The Clerk development instance's secret key (Clerk Dashboard > Configure > API keys),
 # which lets the Coordinator fetch the keys that sign sign-in tokens. Starts with sk_test_.
 CLERK_SECRET_KEY=
+# The signing secret of the Clerk development instance's webhook endpoint (Clerk Dashboard >
+# Configure > Webhooks > the endpoint > Signing Secret), which checks that a webhook came
+# from Clerk. Starts with whsec_.
+CLERK_WEBHOOK_SIGNING_SECRET=
