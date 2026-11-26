@@ -8,9 +8,8 @@
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
 > Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
 > Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
-> (#85). Removing an Agent starts a new Drive Key Generation since #86, and shared Workspaces
-> arrived in #87; removing a Member follows in #88. The Coordinator was
-> called the
+> (#85). Removing an Agent starts a new Drive Key Generation since #86, shared Workspaces
+> arrived in #87, and removing a Member in Clerk in #88. The Coordinator was called the
 > Relayer (`relayer/`) until #76 renamed it.
 
 ---
@@ -227,7 +226,9 @@ unwrapped keys. It provides:
     `{ "type": "current", "head": … }` first and in answer to `{ "type": "ask" }`, and
     `{ "type": "head", "head": … }` on every move, in the order the Head moved. After the
     first `current`, and whenever either changes, it sends
-    `{ "type": "generation", "generation": …, "needsGeneration": … }`.
+    `{ "type": "generation", "generation": …, "needsGeneration": … }`. A Member removed from
+    the Workspace hears `{ "type": "removed" }`, and an Agent's or a Member's socket is then
+    closed with code 4001.
   - `PUT /v1/account/key` stores the caller's X25519 public key, sent the first time a Mac
     sets the account up. The same key again changes nothing; another one is refused with
     `account_key_exists`, which tells a second Mac setting up the account at the same time
@@ -289,8 +290,33 @@ unwrapped keys. It provides:
     Dropping an entry counts a version up, so an answer Clerk gave before the change is
     never kept after it. A call about one Drive of the caller's personal Workspace (reading
     it, moving its Head, Live Sync, Commits, creating it) needs no word from Clerk, so a
-    mount of a personal Drive keeps working while Clerk is down; listing Drives still asks. Clerk's webhook, which drops an entry for a removed Member, is added
-    by #88.
+    mount of a personal Drive keeps working while Clerk is down; listing Drives still asks.
+  - `POST /v1/webhooks/clerk` takes Clerk's webhooks, which need no sign-in. Each is checked
+    against the endpoint's signing secret (`CLERK_WEBHOOK_SIGNING_SECRET`, Standard Webhooks
+    through Svix). One that doesn't check, or was sent more than 5 minutes either side of
+    now, is refused with `bad_webhook`. The Workspace remembers each message ID it took for
+    10 minutes, and one sent again is refused with `webhook_replayed`. Either way nothing
+    changes. Only `organizationMembership.deleted` does anything (§5.6): it drops the
+    Member's cache entry and their sealed Workspace Key, sends `{ "type": "removed" }` to
+    their Live Sync sockets on the Workspace's Drives and closes them with code 4001, and,
+    if a Workspace Key had been sealed to them, marks the Workspace and each of its Drives
+    as needing a new generation. A failure part-way forgets the message ID, so Clerk's
+    retry finishes it.
+  - While a shared Workspace needs a new generation, `GET /v1/workspaces` lists its
+    `members`, the `userId` and `publicKey` of each Member it keeps a sealed key for. Every
+    Workspace also has `previousKeys`, each earlier Workspace Key encrypted under the one
+    after it, and `needsGeneration`. `POST /v1/workspaces/:workspaceId/generations` stores the
+    next one, for any of its Members: the generation, the current Workspace Key encrypted
+    under the new one (`previousKey`), and the new one sealed to each Member. It is stored
+    only if the Workspace needs it and is still at the generation before (`old_generation`
+    otherwise), and only if it is sealed to exactly those Members (`members_changed`
+    otherwise).
+  - Each Drive records `workspaceGeneration`, the generation of the Workspace Key its newest
+    Drive Key is wrapped under. `POST /v1/drives` names the Workspace Key's generation, and
+    the Drive starts at the first Drive Key Generation. A Drive's next generation names its
+    `workspaceGeneration` too (1 if it names none), and is refused with `old_generation`
+    unless that is the Workspace's newest and the Workspace needs no new one. A Drive made
+    while the Workspace waits for its new Workspace Key needs a new generation too.
 
 ## 5. Data model and flows
 
@@ -458,6 +484,15 @@ files only.
      generation and stores it, only if the Workspace is still at the old one; the others
      fetch it. For a removed Member that is a new Workspace Key and a new Drive Key for every
      Drive. For a removed Agent it is a new Drive Key for each of its Drives.
+
+     The Workspace Key and the Drive Keys live in separate Durable Objects, so they are
+     stored one after the other. The app stores the new Workspace Key first, sealed to every
+     Member left and holding the previous one encrypted under it, so the newest Workspace
+     Key opens every older one. Each Drive then gets its new Drive Key wrapped under it,
+     through the same step as for a removed Agent. A Drive an app didn't reach stays marked,
+     and the next Member's mount of it finishes it. A Member's app that meets a Drive Key
+     wrapped under a newer Workspace Key than it has fetches that Workspace Key first.
+     Only a Member removed after a Workspace Key was sealed to them starts a new generation.
   3. The Coordinator refuses Head moves sealed with an older generation (`old_generation`).
      The writer seals its Pending data again under the new one and Commits again, so nothing
      is lost.
@@ -571,8 +606,10 @@ so that it can stop a logout, restart or shutdown (§5.7).
   when the user is an Admin of several. It says first that they will read and change every
   Drive in the Workspace, and see its past versions too, files deleted before they joined
   included.
-- **Notices.** When the account is removed from a Workspace, a notification says its Drives
-  were unmounted.
+- **Notices.** When the account is removed from a Workspace, a notification names the
+  Workspace and says each of its Drives was unmounted from this Mac, and how much of what
+  wasn't uploaded is lost. The Drive's toggle goes off, and the Drives are listed again, so
+  the Workspace's leave the menu.
 - **Agents window** (Admins only): lists the Agents of every Workspace the user is an Admin
   of, newest first, each with its name, its Drives, their access and when it last connected.
   "New Agent…" asks for a name and, for each Drive of those Workspaces, "Not used",

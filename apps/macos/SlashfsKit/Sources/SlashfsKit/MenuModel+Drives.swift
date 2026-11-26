@@ -57,7 +57,7 @@ extension MountReport {
     /// Whether the mount is over.
     var isOver: Bool {
         switch state {
-        case .unmounted, .failed: true
+        case .unmounted, .failed, .removed: true
         case .mounting, .mounted, .unmounting: false
         }
     }
@@ -66,7 +66,7 @@ extension MountReport {
     var isMounted: Bool {
         switch state {
         case .mounted: true
-        case .mounting, .unmounting, .unmounted, .failed: false
+        case .mounting, .unmounting, .unmounted, .failed, .removed: false
         }
     }
 }
@@ -162,6 +162,7 @@ extension MenuModel {
         let endedHere = unmountedHere.filter { mounts[$0]?.isOver ?? true }
         unmountedHere.subtract(endedHere)
         guard case .signedIn = signIn, !isUnmountingAll else { return }
+        tellRemovals(in: reports, earlier: earlier)
         for report in reports where report.state == .unmounted && !endedHere.contains(report.driveId) {
             // The app didn't unmount it, so the user did, as with Eject in Finder.
             if let before = earlier[report.driveId], !before.isOver, toggledOn.contains(report.driveId) {
@@ -171,6 +172,48 @@ extension MenuModel {
         openMountedDrives()
         checkSetUpDrivesOpened()
         refreshRecoveryKeyReminderOnceMounted()
+    }
+
+    /// Tells the user, once per mount, about each Drive the Client unmounted because the
+    /// account was removed from its Workspace, and stops mounting it. The Drives are listed
+    /// again, so the Workspace's go from the menu.
+    private func tellRemovals(in reports: [MountReport], earlier: [String: MountReport]) {
+        var removed = false
+        for report in reports where report.state == .removed && earlier[report.driveId]?.state != .removed {
+            removed = true
+            remember(report.driveId, on: false)
+            notify(removalNotice(report.driveId, lost: earlier[report.driveId]))
+        }
+        if removed {
+            Task { await listDrives() }
+        }
+    }
+
+    private func removalNotice(_ id: String, lost before: MountReport?) -> Notice {
+        let drive = name(of: id)
+        let workspace: String
+        if case .listed(let list) = drives,
+            let workspaceId = list.drives.first(where: { $0.id == id })?.workspaceId,
+            let info = list.workspaces.first(where: { $0.id == workspaceId })
+        {
+            workspace = name(of: info)
+        } else {
+            workspace = String(localized: "its Workspace")
+        }
+        let unmounted = String(localized: "\(drive) was unmounted from this Mac.")
+        let body: String
+        switch before {
+        case .some(let report) where report.pendingBytes > 0:
+            body = String(
+                localized:
+                    "\(unmounted) \(format.size(report.pendingBytes)) of changes to it weren’t uploaded, and are lost.")
+        case .some(let report) where report.pending:
+            body = String(localized: "\(unmounted) Changes to it that weren’t uploaded are lost.")
+        default:
+            body = unmounted
+        }
+        return Notice(
+            id: "removed-\(id)", title: String(localized: "You were removed from \(workspace)"), body: body)
     }
 
     func remember(_ id: String, on: Bool) {
@@ -295,7 +338,7 @@ extension MenuModel {
         case .unmounting where report.pending:
             return left.map { String(localized: "Not mounted · Uploading \($0)…") }
                 ?? String(localized: "Not mounted · Uploading changes…")
-        case .unmounting, .unmounted, .failed:
+        case .unmounting, .unmounted, .failed, .removed:
             return String(localized: "Not mounted")
         }
     }

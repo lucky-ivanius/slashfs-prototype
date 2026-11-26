@@ -21,7 +21,7 @@ The user's secret from which their account's key pair comes, and that opens thei
 _Avoid_: Account key, password
 
 **Workspace Key**:
-The secret that opens the Drive Keys of one Workspace's Drives, sealed to each Member's public key.
+The secret that opens the Drive Keys of one Workspace's Drives, sealed to each Member's public key. Removing a Member replaces it with a new one that can open the ones before it.
 _Avoid_: Team key, group key
 
 **Drive Key**:

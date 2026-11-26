@@ -242,3 +242,71 @@ struct MenuModelWorkspacesTests {
         #expect(model.agentProblem?.title == "Pick Drives of one Workspace")
     }
 }
+
+@MainActor
+struct MenuModelMemberRemovalTests {
+    let client = FakeClient(account: Account(name: "Ada Lovelace"))
+    let toggles = MemoryToggles(["plans"])
+    let notices = NoticeBox()
+
+    static let acme = WorkspaceInfo(id: "org_acme", name: "Acme", personal: false, admin: false)
+    static let plans = DriveInfo(id: "plans", name: "Plans", workspaceId: "org_acme")
+
+    init() {
+        client.belong(to: [Self.acme])
+        client.have([Self.plans])
+    }
+
+    func started() async -> MenuModel {
+        let notices = notices
+        let model = MenuModel(
+            client: client, toggles: toggles, progress: MemoryOnboarding(),
+            format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
+            notify: { notices.all.append($0) },
+            openURL: { _ in })
+        await model.start()
+        return model
+    }
+
+    @Test func aDriveUnmountedBecauseTheAccountWasRemovedSaysSoAndIsToggledOff() async throws {
+        let model = await started()
+        client.report("plans", .mounted, pendingBytes: 2_000_000, pending: true)
+        try await waitUntil { model.mounts["plans"]?.state == .mounted }
+
+        client.report("plans", .removed)
+        try await waitUntil { !notices.all.isEmpty }
+
+        #expect(
+            notices.all == [
+                Notice(
+                    id: "removed-plans",
+                    title: "You were removed from Acme",
+                    body:
+                        "Plans was unmounted from this Mac. 2 MB of changes to it weren’t uploaded, and are lost."
+                )
+            ])
+        #expect(toggles.driveIDs.isEmpty)
+    }
+
+    @Test func aRemovalWithNothingLeftToUploadSaysOnlyThatTheDriveWasUnmounted() async throws {
+        let model = await started()
+        client.report("plans", .mounted)
+        try await waitUntil { model.mounts["plans"]?.state == .mounted }
+
+        client.report("plans", .removed)
+        try await waitUntil { !notices.all.isEmpty }
+
+        #expect(notices.all.map(\.body) == ["Plans was unmounted from this Mac."])
+    }
+
+    @Test func aRemovedMountIsToldOnce() async throws {
+        let model = await started()
+        client.report("plans", .removed)
+        try await waitUntil { !notices.all.isEmpty }
+
+        client.report("plans", .removed, pendingBytes: 1)
+        try await waitUntil { model.mounts["plans"]?.pendingBytes == 1 }
+
+        #expect(notices.all.count == 1)
+    }
+}
