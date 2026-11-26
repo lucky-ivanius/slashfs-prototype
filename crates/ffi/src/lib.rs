@@ -6,8 +6,9 @@
 //! cases a UI can tell apart; the app words them itself, as it words everything else.
 //!
 //! The Drives are in [`drives`]: listing them, mounting and unmounting them by Drive ID, and
-//! a [`MountListener`] that hears about every mount as it changes. The Agents window's
-//! calls are in [`agents`].
+//! a [`MountListener`] that hears about every mount as it changes. Making shared Workspaces
+//! and adding their Members is in [`workspaces`]. The Agents window's calls are in
+//! [`agents`].
 //!
 //! Sign-in takes three calls: [`Client::begin_sign_in`] starts listening for the browser
 //! and returns Clerk's sign-in page for the app to open, [`Client::finish_sign_in`] waits
@@ -30,14 +31,17 @@ use slashfs_client::drives::{DriveError, NameProblem};
 use slashfs_client::network::Services;
 use slashfs_client::recovery::RecoveryKeyError;
 use slashfs_client::sign_in::{self, CancelSignIn, ClerkApp, SignIn, SignInError};
+use slashfs_client::workspaces::WorkspaceError;
 
 mod agents;
 mod drives;
 #[cfg(target_os = "macos")]
 mod keychain;
+mod workspaces;
 
 pub use agents::{AgentAccess, AgentDriveChoice, AgentDriveInfo, AgentInfo, CreatedAgent};
 pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, RecoveryKey};
+pub use workspaces::WorkspaceInfo;
 
 uniffi::setup_scaffolding!();
 
@@ -139,6 +143,28 @@ pub enum ClientError {
     /// No Drive was chosen for a new Agent.
     #[error("an Agent needs at least one Drive")]
     AgentNeedsDrives,
+    /// The Drives chosen for a new Agent are in more than one Workspace; an Agent belongs
+    /// to one.
+    #[error("an Agent's Drives must all be in one Workspace")]
+    AgentDrivesInSeveralWorkspaces,
+    /// The name can't be a Workspace's name.
+    #[error("that can't be a Workspace name: {problem:?}")]
+    WorkspaceNameInvalid {
+        /// What is wrong with it.
+        problem: DriveNameProblem,
+    },
+    /// The account may not make shared Workspaces yet, as in the alpha.
+    #[error("shared Workspaces are not open yet")]
+    WorkspacesOff,
+    /// The account is no Admin of the Workspace, so it can't add Members or Agents.
+    #[error("only the Workspace's Admins can do this")]
+    NotAdmin,
+    /// No slashfs account has this email address.
+    #[error("no slashfs account has this email address")]
+    AccountNotFound,
+    /// The account with this email has never set slashfs up, so it can't be added yet.
+    #[error("this account hasn't set slashfs up yet")]
+    AccountNotSetUp,
     /// Anything else, such as the network or the Keychain failing.
     #[error("{detail}")]
     Failed {
@@ -249,7 +275,20 @@ impl From<anyhow::Error> for ClientError {
                 };
             }
             Some(AgentError::NoDrives) => return Self::AgentNeedsDrives,
+            Some(AgentError::SeveralWorkspaces) => return Self::AgentDrivesInSeveralWorkspaces,
             _ => {}
+        }
+        match error.downcast_ref::<WorkspaceError>() {
+            Some(WorkspaceError::InvalidName { problem, .. }) => {
+                return Self::WorkspaceNameInvalid {
+                    problem: (*problem).into(),
+                };
+            }
+            Some(WorkspaceError::WorkspacesOff) => return Self::WorkspacesOff,
+            Some(WorkspaceError::NotAdmin) => return Self::NotAdmin,
+            Some(WorkspaceError::AccountNotFound) => return Self::AccountNotFound,
+            Some(WorkspaceError::AccountNotSetUp) => return Self::AccountNotSetUp,
+            Some(WorkspaceError::NoSuchWorkspace) | None => {}
         }
         if let Some(problem) = error.downcast_ref::<RecoveryKeyError>() {
             return Self::RecoveryKeyInvalid {

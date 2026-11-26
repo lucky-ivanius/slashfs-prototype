@@ -185,8 +185,17 @@ private struct NewAgentPane: View {
                 ForEach(Array(model.agentDriveOptions.enumerated()), id: \.element.id) { index, drive in
                     if index > 0 { Hairline() }
                     HStack {
-                        Text(verbatim: drive.name)
-                            .font(.system(size: 13, weight: .medium))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: drive.name)
+                                .font(.system(size: 13, weight: .medium))
+                            if model.groupsByWorkspace,
+                                let workspace = model.workspaces.first(where: { $0.id == drive.workspaceId })
+                            {
+                                Text(verbatim: model.name(of: workspace))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Brand.ash)
+                            }
+                        }
                         Spacer()
                         Picker(String(localized: "Access to \(drive.name)"), selection: choice(for: drive.id)) {
                             Text("Not used").tag(AgentAccess?.none)

@@ -17,6 +17,10 @@ public enum AgentProblem: Equatable, Sendable {
     case nameInvalid(DriveNameProblem)
     /// No Drive was picked.
     case needsDrives
+    /// The Drives picked are in more than one Workspace.
+    case severalWorkspaces
+    /// The account is no Admin of the Drives' Workspace.
+    case notAdmin
     /// Making the Agent failed some other way. It holds the Client's detail.
     case createFailed(String)
     /// Removing the Agent named `agent` failed. It holds the Client's detail.
@@ -27,6 +31,8 @@ public enum AgentProblem: Equatable, Sendable {
             switch error as? ClientError {
             case .AgentNameInvalid(let problem): .nameInvalid(problem)
             case .AgentNeedsDrives: .needsDrives
+            case .AgentDrivesInSeveralWorkspaces: .severalWorkspaces
+            case .NotAdmin: .notAdmin
             default: .createFailed(MenuModel.detail(of: error))
             }
     }
@@ -42,6 +48,8 @@ public enum AgentProblem: Equatable, Sendable {
         case .nameInvalid(.slash), .nameInvalid(.leadingDot):
             String(localized: "That can’t be an Agent name")
         case .needsDrives: String(localized: "Pick at least one Drive")
+        case .severalWorkspaces: String(localized: "Pick Drives of one Workspace")
+        case .notAdmin: String(localized: "Only the Workspace’s Admins can make its Agents")
         case .createFailed: String(localized: "Couldn’t make the Agent")
         case .removeFailed(let agent, _): String(localized: "Couldn’t remove \(agent)")
         }
@@ -50,7 +58,7 @@ public enum AgentProblem: Equatable, Sendable {
     /// The Client's detail, if there is one.
     public var detail: String? {
         switch self {
-        case .nameInvalid, .needsDrives: nil
+        case .nameInvalid, .needsDrives, .severalWorkspaces, .notAdmin: nil
         case .createFailed(let detail), .removeFailed(_, let detail): detail
         }
     }
@@ -85,10 +93,12 @@ extension MenuModel {
         }
     }
 
-    /// The Drives an Agent can be made for: the ones this Mac opens.
+    /// The Drives an Agent can be made for: the ones this Mac opens, in the Workspaces the
+    /// account is an Admin of.
     public var agentDriveOptions: [DriveInfo] {
         guard case .listed(let list) = drives else { return [] }
-        return list.drives
+        let admin = Set(list.workspaces.filter(\.admin).map(\.id))
+        return list.drives.filter { admin.contains($0.workspaceId) }
     }
 
     /// Makes an Agent called `name` for `choices`, a Drive ID and its access each. Once it is

@@ -22,9 +22,10 @@ public protocol SlashfsClient: AnyObject, Sendable {
 
     /// Every Drive on the account, as this Mac sees them.
     func drives() async throws -> DriveList
-    /// Makes a Drive called `name`. The account's first Drive also makes the Master Key,
-    /// which shows nowhere. It is not mounted.
-    func createDrive(name: String) async throws -> DriveInfo
+    /// Makes a Drive called `name` in the Workspace `workspaceId`, or with none in the
+    /// personal Workspace. The account's first Drive also makes the Master Key, which shows
+    /// nowhere. It is not mounted.
+    func createDrive(name: String, workspaceId: String?) async throws -> DriveInfo
     /// Keeps the Master Key `recoveryKey` spells, as the 24 words or the code, on this Mac,
     /// once it opens the account, and returns the Drives as this Mac now sees them. A wrong
     /// Recovery Key keeps nothing.
@@ -70,6 +71,13 @@ public protocol SlashfsClient: AnyObject, Sendable {
     func createAgent(name: String, drives: [AgentDriveChoice]) async throws -> CreatedAgent
     /// Removes an Agent. Its token stops working at once.
     func removeAgent(workspaceId: String, agentId: String) async throws
+
+    /// Makes a shared Workspace called `name`, whose first Admin is the account.
+    func createWorkspace(name: String) async throws -> WorkspaceInfo
+    /// Adds the slashfs account with the email address `email` as a Member of the shared
+    /// Workspace `workspaceId`, which the account is an Admin of. The Member reads and writes
+    /// every Drive of the Workspace, past versions included.
+    func addMember(workspaceId: String, email: String) async throws
 }
 
 extension Client: SlashfsClient {}

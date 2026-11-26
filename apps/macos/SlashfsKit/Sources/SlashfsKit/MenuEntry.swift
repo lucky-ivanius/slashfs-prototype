@@ -33,4 +33,8 @@ public enum MenuAction: Equatable, Sendable {
     case showRecoveryKey
     /// Shows the Agents window.
     case showAgents
+    /// Asks for a name and makes a shared Workspace.
+    case newWorkspace
+    /// Asks for an email address and adds that account to a shared Workspace.
+    case addMember
 }

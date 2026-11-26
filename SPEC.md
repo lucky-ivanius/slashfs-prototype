@@ -8,7 +8,8 @@
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
 > Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
 > Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
-> (#85). Removing an Agent starts a new Drive Key Generation since #86. The Coordinator was
+> (#85). Removing an Agent starts a new Drive Key Generation since #86, and shared Workspaces
+> arrived in #87; removing a Member follows in #88. The Coordinator was
 > called the
 > Relayer (`relayer/`) until #76 renamed it.
 
@@ -260,8 +261,31 @@ unwrapped keys. It provides:
     and `POST /v1/commits`. A read-only Agent's Head moves and Commits are refused with
     `read_only`, and every other route answers `not_for_agents`. Its uploads count against
     the account that owns its Workspace.
-  - Routes for Members' sealed keys and new Workspace Keys, and the Clerk webhook, are added
-    by #75's tickets.
+  - `GET /v1/workspaces` gives each Workspace's `name` (null for the personal one) and
+    whether the caller is its `admin`, and `canCreateWorkspaces`, whether Clerk lets the caller
+    make Organizations. A shared Workspace carries `sealedKey`, the Workspace Key sealed to the
+    caller, or null until an Admin seals it to them; its Drives wait until then.
+  - `POST /v1/workspaces` makes a shared Workspace from a name: a Clerk Organization whose
+    first Admin is the caller. It is refused with `workspaces_off` while Clerk's "Allow
+    user-created organizations" is off for the caller. `PUT /v1/workspaces/:workspaceId`
+    then sets it up at generation 1, for an Admin, with the Workspace Key sealed to their own
+    public key, which needs the Organization's ID first. A retry with the same key changes
+    nothing; another key is refused with `workspace_exists`.
+  - An Admin adds a Member by the email of their slashfs account.
+    `POST /v1/workspaces/:workspaceId/members/lookup` gives the account's ID and public key,
+    or `account_not_found`, or `account_not_set_up` for an account with no public key yet.
+    `PUT …/members/:userId` keeps the Workspace Key sealed to it for the Workspace's
+    generation (`old_generation` otherwise), makes the account an `org:member` in Clerk, and
+    drops the new Member's cache entry, so they reach the Workspace at once.
+  - A Member who isn't an Admin is refused with `not_admin` where only Admins may act:
+    setting a Workspace up, adding Members, and listing, making or removing Agents. Anyone
+    who isn't a Member gets `workspace_not_found`, and the Workspace's Drives answer like
+    Drives that don't exist.
+  - Membership comes from Clerk's Backend API, one call for the account's Organization
+    memberships and one for its user, kept for 5 minutes in a Durable Object per account.
+    Dropping an entry counts a version up, so an answer Clerk gave before the change is
+    never kept after it. Clerk's webhook, which drops an entry for a removed Member, is added
+    by #88.
 
 ## 5. Data model and flows
 
@@ -532,16 +556,23 @@ so that it can stop a logout, restart or shutdown (§5.7).
   - what is not yet uploaded, and when it last uploaded;
   - a submenu with "Open in Finder" and the "Mounted" toggle.
 
-  Then "New Drive…" (a new Drive starts toggled on), "Agents…" for Admins, the account with
-  Sign Out, Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
+  Then "New Drive…" (a new Drive starts toggled on, in the Workspace the user picks once
+  they belong to a shared one), "Agents…" for Admins, "New Workspace…" while the account
+  may make one, "Add Member…" for an Admin of a shared Workspace, the account with Sign Out,
+  Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
   ones at launch.
+- **Add Member…** asks for the email of the person's slashfs account, and the Workspace
+  when the user is an Admin of several. It says first that they will read and change every
+  Drive in the Workspace, and see its past versions too, files deleted before they joined
+  included.
 - **Notices.** When the account is removed from a Workspace, a notification says its Drives
   were unmounted.
-- **Agents window** (Admins only): lists each Agent, newest first, with its name, its Drives,
-  their access and when it last connected. "New Agent…" asks for a name and, for each Drive,
-  "Not used", "Read-only" or "Read and write", then shows the Agent token once with Copy,
-  with the window kept out of screen sharing. "Remove" removes the Agent after a warning that
-  its token stops working at once.
+- **Agents window** (Admins only): lists the Agents of every Workspace the user is an Admin
+  of, newest first, each with its name, its Drives, their access and when it last connected.
+  "New Agent…" asks for a name and, for each Drive of those Workspaces, "Not used",
+  "Read-only" or "Read and write", and an Agent's Drives must all be of one Workspace. It
+  then shows the Agent token once with Copy, with the window kept out of screen sharing.
+  "Remove" removes the Agent after a warning that its token stops working at once.
 - **Wording.** The UI says "uploaded", never "saved", "Commit" or "Pending", since a file is
   already saved once it is encrypted in RAM (ADR-0005). It names Members by their account name.
 - **Quit, Sign Out and updates** unmount every Drive and wait until nothing is Pending. A

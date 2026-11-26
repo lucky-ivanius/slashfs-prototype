@@ -105,7 +105,8 @@ public enum SetupProblem: Equatable, Sendable {
             case .WrongRecoveryKey: .wrongRecoveryKey
             case .Failed(let detail): .failed(detail)
             case .SignInCancelled, .SignInTimedOut, .SignInDeclined, .AgentNameInvalid,
-                .AgentNeedsDrives, nil:
+                .AgentNeedsDrives, .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid,
+                .WorkspacesOff, .NotAdmin, .AccountNotFound, .AccountNotSetUp, nil:
                 .failed(String(describing: error))
             }
     }
