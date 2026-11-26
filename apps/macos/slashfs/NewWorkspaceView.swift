@@ -22,7 +22,7 @@ struct NewWorkspaceView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(Brand.ash)
                 .padding(.top, 6)
-            TextField(String(localized: "Name, such as your team’s"), text: $name)
+            TextField(String(localized: "Name"), text: $name)
                 .modifier(BrandFieldStyle(isFocused: isFocused))
                 .focused($isFocused)
                 .onSubmit(create)
