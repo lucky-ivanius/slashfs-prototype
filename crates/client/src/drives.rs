@@ -17,7 +17,8 @@
 //!   the 24 words or the code ([`crate::recovery`]), which is how a Mac without iCloud
 //!   Keychain gets the user's Drives (SPEC §5.6).
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
-//!   Drive on the account.
+//!   Drive on the account. When two of the account's Drives share a name, the one in the
+//!   personal Workspace has it, and [`open_in`] names the Workspace to look in.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
 //!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
 //!   A Commit sealed with an older Drive Key Generation is sealed again with the newest
@@ -508,6 +509,9 @@ pub struct NamedDrive {
     pub access: DriveAccess,
     /// What opens its keys at later Drive Key Generations, on this device.
     pub opener: KeyOpener,
+    /// Who opened it: a person's Clerk user ID, or `agent_` and an Agent's ID in hex. Its
+    /// mount folder is under this account's ([`crate::mount::default_mountpoint`]).
+    pub account_id: String,
 }
 
 /// Why making or recovering a Drive failed, for a front end to tell apart. The CLI shows
@@ -525,6 +529,18 @@ pub enum DriveError {
     /// The user already has a Drive with this name.
     #[error("you already have a Drive named {0:?}")]
     NameTaken(String),
+    /// The name is a Drive's in several of the user's shared Workspaces, and in none in their
+    /// personal one, so it doesn't say which Drive.
+    #[error(
+        "{name:?} is a Drive in several of your Workspaces ({}); name one with `--workspace`",
+        workspaces.join(", ")
+    )]
+    NameInSeveralWorkspaces {
+        /// The name the user gave.
+        name: String,
+        /// The Workspaces with a Drive of that name: a shared one's name, or its ID.
+        workspaces: Vec<String>,
+    },
     /// The account has Drives this Mac's Master Key, or lack of one, does not open: the
     /// user must enter their Recovery Key first.
     #[error("{why}; run `slashfs recover` and enter your Recovery Key")]
@@ -633,6 +649,8 @@ impl OpenWorkspace {
 
 /// The account's Workspaces and Drives that `master` opens, and how many Drives it does not.
 pub(crate) struct Unlocked {
+    /// The account's Clerk user ID.
+    pub(crate) user_id: String,
     /// The personal Workspace, if it is set up and `master` opens its Workspace Key.
     pub(crate) personal: Option<OpenWorkspace>,
     /// The shared Workspaces whose Workspace Key, sealed to the account, `master` opens.
@@ -710,12 +728,14 @@ impl Unlocked {
                     generation: record.generation,
                     access: DriveAccess::ReadWrite,
                     opener,
+                    account_id: listing.user_id.clone(),
                 }),
                 None if waiting(&record.workspace_id) => {}
                 None => unopened += 1,
             }
         }
         Self {
+            user_id: listing.user_id.clone(),
             personal,
             shared,
             drives,
@@ -734,6 +754,13 @@ impl Unlocked {
             .chain(&self.shared)
             .map(OpenWorkspace::summary)
             .collect()
+    }
+
+    /// What a person calls the Workspace `workspace_id`: a shared one's name, or its ID.
+    fn label(&self, workspace_id: &str) -> String {
+        self.workspace(workspace_id)
+            .and_then(|w| w.name.clone())
+            .unwrap_or_else(|| workspace_id.to_string())
     }
 
     /// The Workspace `workspace_id`, if this Mac opens it.
@@ -869,7 +896,7 @@ pub fn create(
 }
 
 /// Makes a Drive called `name` in `workspace`, unless one of the account's Drives has that
-/// name already: each mounts at `~/slashfs/<name>`.
+/// name already, so the Member who makes it never has two.
 fn make_drive(
     directory: &dyn DriveDirectory,
     unlocked: &Unlocked,
@@ -902,6 +929,7 @@ fn make_drive(
         generation: workspace.generation,
         access: DriveAccess::ReadWrite,
         opener: KeyOpener::member(&workspace.id, Arc::clone(&workspace.key)),
+        account_id: unlocked.user_id.clone(),
     })
 }
 
@@ -943,9 +971,79 @@ pub fn recover(
 /// Returns an error saying what to do if this Mac has no Master Key, the user has no
 /// Drive of that name, or the Coordinator or the secret store fails.
 pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<NamedDrive> {
+    open_in(directory, keys, None, name)
+}
+
+/// The user's Drive called `name`, as [`open`] finds it, in the Workspace `workspace` if it
+/// is given: a Workspace ID, or a shared Workspace's name.
+///
+/// Drive names are unique only among the Drives of the Member who made one, so two of the
+/// account's Drives can share a name. The one in the personal Workspace then has the name.
+/// Without one there, a name in two or more shared Workspaces is refused until `workspace`
+/// says which.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::NoSuchWorkspace`] if this Mac opens no Workspace `workspace`
+/// names, [`DriveError::NameInSeveralWorkspaces`] if the name is in several shared
+/// Workspaces, or the errors of [`open`].
+pub fn open_in(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    workspace: Option<&str>,
+    name: &str,
+) -> Result<NamedDrive> {
     let mut unlocked = unlock(directory, keys)?;
-    if let Some(i) = unlocked.drives.iter().position(|d| d.name == name) {
-        return Ok(unlocked.drives.swap_remove(i));
+    let within = match workspace {
+        None => None,
+        Some(wanted) => {
+            let ids: Vec<String> = unlocked
+                .workspaces()
+                .into_iter()
+                .filter(|w| w.id == wanted || (!w.personal && w.name.as_deref() == Some(wanted)))
+                .map(|w| w.id)
+                .collect();
+            if ids.is_empty() {
+                return Err(WorkspaceError::NoSuchWorkspace.into());
+            }
+            Some(ids)
+        }
+    };
+    let found: Vec<usize> = unlocked
+        .drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            d.name == name
+                && within
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&d.workspace_id))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let personal = found
+        .iter()
+        .copied()
+        .find(|&i| unlocked.drives[i].workspace_id == unlocked.user_id);
+    match (personal, found.as_slice()) {
+        (Some(i), _) | (None, &[i]) => return Ok(unlocked.drives.swap_remove(i)),
+        (None, []) => {}
+        (None, several) => {
+            let mut workspaces: Vec<String> = several
+                .iter()
+                .map(|&i| unlocked.label(&unlocked.drives[i].workspace_id))
+                .collect();
+            workspaces.sort();
+            workspaces.dedup();
+            return Err(DriveError::NameInSeveralWorkspaces {
+                name: name.to_string(),
+                workspaces,
+            }
+            .into());
+        }
+    }
+    if let Some(wanted) = workspace {
+        bail!("you have no Drive named {name:?} in {wanted}");
     }
     if unlocked.unopened > 0 {
         return Err(run_recover(&format!(

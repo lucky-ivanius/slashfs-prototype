@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use slashfs_core::coordinator::{
-    AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorClient, CoordinatorError, DriveAccess,
+    AgentDriveListing, AgentGrant, AgentRecord, CoordinatorClient, CoordinatorError, DriveAccess,
     NewAgent, NewGeneration,
 };
 use slashfs_core::crypto::agent::{AgentSecretKey, seal_drive_key};
@@ -44,6 +44,10 @@ pub const AGENT_TOKEN_ENV: &str = "SLASHFS_AGENT_TOKEN";
 
 /// What every Agent token starts with: its format's version.
 const TOKEN_PREFIX: &str = "sfagent1_";
+
+/// What an Agent's account ID starts with, before its Agent ID in hex. Clerk user IDs start
+/// with `user_`, so the two never clash.
+const AGENT_ACCOUNT_PREFIX: &str = "agent_";
 
 /// The longest Agent name, in characters.
 const MAX_NAME_CHARS: usize = 64;
@@ -394,9 +398,9 @@ pub fn remove(
 
 /// The Coordinator, as an Agent reaches it: the Drives it was made for, and their Heads.
 pub trait AgentDirectory: HeadDirectory {
-    /// The Drives the Agent was made for, with their sealed keys and Heads. Fails with
-    /// [`CoordinatorError::NotSignedIn`] once the Agent is removed.
-    fn drives(&self) -> Result<Vec<AgentDriveRecord>>;
+    /// The Agent's ID, and the Drives it was made for, with their sealed keys and Heads.
+    /// Fails with [`CoordinatorError::NotSignedIn`] once the Agent is removed.
+    fn drives(&self) -> Result<AgentDriveListing>;
 }
 
 /// The Coordinator of one network, signed in with an Agent token's API key.
@@ -433,11 +437,8 @@ impl AgentConnection {
 }
 
 impl AgentDirectory for AgentConnection {
-    fn drives(&self) -> Result<Vec<AgentDriveRecord>> {
-        Ok(self
-            .runtime
-            .block_on(self.client.list_agent_drives())?
-            .drives)
+    fn drives(&self) -> Result<AgentDriveListing> {
+        Ok(self.runtime.block_on(self.client.list_agent_drives())?)
     }
 }
 
@@ -488,9 +489,11 @@ impl HeadDirectory for AgentConnection {
 /// Agent is removed, [`AgentError::KeyDoesNotOpen`] if a Drive's key doesn't open with it,
 /// or an error if the Coordinator fails.
 pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<NamedDrive>> {
-    let records = directory.drives().map_err(refused)?;
+    let listing = directory.drives().map_err(refused)?;
     let opener = KeyOpener::agent(Arc::clone(&token.secret_key));
-    records
+    let account_id = format!("{AGENT_ACCOUNT_PREFIX}{}", crate::hex(&listing.agent_id));
+    listing
+        .drives
         .into_iter()
         .map(|record| {
             let opened = opener
@@ -507,6 +510,7 @@ pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<
                 generation: record.generation,
                 access: record.access,
                 opener: opener.clone(),
+                account_id: account_id.clone(),
             })
         })
         .collect()

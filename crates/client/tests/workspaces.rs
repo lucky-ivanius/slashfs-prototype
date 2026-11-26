@@ -474,3 +474,98 @@ fn a_drive_name_another_of_the_accounts_drives_has_is_taken_in_every_workspace()
         Some(&DriveError::NameTaken("Bob's".into()))
     );
 }
+
+/// Bob, with a personal Drive "Docs", is added to Acme, where Alice made another "Docs".
+fn bob_with_two_docs() -> (Team, NamedDrive) {
+    let team = Team::new();
+    drives::init(team.bob.directory.as_ref(), &team.bob.keys, "Docs").unwrap();
+    let acmes = drives::create(
+        team.alice.directory.as_ref(),
+        &team.alice.keys,
+        &team.acme.id,
+        "Docs",
+    )
+    .unwrap();
+    team.add_bob();
+    (team, acmes)
+}
+
+#[test]
+fn a_name_two_of_the_accounts_drives_have_opens_the_personal_drive() {
+    let (team, acmes) = bob_with_two_docs();
+
+    let opened = drives::open(team.bob.directory.as_ref(), &team.bob.keys, "Docs").unwrap();
+
+    assert_eq!(opened.workspace_id, "user_bob");
+    assert_ne!(opened.drive.id, acmes.drive.id);
+}
+
+#[test]
+fn naming_the_workspace_by_its_name_or_id_opens_its_drive_of_that_name() {
+    let (team, acmes) = bob_with_two_docs();
+    let bob = &team.bob;
+
+    for workspace in ["Acme", team.acme.id.as_str()] {
+        let opened =
+            drives::open_in(bob.directory.as_ref(), &bob.keys, Some(workspace), "Docs").unwrap();
+        assert_eq!(opened.drive.id, acmes.drive.id, "{workspace}");
+    }
+    let personal =
+        drives::open_in(bob.directory.as_ref(), &bob.keys, Some("user_bob"), "Docs").unwrap();
+    assert_eq!(personal.workspace_id, "user_bob");
+}
+
+#[test]
+fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_workspace() {
+    let team = Team::new();
+    let lab = workspaces::create(team.alice.directory.as_ref(), &team.alice.keys, "Lab").unwrap();
+    let alice = &team.alice;
+    drives::create(alice.directory.as_ref(), &alice.keys, &lab.id, "Data").unwrap();
+    // Alice's own check refuses a second "Data", so it comes from another Member of Acme.
+    let carol = Mac::set_up(
+        alice
+            .directory
+            .another_account("user_carol", "carol@example.com"),
+        "Carol's",
+    );
+    workspaces::add_member(
+        alice.directory.as_ref(),
+        &alice.keys,
+        &team.acme.id,
+        "carol@example.com",
+    )
+    .unwrap();
+    drives::create(carol.directory.as_ref(), &carol.keys, &team.acme.id, "Data").unwrap();
+
+    let err = drives::open(alice.directory.as_ref(), &alice.keys, "Data").unwrap_err();
+    let in_lab =
+        drives::open_in(alice.directory.as_ref(), &alice.keys, Some("Lab"), "Data").unwrap();
+
+    assert_eq!(
+        err.downcast_ref::<DriveError>(),
+        Some(&DriveError::NameInSeveralWorkspaces {
+            name: "Data".into(),
+            workspaces: vec!["Acme".into(), "Lab".into()],
+        })
+    );
+    assert_eq!(in_lab.workspace_id, lab.id);
+}
+
+#[test]
+fn naming_a_workspace_this_mac_doesnt_open_or_without_that_drive_opens_nothing() {
+    let (team, _) = bob_with_two_docs();
+    let bob = &team.bob;
+
+    let unknown = drives::open_in(bob.directory.as_ref(), &bob.keys, Some("Nope"), "Docs");
+    let missing = drives::open_in(bob.directory.as_ref(), &bob.keys, Some("Acme"), "Bob's");
+
+    assert_eq!(
+        workspace_error(&unknown.unwrap_err()),
+        Some(&WorkspaceError::NoSuchWorkspace)
+    );
+    let missing = format!("{:#}", missing.unwrap_err());
+    assert!(
+        missing.contains("no Drive named \"Bob's\" in Acme"),
+        "{missing}"
+    );
+}

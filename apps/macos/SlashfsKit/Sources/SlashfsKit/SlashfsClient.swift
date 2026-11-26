@@ -38,7 +38,7 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master
     /// Key, only one Mac has opened the account's Drives, and the user hasn't copied it.
     func remindsOfRecoveryKey() async throws -> Bool
-    /// Starts mounting Drive `driveId` at `~/slashfs/<name>`. The listener given to
+    /// Starts mounting Drive `driveId` in its folder under `~/slashfs`. The listener given to
     /// `watchMounts(listener:)` hears how it goes.
     func mount(driveId: String) async throws
     /// Unmounts Drive `driveId`, which then uploads what is left. Throws if files are open

@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
-    AccountRecord, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError, CreatedAgent,
-    DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive, NewGeneration,
-    WorkspaceRecord,
+    AccountRecord, AgentDriveListing, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError,
+    CreatedAgent, DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive,
+    NewGeneration, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
@@ -832,28 +832,30 @@ impl FakeAgentDirectory {
     /// The Agent's grant on `drive_id`, recording that it connected.
     fn grant(&self, drive_id: &[u8; 32]) -> Result<AgentGrant> {
         self.signed_in()?
+            .1
             .into_iter()
             .find(|g| g.drive_id == *drive_id)
             .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
     }
 
-    /// The Agent's grants, if its API key still signs it in, recording that it connected.
-    fn signed_in(&self) -> Result<Vec<AgentGrant>> {
+    /// The Agent's ID and grants, if its API key still signs it in, recording that it
+    /// connected.
+    fn signed_in(&self) -> Result<([u8; 16], Vec<AgentGrant>)> {
         let mut agents = lock(&self.agents);
         let agent = agents
             .iter_mut()
             .find(|a| a.api_key == self.api_key)
             .ok_or_else(|| CoordinatorError::NotSignedIn("the Agent token is not valid".into()))?;
         agent.record.last_connected_at = Some(SystemTime::now());
-        Ok(agent.grants.clone())
+        Ok((agent.record.agent_id, agent.grants.clone()))
     }
 }
 
 impl AgentDirectory for FakeAgentDirectory {
-    fn drives(&self) -> Result<Vec<AgentDriveRecord>> {
-        let grants = self.signed_in()?;
+    fn drives(&self) -> Result<AgentDriveListing> {
+        let (agent_id, grants) = self.signed_in()?;
         let drives = lock(&self.drives);
-        Ok(grants
+        let drives = grants
             .into_iter()
             .filter_map(|grant| {
                 let drive = drives.iter().find(|d| d.drive_id == grant.drive_id)?;
@@ -867,7 +869,8 @@ impl AgentDirectory for FakeAgentDirectory {
                     head: drive.head,
                 })
             })
-            .collect())
+            .collect();
+        Ok(AgentDriveListing { agent_id, drives })
     }
 }
 
@@ -900,6 +903,7 @@ impl HeadDirectory for FakeAgentDirectory {
     fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys> {
         self.grant(drive_id)?;
         self.drives()?
+            .drives
             .iter()
             .find(|d| d.drive_id == *drive_id)
             .map(SealedKeys::from)

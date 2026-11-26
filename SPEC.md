@@ -67,6 +67,7 @@ file sharing, read-only Members, people on Linux, Windows, MCP, billing and quot
 | Removal | A new Drive Key Generation, no re-encryption | [ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md) |
 | Agents | A token holding a Clerk API key and the Agent's private key | [ADR-0018](docs/adr/0018-agent-tokens-carry-a-clerk-api-key-and-the-agent-private-key.md) |
 | Master Key | Synced by iCloud Keychain; shown as a Recovery Key in Settings | [ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md) |
+| Mount folders | `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`; the personal Drive keeps a name two Drives share | [ADR-0021](docs/adr/0021-drives-mount-under-account-workspace-and-drive-id.md) |
 | Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; a Linux CLI for Agents; the macOS CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
 | Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
@@ -138,7 +139,9 @@ One Cargo workspace:
   `mount`, `status` and `unmount`. On macOS it is internal (`login`, `init`, `recover`,
   `recovery-key`, `mount`, `unmount`, `status`, and the development commands `seed` and
   `cat`) and not published.
-  Commands name a Drive; the Head and the wrapped keys come from the Coordinator.
+  Commands name a Drive; the Head and the wrapped keys come from the Coordinator. When two
+  of the account's Drives have the name, the one in the personal Workspace has it, and
+  `--workspace` names another Workspace by its ID or name (ADR-0021).
 
 Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
 (the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsKit` that
@@ -479,7 +482,8 @@ files only.
   `KeepAlive = {SuccessfulExit: false}`, `LimitLoadToSessionType = Aqua`,
   `ProcessType = Interactive` and `ExitTimeOut = 50`, through "Launch at login" in Settings
   (on by default). launchd starts the app at every login, and it mounts every Drive whose
-  toggle is on at `~/slashfs/<Drive name>`, with the Master Key from the Keychain
+  toggle is on at `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>` (ADR-0021),
+  with the Master Key from the Keychain
   ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
 - launchd starts the app again if it crashes or exits with a non-zero status, but not after
   it exits 0. It restarts at once if the app ran at least 10 s, and otherwise 10 s after it
@@ -697,7 +701,9 @@ rethought, not tuned.
 
 These were not decided explicitly; change them here if they are wrong.
 
-- Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
+- Default mount point is `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`, because
+  `/Volumes` needs root, and so that two Drives with one name never share a folder
+  (ADR-0021). The account is the Clerk user ID, or `agent_` and the Agent ID for an Agent.
 - The alpha ships as a notarized DMG of the macOS app, signed with an Apple Developer ID and
   updated through Sparkle. The Linux CLI ships as binaries on GitHub Releases and needs FUSE 3.
   The macOS CLI is not distributed.

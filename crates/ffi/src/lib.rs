@@ -259,6 +259,10 @@ impl From<anyhow::Error> for ClientError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(drive) = error.downcast_ref::<DriveError>() {
             return match drive {
+                // The app opens Drives by ID, never by name.
+                DriveError::NameInSeveralWorkspaces { .. } => Self::Failed {
+                    detail: format!("{error:#}"),
+                },
                 DriveError::InvalidName { problem, .. } => Self::DriveNameInvalid {
                     problem: (*problem).into(),
                 },

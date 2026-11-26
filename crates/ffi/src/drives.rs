@@ -1,7 +1,7 @@
 //! The user's Drives and their mounts, for the app's menu (SPEC §5.8).
 //!
 //! [`Client::drives`] lists every Drive on the account. [`Client::mount`] and
-//! [`Client::unmount`] mount a Drive at `~/slashfs/<name>` and unmount it, by Drive ID, which
+//! [`Client::unmount`] mount a Drive in its folder under `~/slashfs` and unmount it, by Drive ID, which
 //! is how the app remembers them. [`Client::watch_mounts`] tells a [`MountListener`] about
 //! every mount whenever one changes, and [`Client::unmount_all`] unmounts them all and
 //! waits until what they had Pending is Committed, as Quit does, or until
@@ -378,13 +378,14 @@ impl DriveState {
         Ok((drive, directory, storage))
     }
 
-    /// How the app mounts `drive`: at `~/slashfs/<name>`, clearing a dead mount of it first,
+    /// How the app mounts `drive`: at `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive
+    /// ID>` (ADR-0021), clearing a dead mount of it first,
     /// and keeping the lost-Pending record while it quits.
     fn options(&self, drive: &NamedDrive) -> anyhow::Result<MountOptions> {
         Ok(MountOptions {
             clear_dead_mount: true,
             records: Some(Arc::clone(&self.records)),
-            ..MountOptions::new(mount::default_mountpoint(&drive.name)?)
+            ..MountOptions::new(mount::default_mountpoint(drive)?)
         })
     }
 
@@ -480,7 +481,8 @@ impl Client {
         Ok(on_thread(move || state.reminds_of_recovery_key()).await??)
     }
 
-    /// Starts mounting Drive `drive_id` at `~/slashfs/<name>`. It returns once the mount
+    /// Starts mounting Drive `drive_id` in its folder under `~/slashfs` (ADR-0021), which the
+    /// listener's reports name. It returns once the mount
     /// has started; the [`MountListener`] hears how it goes. The first mount connects to
     /// 0G.
     ///
