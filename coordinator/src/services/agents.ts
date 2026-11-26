@@ -28,8 +28,7 @@ import type { CreateAgentRequest } from "../lib/agent-request.ts";
 import { createAgentKey, revokeAgentKey, verifyKey } from "../lib/clerk.ts";
 import { CoordinatorError, agentNotSignedIn } from "../lib/errors.ts";
 import type { Caller } from "../types.ts";
-import { isAdmin } from "./membership.ts";
-import { workspaceNotFound } from "./workspaces.ts";
+import { requireAdmin, workspaceNotFound } from "./membership.ts";
 
 /** A new Agent, and the API key it signs in with, which is shown only now. */
 export type CreatedAgent = { agent: AgentSummary; apiKey: string };
@@ -77,16 +76,15 @@ export async function agentCaller(env: CloudflareBindings, secret: string): Prom
 /**
  * The Agents of `workspaceId`, for its Admin `userId`.
  *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Admin.
+ * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member; 403
+ *   `not_admin` if they are a Member but not an Admin.
  */
 export async function listAgents(
   env: CloudflareBindings,
   userId: string,
   workspaceId: string,
 ): Promise<AgentSummary[]> {
-  if (!isAdmin(userId, workspaceId)) {
-    throw workspaceNotFound(workspaceId);
-  }
+  await requireAdmin(env, userId, workspaceId);
   const agents = await env.WORKSPACE_STATE.getByName(workspaceId).agents();
   return agents.map(summary);
 }
@@ -95,8 +93,8 @@ export async function listAgents(
  * Makes an Agent of `workspaceId`, for its Admin `userId`, with its Clerk API key and a
  * grant on each Drive it is made for.
  *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Admin or it
- *   isn't set up; 404 `drive_not_found` if a Drive isn't the Workspace's; 409
+ * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member or it
+ *   isn't set up; 403 `not_admin` if they are a Member but not an Admin; 404 `drive_not_found` if a Drive isn't the Workspace's; 409
  *   `old_generation` if a key was sealed for another generation than its Drive's; 403
  *   `too_many_agents` if the Workspace is full; 502 `clerk_failed` if Clerk fails. Nothing is
  *   left behind when it throws.
@@ -107,9 +105,7 @@ export async function createAgent(
   workspaceId: string,
   request: CreateAgentRequest,
 ): Promise<CreatedAgent> {
-  if (!isAdmin(userId, workspaceId)) {
-    throw workspaceNotFound(workspaceId);
-  }
+  await requireAdmin(env, userId, workspaceId);
   const workspace = env.WORKSPACE_STATE.getByName(workspaceId);
   if ((await workspace.get()) === null) {
     throw workspaceNotFound(workspaceId);
@@ -203,8 +199,8 @@ export async function createAgent(
  * once. Each of its Drives then needs a new Drive Key Generation, which Live Sync tells their
  * mounts.
  *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Admin; 404
- *   `agent_not_found` if it has no such Agent; 502 `clerk_failed` if Clerk can't revoke the
+ * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member; 403
+ *   `not_admin` if they are a Member but not an Admin; 404 `agent_not_found` if it has no such Agent; 502 `clerk_failed` if Clerk can't revoke the
  *   key, and then nothing changed.
  */
 export async function removeAgent(
@@ -213,9 +209,7 @@ export async function removeAgent(
   workspaceId: string,
   agentId: Hex,
 ): Promise<void> {
-  if (!isAdmin(userId, workspaceId)) {
-    throw workspaceNotFound(workspaceId);
-  }
+  await requireAdmin(env, userId, workspaceId);
   const workspace = env.WORKSPACE_STATE.getByName(workspaceId);
   const agents = await workspace.agents();
   const agent = agents.find((a) => a.agentId === agentId);

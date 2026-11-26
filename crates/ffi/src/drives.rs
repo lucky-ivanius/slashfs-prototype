@@ -1,7 +1,7 @@
 //! The user's Drives and their mounts, for the app's menu (SPEC §5.8).
 //!
 //! [`Client::drives`] lists every Drive on the account. [`Client::mount`] and
-//! [`Client::unmount`] mount a Drive at `~/slashfs/<name>` and unmount it, by Drive ID, which
+//! [`Client::unmount`] mount a Drive in its folder under `~/slashfs` and unmount it, by Drive ID, which
 //! is how the app remembers them. [`Client::watch_mounts`] tells a [`MountListener`] about
 //! every mount whenever one changes, and [`Client::unmount_all`] unmounts them all and
 //! waits until what they had Pending is Committed, as Quit does, or until
@@ -43,6 +43,7 @@ use slashfs_client::sign_in::ClerkApp;
 use slashfs_client::{Network, SecretStore};
 use slashfs_core::storage::zero_g::ZeroGStorage;
 
+use crate::workspaces::WorkspaceInfo;
 use crate::{Client, ClientError, on_thread};
 
 /// How often the mounts are checked for changes to tell the [`MountListener`].
@@ -87,6 +88,8 @@ pub struct DriveInfo {
     pub id: String,
     /// The Drive's name. It is private: the app shows it but keeps it nowhere.
     pub name: String,
+    /// The ID of the Workspace it belongs to, one of [`DriveList::workspaces`].
+    pub workspace_id: String,
 }
 
 /// The user's Drives as this Mac sees them.
@@ -97,6 +100,11 @@ pub struct DriveList {
     /// How many of the account's Drives it does not open. A Mac with no Master Key opens
     /// none, and needs the Recovery Key.
     pub unopened: u32,
+    /// The Workspaces this Mac opens, the personal one first. The menu groups the Drives by
+    /// them once there is a shared one.
+    pub workspaces: Vec<WorkspaceInfo>,
+    /// Whether the account may make shared Workspaces. The alpha turns this off.
+    pub can_create_workspaces: bool,
 }
 
 /// The Recovery Key: the Master Key as 24 words and as a code, which both stand for the
@@ -129,6 +137,12 @@ impl From<drives::DriveList> for DriveList {
         Self {
             drives: list.drives.iter().map(DriveInfo::from).collect(),
             unopened: u32::try_from(list.unopened).unwrap_or(u32::MAX),
+            workspaces: list
+                .workspaces
+                .into_iter()
+                .map(WorkspaceInfo::from)
+                .collect(),
+            can_create_workspaces: list.can_create_workspaces,
         }
     }
 }
@@ -138,6 +152,7 @@ impl From<&drives::NamedDrive> for DriveInfo {
         Self {
             id: hex(&drive.drive.id),
             name: drive.name.clone(),
+            workspace_id: drive.workspace_id.clone(),
         }
     }
 }
@@ -290,9 +305,12 @@ impl DriveState {
         self.with_connection(|c| Ok(drives::list(c.directory.as_ref(), &c.keys)?.into()))
     }
 
-    fn create(&self, name: &str) -> anyhow::Result<DriveInfo> {
+    fn create(&self, name: &str, workspace_id: Option<&str>) -> anyhow::Result<DriveInfo> {
         self.with_connection(|c| {
-            let made = drives::init(c.directory.as_ref(), &c.keys, name)?;
+            let made = match workspace_id {
+                None => drives::init(c.directory.as_ref(), &c.keys, name)?,
+                Some(id) => drives::create(c.directory.as_ref(), &c.keys, id, name)?,
+            };
             Ok(DriveInfo::from(&made))
         })
     }
@@ -360,13 +378,14 @@ impl DriveState {
         Ok((drive, directory, storage))
     }
 
-    /// How the app mounts `drive`: at `~/slashfs/<name>`, clearing a dead mount of it first,
+    /// How the app mounts `drive`: at `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive
+    /// ID>` (ADR-0021), clearing a dead mount of it first,
     /// and keeping the lost-Pending record while it quits.
     fn options(&self, drive: &NamedDrive) -> anyhow::Result<MountOptions> {
         Ok(MountOptions {
             clear_dead_mount: true,
             records: Some(Arc::clone(&self.records)),
-            ..MountOptions::new(mount::default_mountpoint(&drive.name)?)
+            ..MountOptions::new(mount::default_mountpoint(drive)?)
         })
     }
 
@@ -391,19 +410,24 @@ impl Client {
         Ok(on_thread(move || state.list()).await??)
     }
 
-    /// Makes a Drive called `name`, setting slashfs up on this Mac first if need be. The
-    /// account's first Drive also makes the Master Key, which the app never shows unless
-    /// asked. It is not mounted.
+    /// Makes a Drive called `name` in the Workspace `workspace_id`, or with none in the
+    /// personal Workspace, setting slashfs up on this Mac first if need be. The account's
+    /// first Drive also makes the Master Key, which the app never shows unless asked. Every
+    /// Member of a shared Workspace can make its Drives. It is not mounted.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::DriveNameInvalid`] or [`ClientError::DriveNameTaken`] for a
     /// name it can't have, [`ClientError::NeedsRecoveryKey`] if the account has Drives
-    /// this Mac can't open yet, and [`ClientError::Failed`] if nobody is signed in or the
-    /// Coordinator or the Keychain fails.
-    pub async fn create_drive(&self, name: String) -> Result<DriveInfo, ClientError> {
+    /// this Mac can't open yet, and [`ClientError::Failed`] if this Mac opens no such
+    /// Workspace, nobody is signed in or the Coordinator or the Keychain fails.
+    pub async fn create_drive(
+        &self,
+        name: String,
+        workspace_id: Option<String>,
+    ) -> Result<DriveInfo, ClientError> {
         let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || state.create(&name)).await??)
+        Ok(on_thread(move || state.create(&name, workspace_id.as_deref())).await??)
     }
 
     /// Keeps the Master Key that `recovery_key` spells, as the 24 words or the code, on this
@@ -457,7 +481,8 @@ impl Client {
         Ok(on_thread(move || state.reminds_of_recovery_key()).await??)
     }
 
-    /// Starts mounting Drive `drive_id` at `~/slashfs/<name>`. It returns once the mount
+    /// Starts mounting Drive `drive_id` in its folder under `~/slashfs` (ADR-0021), which the
+    /// listener's reports name. It returns once the mount
     /// has started; the [`MountListener`] hears how it goes. The first mount connects to
     /// 0G.
     ///

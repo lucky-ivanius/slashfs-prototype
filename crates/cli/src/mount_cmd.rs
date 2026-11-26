@@ -49,18 +49,28 @@ use crate::status::{self, human_bytes};
 /// user is not signed in or has no such Drive, the Coordinator or 0G cannot be reached, the
 /// mount fails, the server stops while mounted, or changes could not be Committed before
 /// quitting.
-pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Result<()> {
+pub fn mount(
+    name: &str,
+    workspace: Option<&str>,
+    mountpoint: Option<PathBuf>,
+    network: Network,
+) -> Result<()> {
     drives::check_name(name)?;
     let env = Arc::new(macos::mount_env()?);
-    let mountpoint = match mountpoint {
-        Some(path) => path,
-        None => mount::default_mountpoint(name)
-            .map_err(|_| anyhow!("HOME is not set; pass a mountpoint"))?,
-    };
-    // Check the mountpoint first: it needs nothing from the network.
-    let mountpoint = mount::prepare_mountpoint(&env.adapter, &mountpoint)?;
+    // A mountpoint given is checked first: that needs nothing from the network.
+    let given = mountpoint
+        .map(|path| mount::prepare_mountpoint(&env.adapter, &path))
+        .transpose()?;
 
-    let (directory, target, access) = open_drive(network, name)?;
+    let (directory, target, access) = open_drive(network, workspace, name)?;
+    let mountpoint = match given {
+        Some(path) => path,
+        None => {
+            let path = mount::default_mountpoint(&target)
+                .context("choosing where to mount the Drive; pass a mountpoint")?;
+            mount::prepare_mountpoint(&env.adapter, &path)?
+        }
+    };
     // The mount checks again, but this way nothing connects to 0G for nothing.
     if mount::is_mounted_here(&env, &target.drive.id) {
         return Err(already_mounted(name));
@@ -82,16 +92,17 @@ pub fn mount(name: &str, mountpoint: Option<PathBuf>, network: Network) -> Resul
     handle.wait().map_err(|e| explain(name, e))
 }
 
-/// The Drive called `name`, with the Coordinator connection that keeps its Head and how 0G
-/// is reached: as the Agent in `SLASHFS_AGENT_TOKEN` if it is set, and otherwise as the
-/// user signed in with the Keychain.
+/// The Drive called `name`, in `workspace` if it is given, with the Coordinator connection
+/// that keeps its Head and how 0G is reached: as the Agent in `SLASHFS_AGENT_TOKEN` if it is
+/// set, and otherwise as the user signed in with the Keychain.
 fn open_drive(
     network: Network,
+    workspace: Option<&str>,
     name: &str,
 ) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
     let Some(token) = AgentToken::from_env()? else {
         let (directory, keys) = drives::signed_in(network)?;
-        let target = drives::open(&directory, &keys, name)?;
+        let target = drives::open_in(&directory, &keys, workspace, name)?;
         return Ok((
             Arc::new(directory),
             target,
@@ -101,6 +112,14 @@ fn open_drive(
     let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
     let target = agents::open(&connection, &token, name)
         .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
+    // An Agent's Drives are all in one Workspace, which it knows by ID only.
+    if let Some(wanted) = workspace {
+        ensure!(
+            target.workspace_id == wanted,
+            "this Agent's Drive {name:?} is in Workspace {}, not {wanted}",
+            target.workspace_id
+        );
+    }
     Ok((Arc::new(connection), target, Access::Agent(token)))
 }
 

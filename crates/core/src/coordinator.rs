@@ -13,8 +13,12 @@
 //! many devices have opened the account's Drives and whether the user copied their
 //! Recovery Key, which [`CoordinatorClient::record_device`] and
 //! [`CoordinatorClient::mark_recovery_key_copied`] record (SPEC §5.8).
-//! [`CoordinatorClient::list_workspaces`] reads the user's Workspaces, each with its Workspace Key as the Coordinator keeps it, and
-//! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. A Drive's
+//! [`CoordinatorClient::list_workspaces`] reads the user's Workspaces, each with its
+//! Workspace Key as the Coordinator keeps it for them, and
+//! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. Shared
+//! Workspaces are Clerk Organizations, made and joined through the calls in `workspaces`
+//! ([`CoordinatorClient::create_shared_workspace`], [`CoordinatorClient::add_member`]). A
+//! Drive's
 //! state is its Drive Key wrapped under its Workspace Key, and its Head.
 //! [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,
 //! [`CoordinatorClient::get_drive`] reads one, [`CoordinatorClient::create_drive`] makes one,
@@ -38,6 +42,7 @@
 
 mod agents;
 mod live;
+mod workspaces;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +56,7 @@ pub use agents::{
     NewAgent,
 };
 pub use live::LiveSync;
+pub use workspaces::FoundAccount;
 
 use crate::engine::Head;
 use crate::manifest::Location;
@@ -176,17 +182,26 @@ pub struct DriveListing {
     pub drives: Vec<DriveRecord>,
 }
 
-/// A Workspace as the Coordinator keeps it for its Members (ADR-0016).
+/// A Workspace as the Coordinator keeps it for one of its Members (ADR-0016).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
-    /// The Workspace ID: the account's Clerk user ID for a personal Workspace.
+    /// The Workspace ID: the account's Clerk user ID for a personal Workspace, the Clerk
+    /// Organization's ID for a shared one.
     pub workspace_id: String,
     /// Whether it is the user's personal Workspace.
     pub personal: bool,
+    /// The shared Workspace's name, as its Clerk Organization has it. `None` for the personal
+    /// Workspace.
+    pub name: Option<String>,
+    /// Whether the user is one of its Admins, who add its Members and Agents. The user is
+    /// the Admin of their personal Workspace.
+    pub admin: bool,
     /// The current Drive Key Generation, from 1.
     pub generation: u32,
-    /// The Workspace Key, wrapped under the account's Master Key.
-    pub wrapped_key: Vec<u8>,
+    /// The Workspace Key as this account opens it: wrapped under the Master Key in the
+    /// personal Workspace, sealed to the account's public key in a shared one. `None` in a
+    /// shared Workspace until an Admin seals the current generation to the account.
+    pub key: Option<Vec<u8>>,
 }
 
 /// The signed-in user's Workspaces that are set up, as the Coordinator lists them.
@@ -194,8 +209,10 @@ pub struct WorkspaceRecord {
 pub struct WorkspaceListing {
     /// The user's Clerk user ID, which names their account.
     pub user_id: String,
-    /// Every Workspace they are a Member of that is set up.
+    /// Every Workspace they are a Member of that is set up, the personal one first.
     pub workspaces: Vec<WorkspaceRecord>,
+    /// Whether Clerk lets the user make shared Workspaces. The alpha turns this off.
+    pub can_create_workspaces: bool,
 }
 
 /// The signed-in account, as the Coordinator keeps it (SPEC §4.2, §5.8).
@@ -285,6 +302,28 @@ pub enum CoordinatorError {
     /// The Workspace has no Agent with this ID.
     #[error("{0}")]
     AgentNotFound(String),
+
+    /// The user is no Member of this Workspace, or it isn't set up. A Workspace another
+    /// account belongs to looks the same.
+    #[error("{0}")]
+    WorkspaceNotFound(String),
+
+    /// The user is a Member of the Workspace but not one of its Admins, who alone add its
+    /// Members and Agents.
+    #[error("{0}")]
+    NotAdmin(String),
+
+    /// Clerk doesn't let the user make shared Workspaces, as in the alpha.
+    #[error("{0}")]
+    WorkspacesOff(String),
+
+    /// No slashfs account has this email address.
+    #[error("{0}")]
+    AccountNotFound(String),
+
+    /// The account has never set slashfs up, so it has no public key to seal to yet.
+    #[error("{0}")]
+    AccountNotSetUp(String),
 
     /// The Live Sync connection could not open, or it was lost (SPEC §5.6).
     #[error("the Live Sync connection to the Coordinator failed: {0}")]
@@ -441,6 +480,7 @@ impl CoordinatorClient {
             .await?;
         Ok(WorkspaceListing {
             user_id: listed.user_id,
+            can_create_workspaces: listed.can_create_workspaces,
             workspaces: listed
                 .workspaces
                 .into_iter()
@@ -690,6 +730,11 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "old_generation" => CoordinatorError::OldGeneration(refusal.message),
         "agents_changed" => CoordinatorError::AgentsChanged(refusal.message),
         "agent_not_found" => CoordinatorError::AgentNotFound(refusal.message),
+        "workspace_not_found" => CoordinatorError::WorkspaceNotFound(refusal.message),
+        "not_admin" => CoordinatorError::NotAdmin(refusal.message),
+        "workspaces_off" => CoordinatorError::WorkspacesOff(refusal.message),
+        "account_not_found" => CoordinatorError::AccountNotFound(refusal.message),
+        "account_not_set_up" => CoordinatorError::AccountNotSetUp(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },
@@ -789,24 +834,51 @@ impl AccountBody {
 struct WorkspaceList {
     user_id: String,
     workspaces: Vec<WorkspaceBody>,
+    #[serde(default)]
+    can_create_workspaces: bool,
 }
 
+/// A Workspace on the wire. A personal one has `wrappedKey`; a shared one has `sealedKey`,
+/// null until an Admin seals it to the caller.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceBody {
     workspace_id: String,
     personal: bool,
+    #[serde(default)]
+    name: Option<String>,
+    /// A Coordinator made before shared Workspaces sends none: every Workspace was the
+    /// caller's own.
+    #[serde(default = "default_admin")]
+    admin: bool,
     generation: u32,
-    wrapped_key: String,
+    #[serde(default)]
+    wrapped_key: Option<String>,
+    #[serde(default)]
+    sealed_key: Option<String>,
+}
+
+fn default_admin() -> bool {
+    true
 }
 
 impl WorkspaceBody {
     fn parse(self) -> Result<WorkspaceRecord, CoordinatorError> {
+        let key = if self.personal {
+            let wrapped = self.wrapped_key.as_deref().ok_or_else(|| {
+                CoordinatorError::BadResponse("a personal Workspace came with no key".into())
+            })?;
+            Some(from_hex(wrapped)?)
+        } else {
+            self.sealed_key.as_deref().map(from_hex).transpose()?
+        };
         Ok(WorkspaceRecord {
-            wrapped_key: from_hex(&self.wrapped_key)?,
             workspace_id: self.workspace_id,
             personal: self.personal,
+            name: self.name,
+            admin: self.admin,
             generation: self.generation,
+            key,
         })
     }
 }
@@ -1220,7 +1292,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listing_workspaces_reads_each_generation_and_wrapped_key() {
+    async fn listing_workspaces_from_a_coordinator_before_shared_ones_reads_the_personal_one() {
         let mut coordinator = mockito::Server::new_async().await;
         coordinator
             .mock("GET", "/v1/workspaces")
@@ -1244,10 +1316,13 @@ mod tests {
             vec![WorkspaceRecord {
                 workspace_id: "user_alice".to_string(),
                 personal: true,
+                name: None,
+                admin: true,
                 generation: 1,
-                wrapped_key: vec![0xaa, 0xbb],
+                key: Some(vec![0xaa, 0xbb]),
             }]
         );
+        assert!(!listed.can_create_workspaces);
     }
 
     #[tokio::test]

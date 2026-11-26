@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { createDrive, driveId } from "../test/drives.ts";
 import { FakeChain } from "../test/fake-chain.ts";
+import { FakeClerk } from "../test/clerk.ts";
 import { bearer, foreignSigningKey, withClerkJwks } from "../test/sign-in.ts";
 
 const GIB = 1024 ** 3;
@@ -18,8 +19,12 @@ const chain = new FakeChain({
   flow: getAddress(env.ZG_FLOW_CONTRACT),
 });
 
+// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
+const clerk = new FakeClerk();
+
 beforeEach(() => {
-  vi.stubGlobal("fetch", withClerkJwks(chain.fetch));
+  clerk.reset();
+  vi.stubGlobal("fetch", withClerkJwks(clerk.wrap(chain.fetch)));
   chain.sent.length = 0;
   chain.refused.length = 0;
   chain.revert = false;

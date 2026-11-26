@@ -18,7 +18,7 @@
 import type { Hex } from "viem";
 
 import { parseDriveId } from "./drive-request.ts";
-import { badRequest, isBytes32, isHexBytes, isObject } from "./validate.ts";
+import { badRequest, isBytes32, isHexBytes, isObject, isPlainName } from "./validate.ts";
 
 /** What an Agent may do with one of its Drives. */
 export type AgentAccess = "read_write" | "read_only";
@@ -71,7 +71,7 @@ export function parseCreateAgent(body: unknown): CreateAgentRequest {
     throw badRequest("the body must be a JSON object");
   }
   const { name, publicKey, drives } = body;
-  if (!isAgentName(name)) {
+  if (!isPlainName(name, MAX_AGENT_NAME_CHARS)) {
     throw badRequest(
       `name must be 1 to ${MAX_AGENT_NAME_CHARS} characters, with no control characters ` +
         "and no space at either end",
@@ -125,16 +125,4 @@ export function parseSealedKey(value: unknown): Hex {
     );
   }
   return value.toLowerCase() as Hex;
-}
-
-function isAgentName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    // Counted in code points, as the Client counts characters.
-    Array.from(value).length <= MAX_AGENT_NAME_CHARS &&
-    value.trim() === value &&
-    // oxlint-disable-next-line no-control-regex -- control characters are what it looks for.
-    !/[\u0000-\u001f\u007f-\u009f]/.test(value)
-  );
 }

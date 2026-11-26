@@ -3,6 +3,24 @@ import Testing
 import os
 import SlashfsKit
 
+extension DriveInfo {
+    /// A Drive of the personal Workspace of the account the fake signs in as, unless it
+    /// names another.
+    init(id: String, name: String) {
+        self.init(id: id, name: name, workspaceId: FakeClient.personal.id)
+    }
+}
+
+extension DriveList {
+    /// A list on an account whose only Workspace is its personal one, which may make no
+    /// shared ones, as in the alpha.
+    init(drives: [DriveInfo], unopened: UInt32) {
+        self.init(
+            drives: drives, unopened: unopened, workspaces: [FakeClient.personal],
+            canCreateWorkspaces: false)
+    }
+}
+
 /// A Client with no Keychain and no browser. A test sets what each call returns, and holds
 /// a sign-in open until it says how the browser came back.
 final class FakeClient: SlashfsClient, Sendable {
@@ -72,7 +90,26 @@ final class FakeClient: SlashfsClient, Sendable {
         var madeAgents: [(name: String, drives: [AgentDriveChoice])] = []
         var removedAgents: [String] = []
         var agentLists = 0
+        /// The shared Workspaces this Mac opens.
+        var shared: [WorkspaceInfo] = []
+        var canCreateWorkspaces = false
+        var createWorkspaceFailure: ClientError?
+        var addMemberFailure: ClientError?
+        var createdWorkspaces: [String] = []
+        /// The Workspace each Drive was made in, `nil` for the personal one, in order.
+        var createdIn: [String?] = []
+        var addedMembers: [(workspaceId: String, email: String)] = []
+
+        /// The account's Drives as this Mac sees them now.
+        func listed(_ drives: [DriveInfo], unopened: UInt32 = 0) -> DriveList {
+            DriveList(
+                drives: drives, unopened: unopened, workspaces: [FakeClient.personal] + shared,
+                canCreateWorkspaces: canCreateWorkspaces)
+        }
     }
+
+    /// The personal Workspace of the account the fake signs in as.
+    static let personal = WorkspaceInfo(id: "user_test", name: nil, personal: true, admin: true)
 
     /// When every Agent the fake makes was made.
     static let agentMadeAt = Date(timeIntervalSince1970: 1_780_000_000)
@@ -160,7 +197,7 @@ final class FakeClient: SlashfsClient, Sendable {
     /// The account has `drives`, and this Mac opens them.
     func have(_ drives: [DriveInfo], unopened: UInt32 = 0) {
         state.withLock { state in
-            state.drives = .success(DriveList(drives: drives, unopened: unopened))
+            state.drives = .success(state.listed(drives, unopened: unopened))
             state.accountDrives = drives
             state.keptKey = Self.key
             state.accountKey = Self.key
@@ -171,7 +208,7 @@ final class FakeClient: SlashfsClient, Sendable {
     /// keep, as on a second Mac without iCloud Keychain.
     func accountHas(_ drives: [DriveInfo], key: RecoveryKey = FakeClient.key) {
         state.withLock { state in
-            state.drives = .success(DriveList(drives: [], unopened: UInt32(drives.count)))
+            state.drives = .success(state.listed([], unopened: UInt32(drives.count)))
             state.accountDrives = drives
             state.accountKey = key
             state.keptKey = nil
@@ -182,7 +219,7 @@ final class FakeClient: SlashfsClient, Sendable {
     func masterKeyArrives() {
         state.withLock { state in
             state.keptKey = state.accountKey
-            state.drives = .success(DriveList(drives: state.accountDrives, unopened: 0))
+            state.drives = .success(state.listed(state.accountDrives))
         }
     }
 
@@ -259,6 +296,25 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.removeAgentFailure = error }
     }
 
+    /// The account belongs to the shared Workspaces `workspaces`, whose keys this Mac
+    /// opens, besides its personal one.
+    func belong(to workspaces: [WorkspaceInfo]) {
+        state.withLock { $0.shared = workspaces }
+    }
+
+    /// Whether the account may make shared Workspaces.
+    func allowWorkspaces(_ allowed: Bool) {
+        state.withLock { $0.canCreateWorkspaces = allowed }
+    }
+
+    func failCreatingWorkspaces(with error: ClientError?) {
+        state.withLock { $0.createWorkspaceFailure = error }
+    }
+
+    func failAddingMembers(with error: ClientError?) {
+        state.withLock { $0.addMemberFailure = error }
+    }
+
     /// The token the fake gives the `n`th Agent it makes.
     static func token(_ n: Int) -> String { "sfagent1_token\(n)" }
 
@@ -286,6 +342,11 @@ final class FakeClient: SlashfsClient, Sendable {
     var madeAgents: [(name: String, drives: [AgentDriveChoice])] { state.withLock { $0.madeAgents } }
     var removedAgents: [String] { state.withLock { $0.removedAgents } }
     var agentLists: Int { state.withLock { $0.agentLists } }
+    var createdWorkspaces: [String] { state.withLock { $0.createdWorkspaces } }
+    var createdIn: [String?] { state.withLock { $0.createdIn } }
+    var addedMembers: [(workspaceId: String, email: String)] {
+        state.withLock { $0.addedMembers }
+    }
 
     // MARK: SlashfsClient
 
@@ -333,10 +394,13 @@ final class FakeClient: SlashfsClient, Sendable {
     }
 
     func drives() async throws -> DriveList {
-        try state.withLock { $0.drives }.get()
+        try state.withLock { state in
+            // The Workspaces as they are now, whenever the test set them.
+            state.drives.map { state.listed($0.drives, unopened: $0.unopened) }
+        }.get()
     }
 
-    func createDrive(name: String) async throws -> DriveInfo {
+    func createDrive(name: String, workspaceId: String?) async throws -> DriveInfo {
         try state.withLock { state in
             if let failure = state.createFailure { throw failure }
             if name.isEmpty { throw ClientError.DriveNameInvalid(problem: .empty) }
@@ -350,10 +414,12 @@ final class FakeClient: SlashfsClient, Sendable {
                 state.keptKey = state.keptKey ?? FakeClient.key
                 state.accountKey = state.keptKey
             }
-            let drive = DriveInfo(id: name.lowercased(), name: name)
+            let drive = DriveInfo(
+                id: name.lowercased(), name: name, workspaceId: workspaceId ?? FakeClient.personal.id)
             state.accountDrives.append(drive)
-            state.drives = .success(DriveList(drives: state.accountDrives, unopened: 0))
+            state.drives = .success(state.listed(state.accountDrives))
             state.created.append(name)
+            state.createdIn.append(workspaceId)
             return drive
         }
     }
@@ -375,7 +441,7 @@ final class FakeClient: SlashfsClient, Sendable {
                 isCode ? text.uppercased() == account.code : words == account.words
             guard matches else { throw ClientError.WrongRecoveryKey }
             state.keptKey = account
-            let list = DriveList(drives: state.accountDrives, unopened: 0)
+            let list = state.listed(state.accountDrives)
             state.drives = .success(list)
             return list
         }
@@ -506,6 +572,30 @@ final class FakeClient: SlashfsClient, Sendable {
                 createdAt: Self.agentMadeAt.addingTimeInterval(TimeInterval(n)), lastConnectedAt: nil)
             state.agents.append(agent)
             return CreatedAgent(agent: agent, token: Self.token(n))
+        }
+    }
+
+    func createWorkspace(name: String) async throws -> WorkspaceInfo {
+        try state.withLock { state in
+            if let failure = state.createWorkspaceFailure { throw failure }
+            if name.isEmpty { throw ClientError.WorkspaceNameInvalid(problem: .empty) }
+            guard state.canCreateWorkspaces else { throw ClientError.WorkspacesOff }
+            state.createdWorkspaces.append(name)
+            let workspace = WorkspaceInfo(
+                id: "org_\(state.createdWorkspaces.count)", name: name, personal: false, admin: true)
+            state.shared.append(workspace)
+            state.drives = .success(state.listed(state.accountDrives))
+            return workspace
+        }
+    }
+
+    func addMember(workspaceId: String, email: String) async throws {
+        try state.withLock { state in
+            if let failure = state.addMemberFailure { throw failure }
+            guard state.shared.contains(where: { $0.id == workspaceId && $0.admin }) else {
+                throw ClientError.NotAdmin
+            }
+            state.addedMembers.append((workspaceId, email))
         }
     }
 

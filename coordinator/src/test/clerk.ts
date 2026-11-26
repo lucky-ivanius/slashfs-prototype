@@ -1,7 +1,11 @@
 /**
- * A stand-in for the API-key endpoints of Clerk's Backend API, which the Coordinator makes,
- * verifies and revokes Agents' keys through (ADR-0018). It answers in Clerk's shapes, so the
- * Coordinator's real `@clerk/backend` client talks to it.
+ * A stand-in for the parts of Clerk's Backend API the Coordinator calls: API keys, which it
+ * makes, verifies and revokes Agents' keys through (ADR-0018), and users, Organizations and
+ * their memberships, which say who is a Member of each shared Workspace (ADR-0016). It
+ * answers in Clerk's shapes, so the Coordinator's real `@clerk/backend` client talks to it.
+ *
+ * A user the fake hasn't heard of exists, belongs to no Organization and may create them, so
+ * tests that never think about Organizations need set nothing up.
  */
 
 /** One API key, as the fake keeps it. */
@@ -15,20 +19,50 @@ export type FakeKey = {
   revoked: boolean;
 };
 
+/** One Organization member's role. Clerk's two default roles. */
+export type FakeRole = "org:admin" | "org:member";
+
+/** One Organization, as the fake keeps it. */
+export type FakeOrganization = {
+  id: string;
+  name: string;
+  createdBy: string | null;
+  /** Its members' roles, by Clerk user ID. */
+  members: Map<string, FakeRole>;
+};
+
+/** One user, as the fake keeps it. */
+export type FakeUser = {
+  id: string;
+  email: string;
+  /** Whether the user may create Organizations: Clerk's "Allow user-created organizations". */
+  createOrganizationEnabled: boolean;
+};
+
 /** Clerk serves API keys without the API version in the path. */
-const BASE = "https://api.clerk.com/api_keys";
+const API_KEYS = "https://api.clerk.com/api_keys";
+/** Clerk serves users and Organizations under its API version. */
+const USERS = "https://api.clerk.com/v1/users";
+const ORGANIZATIONS = "https://api.clerk.com/v1/organizations";
 
 export class FakeClerk {
   readonly keys: FakeKey[] = [];
+  readonly organizations: FakeOrganization[] = [];
+  readonly users = new Map<string, FakeUser>();
   /** How many times the Coordinator asked to verify a key. */
   verifications = 0;
+  /** How many times the Coordinator asked for a user's Organization memberships. */
+  membershipLookups = 0;
   /** When set, every call fails with this HTTP status. */
   failWith: number | null = null;
 
-  /** Forgets every key and count, and stops failing. */
+  /** Forgets every key, Organization, user and count, and stops failing. */
   reset(): void {
     this.keys.length = 0;
+    this.organizations.length = 0;
+    this.users.clear();
     this.verifications = 0;
+    this.membershipLookups = 0;
     this.failWith = null;
   }
 
@@ -40,24 +74,67 @@ export class FakeClerk {
     return this.#add({ name: "my own key", subject, claims, createdBy: subject }).secret;
   }
 
-  /** Wraps a `fetch` so that Clerk's API-key endpoints answer from this fake. */
+  /** Signs `id` up with `email`, as Clerk would at their first sign-in. */
+  addUser(id: string, email: string, options: { createOrganizationEnabled?: boolean } = {}): void {
+    this.users.set(id, {
+      id,
+      email,
+      createOrganizationEnabled: options.createOrganizationEnabled ?? true,
+    });
+  }
+
+  /**
+   * Makes an Organization outside the Coordinator, as Clerk's dashboard can, with `admins`
+   * and `members`, and returns it.
+   */
+  addOrganization(
+    name: string,
+    roles: { admins?: string[]; members?: string[] } = {},
+  ): FakeOrganization {
+    const organization = this.#organization(name, null);
+    for (const id of roles.admins ?? []) {
+      organization.members.set(id, "org:admin");
+    }
+    for (const id of roles.members ?? []) {
+      organization.members.set(id, "org:member");
+    }
+    return organization;
+  }
+
+  /** Takes `userId` out of the Organization `organizationId`, as Clerk's dashboard can. */
+  removeMember(organizationId: string, userId: string): void {
+    this.organizations.find((o) => o.id === organizationId)?.members.delete(userId);
+  }
+
+  /** Wraps a `fetch` so that the Clerk endpoints the Coordinator calls answer from this fake. */
   wrap(next: typeof fetch): typeof fetch {
     return async (input, init) => {
       const request = new Request(input, init);
-      if (request.url === BASE || request.url.startsWith(`${BASE}/`)) {
-        return this.#answer(request);
+      const url = new URL(request.url);
+      const base = `${url.origin}${url.pathname}`;
+      if ([API_KEYS, USERS, ORGANIZATIONS].some((b) => base === b || base.startsWith(`${b}/`))) {
+        if (this.failWith !== null) {
+          return clerkError(this.failWith, "unexpected_error", "Clerk is failing on purpose");
+        }
+        return this.#answer(request, url, base);
       }
       return next(request);
     };
   }
 
-  async #answer(request: Request): Promise<Response> {
-    if (this.failWith !== null) {
-      return clerkError(this.failWith, "unexpected_error", "Clerk is failing on purpose");
-    }
-    const path = request.url.slice(BASE.length);
+  async #answer(request: Request, url: URL, base: string): Promise<Response> {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-    if (request.method === "POST" && path === "") {
+    if (base === API_KEYS || base.startsWith(`${API_KEYS}/`)) {
+      return this.#apiKeys(request.method, base.slice(API_KEYS.length), body);
+    }
+    if (base === USERS || base.startsWith(`${USERS}/`)) {
+      return this.#users(request.method, base.slice(USERS.length), url.searchParams);
+    }
+    return this.#organizations(request.method, base.slice(ORGANIZATIONS.length), body);
+  }
+
+  #apiKeys(method: string, path: string, body: Record<string, unknown>): Response {
+    if (method === "POST" && path === "") {
       const key = this.#add({
         name: String(body.name),
         subject: String(body.subject),
@@ -66,7 +143,7 @@ export class FakeClerk {
       });
       return json(200, apiKeyJson(key, true));
     }
-    if (request.method === "POST" && path === "/verify") {
+    if (method === "POST" && path === "/verify") {
       this.verifications += 1;
       const key = this.keys.find((k) => k.secret === body.secret);
       if (key === undefined || key.revoked) {
@@ -75,7 +152,7 @@ export class FakeClerk {
       return json(200, apiKeyJson(key, false));
     }
     const revoke = /^\/([^/]+)\/revoke$/.exec(path);
-    if (request.method === "POST" && revoke !== null) {
+    if (method === "POST" && revoke !== null) {
       const key = this.keys.find((k) => k.id === revoke[1]);
       if (key === undefined) {
         return clerkError(404, "resource_not_found", "no such API key");
@@ -83,7 +160,92 @@ export class FakeClerk {
       key.revoked = true;
       return json(200, apiKeyJson(key, false));
     }
-    return clerkError(404, "resource_not_found", `the fake has no ${request.method} ${path}`);
+    return notInFake(method, `/api_keys${path}`);
+  }
+
+  #users(method: string, path: string, query: URLSearchParams): Response {
+    if (method !== "GET") {
+      return notInFake(method, `/v1/users${path}`);
+    }
+    const emails = query.getAll("email_address");
+    const matching = () =>
+      emails.length === 0
+        ? [...this.users.values()]
+        : [...this.users.values()].filter((u) => emails.includes(u.email));
+    if (path === "") {
+      return json(200, matching().map(userJson));
+    }
+    if (path === "/count") {
+      return json(200, { object: "total_count", total_count: matching().length });
+    }
+    const memberships = /^\/([^/]+)\/organization_memberships$/.exec(path);
+    if (memberships?.[1] !== undefined) {
+      this.membershipLookups += 1;
+      const userId = memberships[1];
+      const data = this.organizations.flatMap((organization) => {
+        const role = organization.members.get(userId);
+        return role === undefined ? [] : [membershipJson(organization, userId, role)];
+      });
+      return json(200, { data, total_count: data.length });
+    }
+    const one = /^\/([^/]+)$/.exec(path);
+    if (one?.[1] !== undefined) {
+      return json(200, userJson(this.#user(one[1])));
+    }
+    return notInFake(method, `/v1/users${path}`);
+  }
+
+  #organizations(method: string, path: string, body: Record<string, unknown>): Response {
+    if (method === "POST" && path === "") {
+      const createdBy = typeof body.created_by === "string" ? body.created_by : null;
+      const organization = this.#organization(String(body.name), createdBy);
+      if (createdBy !== null) {
+        // Clerk makes the creator the Organization's first Admin.
+        organization.members.set(createdBy, "org:admin");
+      }
+      return json(200, organizationJson(organization));
+    }
+    const memberships = /^\/([^/]+)\/memberships$/.exec(path);
+    if (method === "POST" && memberships !== null) {
+      const organization = this.organizations.find((o) => o.id === memberships[1]);
+      if (organization === undefined) {
+        return clerkError(404, "resource_not_found", "no such Organization");
+      }
+      const userId = String(body.user_id);
+      if (organization.members.has(userId)) {
+        return clerkError(
+          422,
+          "already_a_member_in_organization",
+          "the user is already a member of the Organization",
+        );
+      }
+      const role = body.role === "org:admin" ? "org:admin" : "org:member";
+      organization.members.set(userId, role);
+      return json(200, membershipJson(organization, userId, role));
+    }
+    return notInFake(method, `/v1/organizations${path}`);
+  }
+
+  /** The user `id`, made up with the defaults if the fake hasn't heard of them. */
+  #user(id: string): FakeUser {
+    const known = this.users.get(id);
+    if (known !== undefined) {
+      return known;
+    }
+    const user = { id, email: `${id}@example.test`, createOrganizationEnabled: true };
+    this.users.set(id, user);
+    return user;
+  }
+
+  #organization(name: string, createdBy: string | null): FakeOrganization {
+    const organization = {
+      id: `org_fake${this.organizations.length + 1}${crypto.randomUUID().replaceAll("-", "")}`,
+      name,
+      createdBy,
+      members: new Map<string, FakeRole>(),
+    };
+    this.organizations.push(organization);
+    return organization;
   }
 
   #add(fields: Omit<FakeKey, "id" | "secret" | "revoked">): FakeKey {
@@ -122,6 +284,79 @@ function apiKeyJson(key: FakeKey, withSecret: boolean): Record<string, unknown> 
   };
 }
 
+function userJson(user: FakeUser): Record<string, unknown> {
+  const emailId = `idn_${user.id}`;
+  return {
+    object: "user",
+    id: user.id,
+    primary_email_address_id: emailId,
+    email_addresses: [
+      {
+        object: "email_address",
+        id: emailId,
+        email_address: user.email,
+        verification: null,
+        linked_to: [],
+      },
+    ],
+    phone_numbers: [],
+    web3_wallets: [],
+    external_accounts: [],
+    enterprise_accounts: [],
+    public_metadata: {},
+    private_metadata: {},
+    unsafe_metadata: {},
+    create_organization_enabled: user.createOrganizationEnabled,
+    created_at: 0,
+    updated_at: 0,
+  };
+}
+
+function organizationJson(organization: FakeOrganization): Record<string, unknown> {
+  return {
+    object: "organization",
+    id: organization.id,
+    name: organization.name,
+    slug: organization.id,
+    image_url: "",
+    has_image: false,
+    members_count: organization.members.size,
+    max_allowed_memberships: 20,
+    admin_delete_enabled: true,
+    public_metadata: {},
+    private_metadata: {},
+    created_by: organization.createdBy,
+    created_at: 0,
+    updated_at: 0,
+  };
+}
+
+function membershipJson(
+  organization: FakeOrganization,
+  userId: string,
+  role: FakeRole,
+): Record<string, unknown> {
+  return {
+    object: "organization_membership",
+    id: `orgmem_${organization.id}_${userId}`,
+    role,
+    permissions: [],
+    public_metadata: {},
+    private_metadata: {},
+    created_at: 0,
+    updated_at: 0,
+    organization: organizationJson(organization),
+    public_user_data: {
+      identifier: userId,
+      first_name: null,
+      last_name: null,
+      image_url: "",
+      has_image: false,
+      user_id: userId,
+    },
+  };
+}
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -131,4 +366,8 @@ function json(status: number, body: unknown): Response {
 
 function clerkError(status: number, code: string, message: string): Response {
   return json(status, { errors: [{ code, message, long_message: message }] });
+}
+
+function notInFake(method: string, path: string): Response {
+  return clerkError(404, "resource_not_found", `the fake has no ${method} ${path}`);
 }

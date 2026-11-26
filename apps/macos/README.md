@@ -103,7 +103,7 @@ when it times out.
 Signed in, the menu's top line says "Uploading 12.4 MB…" while anything is not yet uploaded,
 and "All changes uploaded · 10:41" otherwise; the menu bar icon has a dot while it uploads.
 Under it is every Drive on the account, with its state, and a submenu with "Open in Finder"
-and the "Mounted" toggle. Drives mount at `~/slashfs/<Drive name>`. The app keeps the IDs of
+and the "Mounted" toggle. Drives mount at `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>` (ADR-0021). The app keeps the IDs of
 the Drives toggled on in its user defaults, never their names, and mounts them at every
 launch. Ejecting a Drive in Finder toggles it off. "New Drive…", under the Drives, asks
 for a name and makes a Drive that starts toggled on and opens in Finder once it is mounted.

@@ -13,6 +13,8 @@ type TokenOptions = {
   expiresIn?: number;
   /** Sign with a different PKCS#8 key than the one the Coordinator trusts. */
   signingKey?: string;
+  /** More claims, such as the Organization Clerk names in some tokens. */
+  extraClaims?: Record<string, unknown>;
 };
 
 type TestBinding = "TEST_CLERK_SIGNING_KEY" | "TEST_CLERK_JWKS";
@@ -47,6 +49,7 @@ export async function signInToken(userId: string, options: TokenOptions = {}): P
   );
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({
+    ...options.extraClaims,
     client_id: options.clientId ?? env.CLERK_OAUTH_CLIENT_ID,
     scope: "offline_access",
   })

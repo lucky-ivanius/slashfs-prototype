@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use slashfs_core::coordinator::{
-    AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorClient, CoordinatorError, DriveAccess,
+    AgentDriveListing, AgentGrant, AgentRecord, CoordinatorClient, CoordinatorError, DriveAccess,
     NewAgent, NewGeneration,
 };
 use slashfs_core::crypto::agent::{AgentSecretKey, seal_drive_key};
@@ -37,12 +37,17 @@ use crate::drives::{self, DriveDirectory, HeadDirectory, LiveConnection, NamePro
 use crate::generations::{KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::Services;
+use crate::workspaces::WorkspaceError;
 
 /// The environment variable a sandbox gives the CLI its Agent token in.
 pub const AGENT_TOKEN_ENV: &str = "SLASHFS_AGENT_TOKEN";
 
 /// What every Agent token starts with: its format's version.
 const TOKEN_PREFIX: &str = "sfagent1_";
+
+/// What an Agent's account ID starts with, before its Agent ID in hex. Clerk user IDs start
+/// with `user_`, so the two never clash.
+const AGENT_ACCOUNT_PREFIX: &str = "agent_";
 
 /// The longest Agent name, in characters.
 const MAX_NAME_CHARS: usize = 64;
@@ -273,13 +278,16 @@ pub fn check_name(name: &str) -> Result<()> {
 }
 
 /// Makes an Agent called `name` that uses each of `choices`, a Drive ID and its access. The
-/// Drives must be the Admin's, and this Mac must open them.
+/// Drives must be of one Workspace the account is an Admin of, and this Mac must open them.
+/// An Agent of a shared Workspace signs in with a Clerk API key whose subject is the
+/// Workspace's Organization.
 ///
 /// # Errors
 ///
 /// Returns an [`AgentError`] for a bad name, no Drives, a Drive this Mac doesn't open or
-/// Drives in several Workspaces, or an error if the Coordinator or the secret store fails.
-/// Nothing is made then.
+/// Drives in several Workspaces, [`WorkspaceError::NotAdmin`] if the account is no Admin of
+/// their Workspace, or an error if the Coordinator or the secret store fails. Nothing is made
+/// then.
 pub fn create(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -304,6 +312,13 @@ pub fn create(
     let workspace_id = chosen[0].0.workspace_id.clone();
     if chosen.iter().any(|(d, _)| d.workspace_id != workspace_id) {
         return Err(AgentError::SeveralWorkspaces.into());
+    }
+    if !mine
+        .workspaces
+        .iter()
+        .any(|w| w.id == workspace_id && w.admin)
+    {
+        return Err(WorkspaceError::NotAdmin.into());
     }
 
     let secret_key = AgentSecretKey::generate();
@@ -342,8 +357,8 @@ pub fn create(
     })
 }
 
-/// The Agents of the Admin's personal Workspace, with the names of the Drives this Mac
-/// opens.
+/// The Agents of every Workspace the account is an Admin of, its personal one first, with
+/// the names of the Drives this Mac opens.
 ///
 /// # Errors
 ///
@@ -351,11 +366,21 @@ pub fn create(
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Vec<Agent>> {
     let (user_id, mine) = drives::list_for_account(directory, keys)?;
     // The personal Workspace's ID is the account's, and the account is its Admin.
-    let records = directory.agents(&user_id)?;
-    Ok(records
-        .into_iter()
-        .map(|record| Agent::new(record, &mine.drives))
-        .collect())
+    let shared = mine
+        .workspaces
+        .iter()
+        .filter(|w| !w.personal && w.admin)
+        .map(|w| w.id.as_str());
+    let mut agents = Vec::new();
+    for workspace_id in std::iter::once(user_id.as_str()).chain(shared) {
+        agents.extend(
+            directory
+                .agents(workspace_id)?
+                .into_iter()
+                .map(|record| Agent::new(record, &mine.drives)),
+        );
+    }
+    Ok(agents)
 }
 
 /// Removes the Agent `agent_id` of `workspace_id`. Its API key is revoked at once.
@@ -373,9 +398,9 @@ pub fn remove(
 
 /// The Coordinator, as an Agent reaches it: the Drives it was made for, and their Heads.
 pub trait AgentDirectory: HeadDirectory {
-    /// The Drives the Agent was made for, with their sealed keys and Heads. Fails with
-    /// [`CoordinatorError::NotSignedIn`] once the Agent is removed.
-    fn drives(&self) -> Result<Vec<AgentDriveRecord>>;
+    /// The Agent's ID, and the Drives it was made for, with their sealed keys and Heads.
+    /// Fails with [`CoordinatorError::NotSignedIn`] once the Agent is removed.
+    fn drives(&self) -> Result<AgentDriveListing>;
 }
 
 /// The Coordinator of one network, signed in with an Agent token's API key.
@@ -412,11 +437,8 @@ impl AgentConnection {
 }
 
 impl AgentDirectory for AgentConnection {
-    fn drives(&self) -> Result<Vec<AgentDriveRecord>> {
-        Ok(self
-            .runtime
-            .block_on(self.client.list_agent_drives())?
-            .drives)
+    fn drives(&self) -> Result<AgentDriveListing> {
+        Ok(self.runtime.block_on(self.client.list_agent_drives())?)
     }
 }
 
@@ -467,9 +489,11 @@ impl HeadDirectory for AgentConnection {
 /// Agent is removed, [`AgentError::KeyDoesNotOpen`] if a Drive's key doesn't open with it,
 /// or an error if the Coordinator fails.
 pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<NamedDrive>> {
-    let records = directory.drives().map_err(refused)?;
+    let listing = directory.drives().map_err(refused)?;
     let opener = KeyOpener::agent(Arc::clone(&token.secret_key));
-    records
+    let account_id = format!("{AGENT_ACCOUNT_PREFIX}{}", crate::hex(&listing.agent_id));
+    listing
+        .drives
         .into_iter()
         .map(|record| {
             let opened = opener
@@ -486,6 +510,7 @@ pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<
                 generation: record.generation,
                 access: record.access,
                 opener: opener.clone(),
+                account_id: account_id.clone(),
             })
         })
         .collect()

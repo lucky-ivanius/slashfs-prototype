@@ -8,7 +8,8 @@
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
 > Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
 > Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
-> (#85). Removing an Agent starts a new Drive Key Generation since #86. The Coordinator was
+> (#85). Removing an Agent starts a new Drive Key Generation since #86, and shared Workspaces
+> arrived in #87; removing a Member follows in #88. The Coordinator was
 > called the
 > Relayer (`relayer/`) until #76 renamed it.
 
@@ -66,6 +67,7 @@ file sharing, read-only Members, people on Linux, Windows, MCP, billing and quot
 | Removal | A new Drive Key Generation, no re-encryption | [ADR-0017](docs/adr/0017-new-drive-key-generation-on-removal-without-re-encryption.md) |
 | Agents | A token holding a Clerk API key and the Agent's private key | [ADR-0018](docs/adr/0018-agent-tokens-carry-a-clerk-api-key-and-the-agent-private-key.md) |
 | Master Key | Synced by iCloud Keychain; shown as a Recovery Key in Settings | [ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md) |
+| Mount folders | `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`; the personal Drive keeps a name two Drives share | [ADR-0021](docs/adr/0021-drives-mount-under-account-workspace-and-drive-id.md) |
 | Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; a Linux CLI for Agents; the macOS CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
 | Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
 
@@ -137,7 +139,9 @@ One Cargo workspace:
   `mount`, `status` and `unmount`. On macOS it is internal (`login`, `init`, `recover`,
   `recovery-key`, `mount`, `unmount`, `status`, and the development commands `seed` and
   `cat`) and not published.
-  Commands name a Drive; the Head and the wrapped keys come from the Coordinator.
+  Commands name a Drive; the Head and the wrapped keys come from the Coordinator. When two
+  of the account's Drives have the name, the one in the personal Workspace has it, and
+  `--workspace` names another Workspace by its ID or name (ADR-0021).
 
 Outside the workspace, `apps/macos/` holds the macOS app (§5.8): an XcodeGen `project.yml`
 (the `.xcodeproj` is generated and not committed), a local Swift package `SlashfsKit` that
@@ -260,8 +264,33 @@ unwrapped keys. It provides:
     and `POST /v1/commits`. A read-only Agent's Head moves and Commits are refused with
     `read_only`, and every other route answers `not_for_agents`. Its uploads count against
     the account that owns its Workspace.
-  - Routes for Members' sealed keys and new Workspace Keys, and the Clerk webhook, are added
-    by #75's tickets.
+  - `GET /v1/workspaces` gives each Workspace's `name` (null for the personal one) and
+    whether the caller is its `admin`, and `canCreateWorkspaces`, whether Clerk lets the caller
+    make Organizations. A shared Workspace carries `sealedKey`, the Workspace Key sealed to the
+    caller, or null until an Admin seals it to them; its Drives wait until then.
+  - `POST /v1/workspaces` makes a shared Workspace from a name: a Clerk Organization whose
+    first Admin is the caller. It is refused with `workspaces_off` while Clerk's "Allow
+    user-created organizations" is off for the caller. `PUT /v1/workspaces/:workspaceId`
+    then sets it up at generation 1, for an Admin, with the Workspace Key sealed to their own
+    public key, which needs the Organization's ID first. A retry with the same key changes
+    nothing; another key is refused with `workspace_exists`.
+  - An Admin adds a Member by the email of their slashfs account.
+    `POST /v1/workspaces/:workspaceId/members/lookup` gives the account's ID and public key,
+    or `account_not_found`, or `account_not_set_up` for an account with no public key yet.
+    `PUT …/members/:userId` keeps the Workspace Key sealed to it for the Workspace's
+    generation (`old_generation` otherwise), makes the account an `org:member` in Clerk, and
+    drops the new Member's cache entry, so they reach the Workspace at once.
+  - A Member who isn't an Admin is refused with `not_admin` where only Admins may act:
+    setting a Workspace up, adding Members, and listing, making or removing Agents. Anyone
+    who isn't a Member gets `workspace_not_found`, and the Workspace's Drives answer like
+    Drives that don't exist.
+  - Membership comes from Clerk's Backend API, one call for the account's Organization
+    memberships and one for its user, kept for 5 minutes in a Durable Object per account.
+    Dropping an entry counts a version up, so an answer Clerk gave before the change is
+    never kept after it. A call about one Drive of the caller's personal Workspace (reading
+    it, moving its Head, Live Sync, Commits, creating it) needs no word from Clerk, so a
+    mount of a personal Drive keeps working while Clerk is down; listing Drives still asks. Clerk's webhook, which drops an entry for a removed Member, is added
+    by #88.
 
 ## 5. Data model and flows
 
@@ -455,7 +484,8 @@ files only.
   `KeepAlive = {SuccessfulExit: false}`, `LimitLoadToSessionType = Aqua`,
   `ProcessType = Interactive` and `ExitTimeOut = 50`, through "Launch at login" in Settings
   (on by default). launchd starts the app at every login, and it mounts every Drive whose
-  toggle is on at `~/slashfs/<Drive name>`, with the Master Key from the Keychain
+  toggle is on at `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>` (ADR-0021),
+  with the Master Key from the Keychain
   ([ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md)).
 - launchd starts the app again if it crashes or exits with a non-zero status, but not after
   it exits 0. It restarts at once if the app ran at least 10 s, and otherwise 10 s after it
@@ -532,16 +562,23 @@ so that it can stop a logout, restart or shutdown (§5.7).
   - what is not yet uploaded, and when it last uploaded;
   - a submenu with "Open in Finder" and the "Mounted" toggle.
 
-  Then "New Drive…" (a new Drive starts toggled on), "Agents…" for Admins, the account with
-  Sign Out, Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
+  Then "New Drive…" (a new Drive starts toggled on, in the Workspace the user picks once
+  they belong to a shared one), "Agents…" for Admins, "New Workspace…" while the account
+  may make one, "Add Member…" for an Admin of a shared Workspace, the account with Sign Out,
+  Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
   ones at launch.
+- **Add Member…** asks for the email of the person's slashfs account, and the Workspace
+  when the user is an Admin of several. It says first that they will read and change every
+  Drive in the Workspace, and see its past versions too, files deleted before they joined
+  included.
 - **Notices.** When the account is removed from a Workspace, a notification says its Drives
   were unmounted.
-- **Agents window** (Admins only): lists each Agent, newest first, with its name, its Drives,
-  their access and when it last connected. "New Agent…" asks for a name and, for each Drive,
-  "Not used", "Read-only" or "Read and write", then shows the Agent token once with Copy,
-  with the window kept out of screen sharing. "Remove" removes the Agent after a warning that
-  its token stops working at once.
+- **Agents window** (Admins only): lists the Agents of every Workspace the user is an Admin
+  of, newest first, each with its name, its Drives, their access and when it last connected.
+  "New Agent…" asks for a name and, for each Drive of those Workspaces, "Not used",
+  "Read-only" or "Read and write", and an Agent's Drives must all be of one Workspace. It
+  then shows the Agent token once with Copy, with the window kept out of screen sharing.
+  "Remove" removes the Agent after a warning that its token stops working at once.
 - **Wording.** The UI says "uploaded", never "saved", "Commit" or "Pending", since a file is
   already saved once it is encrypted in RAM (ADR-0005). It names Members by their account name.
 - **Quit, Sign Out and updates** unmount every Drive and wait until nothing is Pending. A
@@ -666,7 +703,9 @@ rethought, not tuned.
 
 These were not decided explicitly; change them here if they are wrong.
 
-- Default mount point is `~/slashfs/<Drive name>`, because `/Volumes` needs root.
+- Default mount point is `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`, because
+  `/Volumes` needs root, and so that two Drives with one name never share a folder
+  (ADR-0021). The account is the Clerk user ID, or `agent_` and the Agent ID for an Agent.
 - The alpha ships as a notarized DMG of the macOS app, signed with an Apple Developer ID and
   updated through Sparkle. The Linux CLI ships as binaries on GitHub Releases and needs FUSE 3.
   The macOS CLI is not distributed.

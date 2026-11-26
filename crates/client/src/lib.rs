@@ -12,6 +12,8 @@
 //!   mount's state as a [`mount::DriveStatus`] and [`mount::MountEvent`]s. Several mounts,
 //!   on this device or others, may write to one Drive at once (SPEC §5.6). [`records`]
 //!   keeps the lost-Pending record.
+//! - [`workspaces`] makes shared Workspaces, which are Clerk Organizations, and adds their
+//!   Members, whose Macs open the Workspace Key sealed to each of them (ADR-0016).
 //! - [`agents`] makes, lists and removes an Admin's Agents, and, in an Agent's sandbox,
 //!   signs in with the Agent token and opens the Agent's Drives (ADR-0018).
 //! - [`generations`] makes a Drive's next Drive Key Generation once someone lost access to
@@ -43,6 +45,7 @@ pub mod recovery;
 pub mod secrets;
 pub mod sign_in;
 pub mod testing;
+pub mod workspaces;
 
 pub use network::Network;
 pub use secrets::{SecretKind, SecretStore};

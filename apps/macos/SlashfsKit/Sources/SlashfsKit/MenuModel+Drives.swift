@@ -210,7 +210,9 @@ extension MenuModel {
         }
     }
 
-    /// Each Drive with its state and its submenu, by name, or why there are none.
+    /// Each Drive with its state and its submenu, by name, or why there are none. Once the
+    /// account belongs to a shared Workspace, the Drives are grouped under each Workspace's
+    /// name, the personal one first.
     var driveEntries: [MenuEntry] {
         switch drives {
         case .notListed, .listing:
@@ -218,9 +220,21 @@ extension MenuModel {
         case .failed(let detail):
             return [.label(String(localized: "slashfs couldn't list your Drives")), .label(Self.cut(detail))]
         case .listed(let list):
-            var entries = list.drives
+            let byName = list.drives
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                .map(driveEntry)
+            var entries: [MenuEntry]
+            if groupsByWorkspace {
+                entries = []
+                for (index, workspace) in list.workspaces.enumerated() {
+                    if index > 0 { entries.append(.divider) }
+                    entries.append(.label(name(of: workspace)))
+                    let inIt = byName.filter { $0.workspaceId == workspace.id }
+                    entries += inIt.isEmpty
+                        ? [.label(String(localized: "No Drives yet"))] : inIt.map(driveEntry)
+                }
+            } else {
+                entries = byName.map(driveEntry)
+            }
             if list.unopened > 0 {
                 entries.append(
                     .label(

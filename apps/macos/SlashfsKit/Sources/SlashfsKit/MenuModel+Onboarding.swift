@@ -17,7 +17,7 @@ extension MenuModel {
         defer { onboardingIsBusy = false }
         onboardingProblem = nil
         do {
-            let made = try await client.createDrive(name: Self.trimmed(name))
+            let made = try await client.createDrive(name: Self.trimmed(name), workspaceId: nil)
             // The Drive exists now, so the progress is kept even if the step changed
             // meanwhile, as at Sign Out: it mounts at the next sign-in.
             let next = OnboardingProgress.explainingPrompt(driveIDs: [made.id])
@@ -106,9 +106,10 @@ extension MenuModel {
         await resumeOnboarding()
     }
 
-    /// Makes a Drive called `name` from "New Drive…". It starts toggled on, and opens in
-    /// Finder once it is mounted. Returns whether it was made.
-    public func createDrive(named name: String) async -> Bool {
+    /// Makes a Drive called `name` from "New Drive…", in the Workspace `workspaceId`, or the
+    /// personal one. It starts toggled on, and opens in Finder once it is mounted. Returns
+    /// whether it was made.
+    public func createDrive(named name: String, in workspaceId: String? = nil) async -> Bool {
         guard let client, case .signedIn = signIn, !isUnmountingAll, !isCreatingDrive else {
             return false
         }
@@ -116,7 +117,8 @@ extension MenuModel {
         defer { isCreatingDrive = false }
         newDriveProblem = nil
         do {
-            let made = try await client.createDrive(name: Self.trimmed(name))
+            let made = try await client.createDrive(
+                name: Self.trimmed(name), workspaceId: sharedID(workspaceId))
             remember(made.id, on: true)
             opensWhenMounted.insert(made.id)
             await listDrives()

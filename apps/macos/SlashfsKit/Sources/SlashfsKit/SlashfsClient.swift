@@ -22,9 +22,10 @@ public protocol SlashfsClient: AnyObject, Sendable {
 
     /// Every Drive on the account, as this Mac sees them.
     func drives() async throws -> DriveList
-    /// Makes a Drive called `name`. The account's first Drive also makes the Master Key,
-    /// which shows nowhere. It is not mounted.
-    func createDrive(name: String) async throws -> DriveInfo
+    /// Makes a Drive called `name` in the Workspace `workspaceId`, or with none in the
+    /// personal Workspace. The account's first Drive also makes the Master Key, which shows
+    /// nowhere. It is not mounted.
+    func createDrive(name: String, workspaceId: String?) async throws -> DriveInfo
     /// Keeps the Master Key `recoveryKey` spells, as the 24 words or the code, on this Mac,
     /// once it opens the account, and returns the Drives as this Mac now sees them. A wrong
     /// Recovery Key keeps nothing.
@@ -37,7 +38,7 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// Whether to remind the user to copy their Recovery Key: this Mac keeps the Master
     /// Key, only one Mac has opened the account's Drives, and the user hasn't copied it.
     func remindsOfRecoveryKey() async throws -> Bool
-    /// Starts mounting Drive `driveId` at `~/slashfs/<name>`. The listener given to
+    /// Starts mounting Drive `driveId` in its folder under `~/slashfs`. The listener given to
     /// `watchMounts(listener:)` hears how it goes.
     func mount(driveId: String) async throws
     /// Unmounts Drive `driveId`, which then uploads what is left. Throws if files are open
@@ -70,6 +71,13 @@ public protocol SlashfsClient: AnyObject, Sendable {
     func createAgent(name: String, drives: [AgentDriveChoice]) async throws -> CreatedAgent
     /// Removes an Agent. Its token stops working at once.
     func removeAgent(workspaceId: String, agentId: String) async throws
+
+    /// Makes a shared Workspace called `name`, whose first Admin is the account.
+    func createWorkspace(name: String) async throws -> WorkspaceInfo
+    /// Adds the slashfs account with the email address `email` as a Member of the shared
+    /// Workspace `workspaceId`, which the account is an Admin of. The Member reads and writes
+    /// every Drive of the Workspace, past versions included.
+    func addMember(workspaceId: String, email: String) async throws
 }
 
 extension Client: SlashfsClient {}

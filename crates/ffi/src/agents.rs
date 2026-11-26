@@ -119,7 +119,7 @@ impl std::fmt::Debug for CreatedAgent {
 
 #[uniffi::export]
 impl Client {
-    /// The Admin's Agents.
+    /// The Agents of every Workspace the account is an Admin of.
     ///
     /// # Errors
     ///
@@ -139,9 +139,11 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ClientError::AgentNameInvalid`] for a name it can't have,
-    /// [`ClientError::AgentNeedsDrives`] if no Drive is chosen, and [`ClientError::Failed`]
-    /// if a Drive is not one this Mac opens, nobody is signed in, or the Coordinator or the
-    /// Keychain fails. Nothing is made then.
+    /// [`ClientError::AgentNeedsDrives`] if no Drive is chosen,
+    /// [`ClientError::AgentDrivesInSeveralWorkspaces`] if the Drives are in several
+    /// Workspaces, [`ClientError::NotAdmin`] if the account is no Admin of their Workspace,
+    /// and [`ClientError::Failed`] if a Drive is not one this Mac opens, nobody is signed
+    /// in, or the Coordinator or the Keychain fails. Nothing is made then.
     pub async fn create_agent(
         &self,
         name: String,

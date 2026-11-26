@@ -786,14 +786,45 @@ pub fn drive_tag(drive_id: &[u8; 32]) -> String {
     crate::hex(&drive_id[..4])
 }
 
-/// `~/slashfs/<Drive name>`, where Drives mount; `/Volumes` would need root (SPEC §10).
+/// `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`, where a Drive mounts; `/Volumes`
+/// would need root (ADR-0021). See [`drive_folder`].
 ///
 /// # Errors
 ///
-/// Returns an error if `HOME` is not set.
-pub fn default_mountpoint(name: &str) -> Result<PathBuf> {
+/// Returns an error if `HOME` is not set, or the folder can't be made of the Drive's IDs.
+pub fn default_mountpoint(drive: &NamedDrive) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join("slashfs").join(name))
+    Ok(PathBuf::from(home)
+        .join("slashfs")
+        .join(drive_folder(drive)?))
+}
+
+/// The folder under `~/slashfs` where `drive` mounts: its account, `workspaces`, its
+/// Workspace ID and its Drive ID in hex (ADR-0021). Each Drive ID is unique, so two Drives
+/// with one name, in two Workspaces, never share a folder, and neither do two accounts on
+/// one Mac. No Drive name is part of it, so no name is written to disk.
+///
+/// # Errors
+///
+/// Returns an error if the account or Workspace ID is not one plain folder name, as an ID
+/// from a Coordinator that could climb out of `~/slashfs` would not be.
+pub fn drive_folder(drive: &NamedDrive) -> Result<PathBuf> {
+    for (what, id) in [
+        ("account ID", &drive.account_id),
+        ("Workspace ID", &drive.workspace_id),
+    ] {
+        ensure!(is_folder_id(id), "the {what} {id:?} can't name a folder");
+    }
+    Ok(Path::new(&drive.account_id)
+        .join("workspaces")
+        .join(&drive.workspace_id)
+        .join(crate::hex(&drive.drive.id)))
+}
+
+/// Whether `id` is a Clerk ID, as the Coordinator checks them, or an Agent account ID: 1 to
+/// 64 ASCII letters, digits and `_`.
+fn is_folder_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Makes the mountpoint if needed and checks it is an empty folder with nothing mounted on

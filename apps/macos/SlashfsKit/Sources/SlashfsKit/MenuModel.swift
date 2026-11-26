@@ -70,6 +70,16 @@ public final class MenuModel {
     public internal(set) var launchAtLogin: LaunchAtLoginState = .off
     /// Why the last change to Launch at login failed, if it did. It holds the detail.
     public internal(set) var launchAtLoginProblem: String?
+    /// Why the last "New Workspace…" failed, if it did.
+    public internal(set) var workspaceProblem: WorkspaceProblem?
+    /// Whether "New Workspace…" is making a Workspace.
+    public internal(set) var isCreatingWorkspace = false
+    /// Why the last "Add Member…" failed, if it did.
+    public internal(set) var memberProblem: WorkspaceProblem?
+    /// Whether "Add Member…" is adding a Member.
+    public internal(set) var isAddingMember = false
+    /// The email address "Add Member…" last added, until the window asks for another.
+    public internal(set) var addedMember: String?
 
     @ObservationIgnored let client: (any SlashfsClient)?
     @ObservationIgnored let toggles: (any MountToggles)?
@@ -305,6 +315,7 @@ public final class MenuModel {
         askedReminderSinceMount = false
         hideRecoveryKey()
         forgetAgents()
+        forgetWorkspaces()
         await resumeOnboarding()
     }
 
@@ -321,7 +332,9 @@ public final class MenuModel {
         case .SignInDeclined: .signInDeclined
         case .Failed(let detail): .signInFailed(detail)
         case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryKey, .NothingToRecover,
-            .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives, nil:
+            .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives,
+            .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid, .WorkspacesOff, .NotAdmin,
+            .AccountNotFound, .AccountNotSetUp, nil:
             .signInFailed(String(describing: error))
         }
     }
@@ -347,7 +360,7 @@ extension MenuModel {
         case .signedIn:
             problemEntries + uploadEntries + waitEntries + recoveryKeyReminderEntries + [.divider]
                 + setupEntries + driveEntries
-                + newDriveEntries + agentsEntries + [.divider] + signInEntries
+                + newDriveEntries + agentsEntries + workspaceEntries + [.divider] + signInEntries
         default:
             problemEntries + signInEntries
         }

@@ -55,7 +55,7 @@ const PERSONAL: KeyBinding<'static> = KeyBinding {
 fn workspace_key(directory: &FakeDirectory, master: &MasterKey) -> WorkspaceKey {
     let workspaces = directory.workspaces();
     master
-        .unwrap_workspace_key(TEST_USER, &workspaces[0].wrapped_key)
+        .unwrap_workspace_key(TEST_USER, workspaces[0].key.as_deref().expect("a key"))
         .expect("the Master Key opens the personal Workspace")
 }
 
@@ -179,7 +179,7 @@ fn a_second_account_on_the_same_mac_gets_its_own_master_key() {
     let bobs_workspace = &bob.workspaces()[0];
     assert!(
         alices_key
-            .unwrap_workspace_key("user_bob", &bobs_workspace.wrapped_key)
+            .unwrap_workspace_key("user_bob", bobs_workspace.key.as_deref().unwrap())
             .is_err()
     );
     assert_eq!(
@@ -215,7 +215,7 @@ fn the_coordinator_gets_the_keys_and_the_drive_name_only_wrapped() {
     let workspace = workspace_key(&directory, &master);
     let sent = [
         directory.drives()[0].wrapped_key.clone(),
-        directory.workspaces()[0].wrapped_key.clone(),
+        directory.workspaces()[0].key.clone().unwrap(),
     ]
     .concat();
     let contains = |needle: &[u8]| sent.windows(needle.len()).any(|w| w == needle);

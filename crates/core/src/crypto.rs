@@ -26,8 +26,9 @@
 //! personal Workspace, and the account's X25519 key pair is derived from it (SPEC §5.1).
 //! `slashfs-client` writes it out for the user as the Recovery Key.
 //!
-//! An Agent holds no Workspace Key: each Drive Key it uses is sealed to its own X25519 key
-//! with HPKE ([`agent`], ADR-0018).
+//! A shared Workspace's Workspace Key is sealed with HPKE to each Member's account key pair
+//! instead ([`member`]). An Agent holds no Workspace Key: each Drive Key it uses is sealed to
+//! its own X25519 key with HPKE ([`agent`], ADR-0018).
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -38,6 +39,8 @@ use sha2::Sha256;
 use crate::error::{Error, Result};
 
 pub mod agent;
+mod hpke;
+pub mod member;
 
 /// The length of an XChaCha20-Poly1305 nonce, in bytes.
 const NONCE_LEN: usize = 24;
@@ -260,8 +263,14 @@ impl MasterKey {
     /// Key with HKDF (ADR-0016). It is what the Coordinator keeps for the account.
     #[must_use]
     pub fn account_public_key(&self) -> [u8; 32] {
-        let secret = x25519_dalek::StaticSecret::from(derive(&self.0, INFO_ACCOUNT_KEY_PAIR));
+        let secret = x25519_dalek::StaticSecret::from(self.account_secret_key());
         x25519_dalek::PublicKey::from(&secret).to_bytes()
+    }
+
+    /// The secret half of the account's X25519 key pair, which opens the Workspace Keys of
+    /// shared Workspaces sealed to it ([`member`]).
+    fn account_secret_key(&self) -> [u8; 32] {
+        derive(&self.0, INFO_ACCOUNT_KEY_PAIR)
     }
 }
 

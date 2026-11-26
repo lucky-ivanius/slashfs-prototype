@@ -1,14 +1,16 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "New Drive…" opens: a name, then Create. The Drive starts toggled on and opens
-/// in Finder once it is mounted (SPEC §5.8).
+/// The window "New Drive…" opens: a name, and the Workspace once the account belongs to a
+/// shared one, then Create. The Drive starts toggled on and opens in Finder once it is
+/// mounted (SPEC §5.8).
 struct NewDriveView: View {
     static let windowID = "new-drive"
 
     let model: MenuModel
 
     @State private var name = ""
+    @State private var workspaceID = ""
     @FocusState private var isFocused: Bool
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -28,6 +30,15 @@ struct NewDriveView: View {
                 .onSubmit(create)
                 .disabled(model.isCreatingDrive)
                 .padding(.top, 18)
+            if model.groupsByWorkspace {
+                Picker(String(localized: "Workspace"), selection: $workspaceID) {
+                    ForEach(model.newDriveWorkspaces, id: \.id) { workspace in
+                        Text(verbatim: model.name(of: workspace)).tag(workspace.id)
+                    }
+                }
+                .disabled(model.isCreatingDrive)
+                .padding(.top, 14)
+            }
             if let problem = model.newDriveProblem {
                 ProblemText(problem)
                     .padding(.top, 12)
@@ -47,13 +58,14 @@ struct NewDriveView: View {
             }
         }
         .padding(28)
-        .frame(width: 400, height: 230, alignment: .topLeading)
+        .frame(width: 400, height: model.groupsByWorkspace ? 270 : 230, alignment: .topLeading)
         .background(Brand.ground)
         .foregroundStyle(Brand.ink)
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
         .onAppear {
             name = ""
+            workspaceID = model.newDriveWorkspaces.first?.id ?? ""
             model.clearNewDriveProblem()
             isFocused = true
         }
@@ -62,7 +74,7 @@ struct NewDriveView: View {
     private func create() {
         guard !model.isCreatingDrive else { return }
         Task {
-            if await model.createDrive(named: name) {
+            if await model.createDrive(named: name, in: workspaceID.isEmpty ? nil : workspaceID) {
                 dismissWindow(id: Self.windowID)
             }
         }

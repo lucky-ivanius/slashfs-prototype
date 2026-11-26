@@ -134,6 +134,11 @@ enum Command {
         /// Slash-separated path of the file within the Drive.
         path: String,
 
+        /// The Workspace the Drive is in: its ID, or a shared Workspace's name. Without it, a
+        /// name two of your Drives have is the one in your personal Workspace.
+        #[arg(long)]
+        workspace: Option<String>,
+
         /// The network the Drive is on.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
         network: NetworkArg,
@@ -157,8 +162,13 @@ enum Command {
         drive: String,
 
         /// An empty folder to mount the Drive on. Created if missing. Defaults to
-        /// `~/slashfs/<Drive name>`.
+        /// `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`.
         mountpoint: Option<PathBuf>,
+
+        /// The Workspace the Drive is in: its ID, or a shared Workspace's name. Without it, a
+        /// name two of your Drives have is the one in your personal Workspace.
+        #[arg(long)]
+        workspace: Option<String>,
 
         /// The network the Drive is on.
         #[arg(long, value_enum, default_value_t = NetworkArg::Galileo)]
@@ -197,15 +207,17 @@ fn main() -> ExitCode {
         Some(Command::Cat {
             drive,
             path,
+            workspace,
             network,
-        }) => run(|| cmd_cat(&drive, &path, network.into())),
+        }) => run(|| cmd_cat(&drive, workspace.as_deref(), &path, network.into())),
         Some(Command::Mount {
             drive,
             mountpoint,
+            workspace,
             network,
         }) => run(|| {
             init_logging();
-            mount_cmd::mount(&drive, mountpoint, network.into())
+            mount_cmd::mount(&drive, workspace.as_deref(), mountpoint, network.into())
         }),
         Some(Command::Unmount { mountpoint, force }) => {
             run(|| mount_cmd::unmount(mountpoint, force))
@@ -376,8 +388,13 @@ fn seed_into<S: Storage>(
     .with_context(|| format!("moving the Head of Drive {name:?}"))
 }
 
-fn cmd_cat(name: &str, path: &str, network: Network) -> anyhow::Result<()> {
-    let target = drives::open_signed_in(network, name)?;
+fn cmd_cat(
+    name: &str,
+    workspace: Option<&str>,
+    path: &str,
+    network: Network,
+) -> anyhow::Result<()> {
+    let target = drives::open_signed_in(network, workspace, name)?;
     let head = drives::seeded_head(&target)?;
     let store = slashfs_client::network::connect(network, Access::Read)?;
     let bytes = slashfs_core::cat(&store, &target.drive, head, path)?;
@@ -519,6 +536,37 @@ mod tests {
 
         fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> anyhow::Result<()> {
             self.inner.remove_agent(workspace_id, agent_id)
+        }
+
+        fn create_shared_workspace(&self, name: &str) -> anyhow::Result<String> {
+            self.inner.create_shared_workspace(name)
+        }
+
+        fn set_up_shared_workspace(
+            &self,
+            workspace_id: &str,
+            sealed_key: &[u8],
+        ) -> anyhow::Result<()> {
+            self.inner.set_up_shared_workspace(workspace_id, sealed_key)
+        }
+
+        fn find_account(
+            &self,
+            workspace_id: &str,
+            email: &str,
+        ) -> anyhow::Result<slashfs_core::coordinator::FoundAccount> {
+            self.inner.find_account(workspace_id, email)
+        }
+
+        fn add_member(
+            &self,
+            workspace_id: &str,
+            user_id: &str,
+            generation: u32,
+            sealed_key: &[u8],
+        ) -> anyhow::Result<()> {
+            self.inner
+                .add_member(workspace_id, user_id, generation, sealed_key)
         }
     }
 

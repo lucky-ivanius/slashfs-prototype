@@ -11,7 +11,7 @@ use crate::keychain::Keychain;
 
 pub use slashfs_client::drives::{
     CoordinatorDirectory, DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, check_name, init, open,
-    recover,
+    open_in, recover,
 };
 
 /// The user's Drives on `network`'s Coordinator, signed in with the Keychain session, and the
@@ -24,16 +24,16 @@ pub fn signed_in(network: Network) -> Result<(CoordinatorDirectory, MasterKeys)>
     slashfs_client::drives::signed_in(network, Keychain::shared())
 }
 
-/// The user's Drive called `name` on `network`, as [`open`] finds it through
-/// [`signed_in`].
+/// The user's Drive called `name` on `network`, in `workspace` if it is given, as
+/// [`open_in`] finds it through [`signed_in`].
 ///
 /// # Errors
 ///
-/// Same as [`open`], plus an error if the user is not signed in to `network`.
-pub fn open_signed_in(network: Network, name: &str) -> Result<NamedDrive> {
+/// Same as [`open_in`], plus an error if the user is not signed in to `network`.
+pub fn open_signed_in(network: Network, workspace: Option<&str>, name: &str) -> Result<NamedDrive> {
     check_name(name)?;
     let (directory, keys) = signed_in(network)?;
-    open(&directory, &keys, name)
+    open_in(&directory, &keys, workspace, name)
 }
 
 /// The Head of a Drive that has something in it.

@@ -50,6 +50,10 @@ struct MenuContent: View {
             Task { await model.showRecoveryKey() }
         case .showAgents:
             openWindow.inFront(id: AgentsView.windowID)
+        case .newWorkspace:
+            openWindow.inFront(id: NewWorkspaceView.windowID)
+        case .addMember:
+            openWindow.inFront(id: AddMemberView.windowID)
         }
     }
 }
