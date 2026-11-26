@@ -287,7 +287,9 @@ unwrapped keys. It provides:
   - Membership comes from Clerk's Backend API, one call for the account's Organization
     memberships and one for its user, kept for 5 minutes in a Durable Object per account.
     Dropping an entry counts a version up, so an answer Clerk gave before the change is
-    never kept after it. Clerk's webhook, which drops an entry for a removed Member, is added
+    never kept after it. A call about one Drive of the caller's personal Workspace (reading
+    it, moving its Head, Live Sync, Commits, creating it) needs no word from Clerk, so a
+    mount of a personal Drive keeps working while Clerk is down; listing Drives still asks. Clerk's webhook, which drops an entry for a removed Member, is added
     by #88.
 
 ## 5. Data model and flows

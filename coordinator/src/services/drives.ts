@@ -17,17 +17,25 @@
 import type { Hex } from "viem";
 
 import type {
+  AddGenerationResult,
   AgentDriveRecord,
   DriveRecord,
+  MoveResult,
   Mover,
   NewGeneration,
+  Reachable,
 } from "../durable-objects/drive-state.ts";
 import { LIVE_CALLER_HEADER, agentTag } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_WORKSPACE } from "../durable-objects/workspace-state.ts";
 import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import type { Caller } from "../types.ts";
-import { reachableWorkspaces, workspaceNotFound } from "./membership.ts";
+import {
+  membershipOf,
+  personalWorkspaceId,
+  reachableWorkspaces,
+  workspaceNotFound,
+} from "./membership.ts";
 
 /** What creating a Drive did: `created` is false when a retry found it already made. */
 export type Created = { created: boolean; drive: DriveRecord };
@@ -47,7 +55,8 @@ export async function createDrive(
   request: CreateDriveRequest,
 ): Promise<Created> {
   const { workspaceId, driveId, generation, wrappedKey } = request;
-  if (!(await reachableWorkspaces(env, userId)).includes(workspaceId)) {
+  // The personal Workspace needs no word from Clerk.
+  if ((await membershipOf(env, userId, workspaceId)) === null) {
     throw workspaceNotFound(workspaceId);
   }
   // List the Drive first, so a Drive never exists that its Members can't find. If creating
@@ -131,7 +140,12 @@ export async function getDrive(
   const drive =
     caller.kind === "agent"
       ? await state.getForAgent(caller.agentId)
-      : await state.get(await reachableWorkspaces(env, caller.userId));
+      : await reaching<DriveRecord | null>(
+          env,
+          caller.userId,
+          async (reachable) => state.get(reachable),
+          (found) => found !== null,
+        );
   if (drive === null) {
     throw driveNotFound(driveId);
   }
@@ -153,11 +167,17 @@ export async function moveHead(
   driveId: Hex,
   request: MoveHeadRequest,
 ): Promise<Head> {
-  const mover: Mover =
+  const state = env.DRIVE_STATE.getByName(driveId);
+  const result =
     caller.kind === "agent"
-      ? { kind: "agent", agentId: caller.agentId }
-      : { kind: "member", reachable: await reachableWorkspaces(env, caller.userId) };
-  const result = await env.DRIVE_STATE.getByName(driveId).moveHead(mover, request);
+      ? await state.moveHead({ kind: "agent", agentId: caller.agentId }, request)
+      : await reaching<MoveResult>(
+          env,
+          caller.userId,
+          async (reachable) =>
+            state.moveHead({ kind: "member", reachable } satisfies Mover, request),
+          (moved) => moved.outcome !== "not_found",
+        );
   switch (result.outcome) {
     case "moved":
       return result.head;
@@ -201,9 +221,12 @@ export async function addGeneration(
   driveId: Hex,
   next: NewGeneration,
 ): Promise<DriveRecord> {
-  const result = await env.DRIVE_STATE.getByName(driveId).addGeneration(
-    await reachableWorkspaces(env, userId),
-    next,
+  const state = env.DRIVE_STATE.getByName(driveId);
+  const result = await reaching<AddGenerationResult>(
+    env,
+    userId,
+    async (reachable) => state.addGeneration(reachable, next),
+    (added) => added.outcome !== "not_found",
   );
   switch (result.outcome) {
     case "added":
@@ -259,6 +282,29 @@ export async function openLiveSync(
     caller.kind === "agent" ? agentTag(caller.agentId) : caller.userId,
   );
   return env.DRIVE_STATE.getByName(driveId).fetch(forwarded);
+}
+
+/**
+ * Runs `act` on one Drive for the Member `userId`, reaching first only their personal
+ * Workspace, which needs no word from Clerk, and then, if that `found` no Drive, every
+ * Workspace they reach. So a personal Drive keeps working while Clerk is down (SPEC §4.2).
+ * A Drive's Durable Object changes nothing for a caller who doesn't reach it, so the first
+ * try is safe for a shared Drive.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if the Drive isn't personal and Clerk must
+ *   be asked and can't be.
+ */
+async function reaching<T>(
+  env: CloudflareBindings,
+  userId: string,
+  act: (reachable: Reachable) => Promise<T>,
+  found: (result: T) => boolean,
+): Promise<T> {
+  const personal = await act([personalWorkspaceId(userId)]);
+  if (found(personal)) {
+    return personal;
+  }
+  return act(await reachableWorkspaces(env, userId));
 }
 
 /** The refusal for a read-only Agent that tries to change a Drive. */

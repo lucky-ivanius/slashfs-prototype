@@ -2,7 +2,7 @@ import type { Hex } from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { FakeClerk } from "../test/clerk.ts";
-import { call, driveId, head, publicKey, wrappedKey } from "../test/drives.ts";
+import { call, driveId, head, personalWorkspace, publicKey, wrappedKey } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
 // One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
@@ -448,6 +448,59 @@ describe("the membership cache", () => {
 
     expect(listed.status).toBe(502);
     expect(await listed.json()).toMatchObject({ error: "clerk_failed" });
+  });
+});
+
+describe("while Clerk is down", () => {
+  it("still reads, writes and makes personal Drives, and refuses only shared ones", async () => {
+    const alice = await newAccount();
+    const workspaceId = await sharedWorkspace(alice);
+    const shared = await newDrive(alice, workspaceId);
+    await personalWorkspace(alice.authorization);
+    const personal = await newDrive(alice, alice.userId);
+    // Clerk's kept answer runs out, and Clerk fails from now on.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
+    clerk.failWith = 500;
+    const lookups = clerk.membershipLookups;
+
+    const read = await call("GET", `/v1/drives/${personal}`, alice);
+    const moved = await call("PUT", `/v1/drives/${personal}/head`, {
+      ...alice,
+      body: { expected: null, head: head(42), generation: 1 },
+    });
+    const made = await call("POST", "/v1/drives", {
+      ...alice,
+      body: {
+        workspaceId: alice.userId,
+        driveId: driveId(0x5bff),
+        generation: 1,
+        wrappedKey: wrappedKey(1),
+      },
+    });
+    const sharedRead = await call("GET", `/v1/drives/${shared}`, alice);
+
+    expect(read.status).toBe(200);
+    expect(moved.status).toBe(200);
+    expect(made.status).toBe(201);
+    expect(sharedRead.status).toBe(502);
+    expect(clerk.membershipLookups).toBe(lookups);
+  });
+
+  it("still refuses another account's personal Drive, as if it didn't exist", async () => {
+    const alice = await newAccount();
+    const carol = await newAccount();
+    await personalWorkspace(alice.authorization);
+    const personal = await newDrive(alice, alice.userId);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
+
+    const read = await call("GET", `/v1/drives/${personal}`, carol);
+    const moved = await call("PUT", `/v1/drives/${personal}/head`, {
+      ...carol,
+      body: { expected: null, head: head(42), generation: 1 },
+    });
+
+    expect(read.status).toBe(404);
+    expect(moved.status).toBe(404);
   });
 });
 
