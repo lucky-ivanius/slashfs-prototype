@@ -1,17 +1,22 @@
 /**
- * Clerk API keys, which Agents sign in with (SPEC §4.2, ADR-0018), through Clerk's Backend
- * API.
+ * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
  *
- * Each Agent's key names the Workspace as its subject: the Clerk user for a personal
- * Workspace, the Organization for a shared one. Its claims name the Agent and its Workspace
- * ({@link AgentClaim}). Clerk lets users make their own API keys through its Frontend API,
- * so a key without the claim is not an Agent's, and the Coordinator also checks that the key
- * is the one it made for the Agent the claim names.
+ * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
+ * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
+ * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member.
+ * {@link findUserByEmail} finds the account an Admin adds by its email address.
+ *
+ * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
+ * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
+ * claims name the Agent and its Workspace ({@link AgentClaim}). Clerk lets users make their
+ * own API keys through its Frontend API, so a key without the claim is not an Agent's, and
+ * the Coordinator also checks that the key is the one it made for the Agent the claim names.
  */
 
 import { createClerkClient } from "@clerk/backend";
 import { isClerkAPIResponseError } from "@clerk/backend/errors";
 
+import type { ClerkMemberships } from "../durable-objects/membership-cache.ts";
 import { CoordinatorError, errorMessage } from "./errors.ts";
 
 /** The claims the Coordinator puts on every Agent's API key. Clerk keeps the keys as given. */
@@ -19,6 +24,12 @@ export type AgentClaim = { workspaceId: string; agentId: string };
 
 const AGENT_CLAIM = "slashfs_agent_id";
 const WORKSPACE_CLAIM = "slashfs_workspace_id";
+
+/** The role of an Organization's Admins: Clerk's default admin role. */
+const ADMIN_ROLE = "org:admin";
+
+/** The role a Member the Coordinator adds gets: Clerk's default member role. */
+const MEMBER_ROLE = "org:member";
 
 /** An Agent's API key, as Clerk verified it. */
 export type VerifiedKey = {
@@ -99,6 +110,101 @@ export async function verifyKey(
       return null;
     }
     throw clerkFailed("checking the Agent token", error);
+  }
+}
+
+/**
+ * The most Organizations one account's memberships are read for. Clerk's free plan keeps 100
+ * Organizations in all.
+ */
+const MAX_ORGANIZATIONS = 100;
+
+/**
+ * What Clerk says about `userId`: the Organizations they belong to, with their role in each,
+ * and whether they may create Organizations.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function memberships(
+  env: CloudflareBindings,
+  userId: string,
+): Promise<ClerkMemberships> {
+  try {
+    const client = clerk(env);
+    const [list, user] = await Promise.all([
+      client.users.getOrganizationMembershipList({ userId, limit: MAX_ORGANIZATIONS }),
+      client.users.getUser(userId),
+    ]);
+    return {
+      organizations: list.data.map((membership) => ({
+        workspaceId: membership.organization.id,
+        name: membership.organization.name,
+        admin: membership.role === ADMIN_ROLE,
+      })),
+      canCreateWorkspaces: user.createOrganizationEnabled,
+    };
+  } catch (error) {
+    throw clerkFailed("reading your Workspaces", error);
+  }
+}
+
+/**
+ * Makes an Organization called `name`, whose first Admin is `createdBy`, and returns its ID.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function createOrganization(
+  env: CloudflareBindings,
+  options: { name: string; createdBy: string },
+): Promise<string> {
+  try {
+    const organization = await clerk(env).organizations.createOrganization(options);
+    return organization.id;
+  } catch (error) {
+    throw clerkFailed("making the Workspace", error);
+  }
+}
+
+/**
+ * Makes `userId` a Member, not an Admin, of the Organization `organizationId`. One who is a
+ * member already stays as they are.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function addOrganizationMember(
+  env: CloudflareBindings,
+  options: { organizationId: string; userId: string },
+): Promise<void> {
+  try {
+    await clerk(env).organizations.createOrganizationMembership({
+      ...options,
+      role: MEMBER_ROLE,
+    });
+  } catch (error) {
+    if (
+      isClerkAPIResponseError(error) &&
+      error.errors.some((e) => e.code === "already_a_member_in_organization")
+    ) {
+      return;
+    }
+    throw clerkFailed("adding the Member", error);
+  }
+}
+
+/**
+ * The Clerk user ID of the account whose email address is `email`, or null if none has it.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function findUserByEmail(
+  env: CloudflareBindings,
+  email: string,
+): Promise<string | null> {
+  try {
+    const users = await clerk(env).users.getUserList({ emailAddress: [email], limit: 1 });
+    return users.data[0]?.id ?? null;
+  } catch (error) {
+    throw clerkFailed("looking the account up", error);
   }
 }
 

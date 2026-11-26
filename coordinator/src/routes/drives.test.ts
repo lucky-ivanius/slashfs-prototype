@@ -2,12 +2,19 @@ import type { Hex } from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { call, createDrive, driveId, head, personalWorkspace, wrappedKey } from "../test/drives.ts";
+import { FakeClerk } from "../test/clerk.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
+// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
+const clerk = new FakeClerk();
+
 beforeEach(() => {
+  clerk.reset();
   vi.stubGlobal(
     "fetch",
-    withClerkJwks(() => Promise.reject(new Error("the Drive routes call nothing else"))),
+    withClerkJwks(
+      clerk.wrap(() => Promise.reject(new Error("the Drive routes call nothing but Clerk"))),
+    ),
   );
 });
 

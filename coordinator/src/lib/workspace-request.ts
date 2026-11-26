@@ -16,11 +16,36 @@
  *
  * A device that opens one of the account's Drives names itself in the path by a random device
  * ID: 16 bytes of 0x-prefixed hex.
+ *
+ * A shared Workspace is made with the name of its Clerk Organization, then set up with its
+ * Workspace Key sealed with HPKE to the Admin's own public key:
+ *
+ * ```json
+ * { "name": "Acme" }
+ * { "sealedKey": "0x<80 to 512 bytes>" }
+ * ```
+ *
+ * An Admin looks up the account to add by its email address, then adds it with the
+ * Workspace Key sealed to that account's public key, for the Workspace's Drive Key
+ * Generation:
+ *
+ * ```json
+ * { "email": "bob@example.com" }
+ * { "generation": 1, "sealedKey": "0x<80 to 512 bytes>" }
+ * ```
  */
 
 import type { Hex } from "viem";
 
-import { badRequest, isBytes32, isHexBytes, isObject, parseWrappedKey } from "./validate.ts";
+import { parseSealedKey } from "./agent-request.ts";
+import {
+  badRequest,
+  isBytes32,
+  isHexBytes,
+  isObject,
+  isPlainName,
+  parseWrappedKey,
+} from "./validate.ts";
 
 /**
  * A Workspace ID: the account's Clerk user ID for a personal Workspace, and a Clerk
@@ -31,6 +56,23 @@ const WORKSPACE_ID = /^[A-Za-z0-9_]{1,64}$/;
 export type SetPublicKeyRequest = { publicKey: Hex };
 
 export type CreatePersonalWorkspaceRequest = { wrappedKey: Hex };
+
+export type CreateSharedWorkspaceRequest = { name: string };
+
+export type SetUpSharedWorkspaceRequest = { sealedKey: Hex };
+
+export type FindAccountRequest = { email: string };
+
+export type AddMemberRequest = { generation: number; sealedKey: Hex };
+
+/** The longest Workspace name, in characters. */
+export const MAX_WORKSPACE_NAME_CHARS = 64;
+
+/** The longest email address, in characters (RFC 5321's limit on a path). */
+const MAX_EMAIL_CHARS = 254;
+
+/** A Clerk user ID: `user_` and base62. */
+const USER_ID = /^user_[A-Za-z0-9]{1,59}$/;
 
 /**
  * Validates a Workspace ID from a path or a body.
@@ -73,4 +115,75 @@ export function parseDeviceId(value: unknown): Hex {
     throw badRequest("deviceId must be 16 bytes of 0x-prefixed hex");
   }
   return value.toLowerCase() as Hex;
+}
+
+/** @throws {CoordinatorError} 400 naming the first problem found. */
+export function parseCreateSharedWorkspace(body: unknown): CreateSharedWorkspaceRequest {
+  if (!isObject(body)) {
+    throw badRequest("the body must be a JSON object");
+  }
+  if (!isPlainName(body.name, MAX_WORKSPACE_NAME_CHARS)) {
+    throw badRequest(
+      `name must be 1 to ${MAX_WORKSPACE_NAME_CHARS} characters, with no control characters ` +
+        "and no space at either end",
+    );
+  }
+  return { name: body.name };
+}
+
+/** @throws {CoordinatorError} 400 naming the first problem found. */
+export function parseSetUpSharedWorkspace(body: unknown): SetUpSharedWorkspaceRequest {
+  if (!isObject(body)) {
+    throw badRequest("the body must be a JSON object");
+  }
+  return { sealedKey: parseSealedKey(body.sealedKey) };
+}
+
+/**
+ * Reads the email address an Admin looks an account up by, trimmed and in lowercase, as
+ * Clerk keeps them.
+ *
+ * @throws {CoordinatorError} 400 if it can't be an email address.
+ */
+export function parseFindAccount(body: unknown): FindAccountRequest {
+  if (!isObject(body)) {
+    throw badRequest("the body must be a JSON object");
+  }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const [local, domain, ...rest] = email.split("@");
+  if (
+    email.length > MAX_EMAIL_CHARS ||
+    rest.length > 0 ||
+    !local ||
+    !domain ||
+    // oxlint-disable-next-line no-control-regex -- control characters are what it looks for.
+    /[\s\u0000-\u001f\u007f]/.test(email)
+  ) {
+    throw badRequest("email must be an email address");
+  }
+  return { email };
+}
+
+/** @throws {CoordinatorError} 400 naming the first problem found. */
+export function parseAddMember(body: unknown): AddMemberRequest {
+  if (!isObject(body)) {
+    throw badRequest("the body must be a JSON object");
+  }
+  const { generation } = body;
+  if (!Number.isSafeInteger(generation) || (generation as number) < 1) {
+    throw badRequest("generation must be the Workspace's Drive Key Generation, from 1");
+  }
+  return { generation: generation as number, sealedKey: parseSealedKey(body.sealedKey) };
+}
+
+/**
+ * Validates a Clerk user ID from a path.
+ *
+ * @throws {CoordinatorError} 400 if it can't be one.
+ */
+export function parseUserId(value: unknown): string {
+  if (typeof value !== "string" || !USER_ID.test(value)) {
+    throw badRequest("userId must be a Clerk user ID");
+  }
+  return value;
 }

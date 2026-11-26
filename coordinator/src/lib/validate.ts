@@ -63,3 +63,19 @@ export function parseWrappedKey(value: unknown): Hex {
   }
   return value.toLowerCase() as Hex;
 }
+
+/**
+ * A name a person gives something, such as an Agent or a Workspace: 1 to `max` characters,
+ * counted in code points as the Client counts them, with no control characters and no space
+ * at either end.
+ */
+export function isPlainName(value: unknown, max: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    Array.from(value).length <= max &&
+    value.trim() === value &&
+    // oxlint-disable-next-line no-control-regex -- control characters are what it looks for.
+    !/[\u0000-\u001f\u007f-\u009f]/.test(value)
+  );
+}

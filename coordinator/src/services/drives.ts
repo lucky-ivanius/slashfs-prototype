@@ -27,8 +27,7 @@ import { MAX_DRIVES_PER_WORKSPACE } from "../durable-objects/workspace-state.ts"
 import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import type { Caller } from "../types.ts";
-import { reachableWorkspaces } from "./membership.ts";
-import { workspaceNotFound } from "./workspaces.ts";
+import { reachableWorkspaces, workspaceNotFound } from "./membership.ts";
 
 /** What creating a Drive did: `created` is false when a retry found it already made. */
 export type Created = { created: boolean; drive: DriveRecord };
@@ -48,7 +47,7 @@ export async function createDrive(
   request: CreateDriveRequest,
 ): Promise<Created> {
   const { workspaceId, driveId, generation, wrappedKey } = request;
-  if (!reachableWorkspaces(userId).includes(workspaceId)) {
+  if (!(await reachableWorkspaces(env, userId)).includes(workspaceId)) {
     throw workspaceNotFound(workspaceId);
   }
   // List the Drive first, so a Drive never exists that its Members can't find. If creating
@@ -110,7 +109,7 @@ export async function listDrives(env: CloudflareBindings, caller: Caller): Promi
     );
     return drives.filter((drive) => drive !== null);
   }
-  const reachable = reachableWorkspaces(caller.userId);
+  const reachable = await reachableWorkspaces(env, caller.userId);
   const ids = await Promise.all(reachable.map((id) => env.WORKSPACE_STATE.getByName(id).drives()));
   const drives = await Promise.all(
     ids.flat().map((id) => env.DRIVE_STATE.getByName(id).get(reachable)),
@@ -132,7 +131,7 @@ export async function getDrive(
   const drive =
     caller.kind === "agent"
       ? await state.getForAgent(caller.agentId)
-      : await state.get(reachableWorkspaces(caller.userId));
+      : await state.get(await reachableWorkspaces(env, caller.userId));
   if (drive === null) {
     throw driveNotFound(driveId);
   }
@@ -157,7 +156,7 @@ export async function moveHead(
   const mover: Mover =
     caller.kind === "agent"
       ? { kind: "agent", agentId: caller.agentId }
-      : { kind: "member", reachable: reachableWorkspaces(caller.userId) };
+      : { kind: "member", reachable: await reachableWorkspaces(env, caller.userId) };
   const result = await env.DRIVE_STATE.getByName(driveId).moveHead(mover, request);
   switch (result.outcome) {
     case "moved":
@@ -203,7 +202,7 @@ export async function addGeneration(
   next: NewGeneration,
 ): Promise<DriveRecord> {
   const result = await env.DRIVE_STATE.getByName(driveId).addGeneration(
-    reachableWorkspaces(userId),
+    await reachableWorkspaces(env, userId),
     next,
   );
   switch (result.outcome) {

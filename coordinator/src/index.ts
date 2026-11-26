@@ -15,8 +15,9 @@
  *   Workspaces.
  * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in, the devices
  *   that have opened their Drives, and whether they copied their Recovery Key.
- * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, and lets
- *   its Admins make, list and remove its Agents.
+ * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, makes
+ *   shared ones, which are Clerk Organizations, and lets a Workspace's Admins add its
+ *   Members and make, list and remove its Agents.
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
  *
@@ -40,6 +41,7 @@ import type { AppEnv } from "./types.ts";
 export { AccountState } from "./durable-objects/account-state.ts";
 export { AgentKey } from "./durable-objects/agent-key.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
+export { MembershipCache } from "./durable-objects/membership-cache.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
 export { UserUsage } from "./durable-objects/user-usage.ts";
 export { WorkspaceState } from "./durable-objects/workspace-state.ts";

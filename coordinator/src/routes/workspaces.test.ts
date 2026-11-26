@@ -9,12 +9,19 @@ import {
   wrappedKey,
   wrappedWorkspaceKey,
 } from "../test/drives.ts";
+import { FakeClerk } from "../test/clerk.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
+// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
+const clerk = new FakeClerk();
+
 beforeEach(() => {
+  clerk.reset();
   vi.stubGlobal(
     "fetch",
-    withClerkJwks(() => Promise.reject(new Error("the Workspace routes call nothing else"))),
+    withClerkJwks(
+      clerk.wrap(() => Promise.reject(new Error("the Workspace routes call nothing but Clerk"))),
+    ),
   );
 });
 
@@ -111,6 +118,7 @@ describe("the personal Workspace", () => {
     const alice = await newUser();
     expect(await json(call("GET", "/v1/workspaces", alice))).toEqual({
       userId: alice.userId,
+      canCreateWorkspaces: true,
       workspaces: [],
     });
 
@@ -122,6 +130,8 @@ describe("the personal Workspace", () => {
     const workspace = {
       workspaceId: alice.userId,
       personal: true,
+      name: null,
+      admin: true,
       generation: 1,
       wrappedKey: wrappedWorkspaceKey(1),
     };
@@ -129,6 +139,7 @@ describe("the personal Workspace", () => {
     expect(await created.json()).toEqual(workspace);
     expect(await json(call("GET", "/v1/workspaces", alice))).toEqual({
       userId: alice.userId,
+      canCreateWorkspaces: true,
       workspaces: [workspace],
     });
   });

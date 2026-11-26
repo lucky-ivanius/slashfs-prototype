@@ -2,7 +2,10 @@
  * One Workspace's state (SPEC §4.2, ADR-0016): its Workspace Key, as the Coordinator can't
  * open it, its Drive Key Generation, and the IDs of its Drives. One instance per Workspace
  * ID. A personal Workspace's ID is its account's Clerk user ID, and its Workspace Key is
- * wrapped under that account's Master Key.
+ * wrapped under that account's Master Key. A shared Workspace's ID is its Clerk
+ * Organization's, and its Workspace Key is sealed with HPKE to each Member's public key, one
+ * sealed key per Member. Who is a Member is Clerk's to say, not this object's: it hands a
+ * sealed key only to a caller the Worker has checked.
  *
  * Each Drive's own state lives in its {@link DriveState}, which records the Workspace it
  * belongs to and is the one to ask. The list here only says where to look: an ID can outlive
@@ -34,15 +37,31 @@ export const LAST_CONNECTED_GRANULARITY_MS = 60 * 1000;
 /** The Drive Key Generation a new Workspace starts at. */
 export const FIRST_GENERATION = 1;
 
-/** A Workspace as its Members see it. */
-export type WorkspaceRecord = {
-  workspaceId: string;
-  personal: boolean;
-  /** The current Drive Key Generation, from 1. */
-  generation: number;
-  /** The Workspace Key, wrapped under the account's Master Key. */
-  wrappedKey: Hex;
-};
+/** A Workspace as the Coordinator keeps it. */
+export type StoredWorkspace =
+  | {
+      workspaceId: string;
+      personal: true;
+      /** The current Drive Key Generation, from 1. */
+      generation: number;
+      /** The Workspace Key, wrapped under the account's Master Key. */
+      wrappedKey: Hex;
+    }
+  | {
+      workspaceId: string;
+      personal: false;
+      /** The current Drive Key Generation, from 1. */
+      generation: number;
+    };
+
+/**
+ * A Workspace as one of its Members sees it: a personal one with its Workspace Key wrapped
+ * under their Master Key, a shared one with the Workspace Key sealed to their public key, or
+ * null until an Admin has sealed it to them.
+ */
+export type WorkspaceRecord =
+  | { workspaceId: string; personal: true; generation: number; wrappedKey: Hex }
+  | { workspaceId: string; personal: false; generation: number; sealedKey: Hex | null };
 
 /**
  * - `created`: the Workspace is new, at the first generation.
@@ -52,6 +71,14 @@ export type WorkspaceRecord = {
 export type CreateWorkspaceResult =
   | { outcome: "created" | "exists"; workspace: WorkspaceRecord }
   | { outcome: "taken" };
+
+/**
+ * - `sealed`: the Member's sealed Workspace Key is kept.
+ * - `not_found`: the Workspace isn't set up, or is a personal one, which has no Members to
+ *   seal to.
+ * - `old_generation`: the key was sealed for another generation than the Workspace's.
+ */
+export type SealForMemberResult = { outcome: "sealed" | "not_found" | "old_generation" };
 
 /**
  * - `added`: the Drive is listed in the Workspace.
@@ -97,29 +124,97 @@ export type AddAgentResult = { outcome: "added" | "not_found" | "full" };
 const KEY = "workspace";
 const DRIVE_PREFIX = "drive:";
 const AGENT_PREFIX = "agent:";
+const MEMBER_PREFIX = "member:";
+
+/** A Member's sealed Workspace Key, and the generation it holds. */
+type MemberKey = { generation: number; sealedKey: Hex };
 
 export class WorkspaceState extends DurableObject<CloudflareBindings> {
   /** Sets up the personal Workspace of `userId`, whose ID this instance is named by. */
   createPersonal(userId: string, wrappedKey: Hex): CreateWorkspaceResult {
     const stored = this.get();
     if (stored === null) {
-      const workspace: WorkspaceRecord = {
+      const workspace: Extract<StoredWorkspace, { personal: true }> = {
         workspaceId: userId,
         personal: true,
         generation: FIRST_GENERATION,
         wrappedKey,
       };
-      this.ctx.storage.kv.put<WorkspaceRecord>(KEY, workspace);
+      this.ctx.storage.kv.put<StoredWorkspace>(KEY, workspace);
       return { outcome: "created", workspace };
     }
-    return stored.wrappedKey === wrappedKey
+    return stored.personal && stored.wrappedKey === wrappedKey
       ? { outcome: "exists", workspace: stored }
       : { outcome: "taken" };
   }
 
+  /**
+   * Sets up the shared Workspace `workspaceId`, whose ID this instance is named by, at the
+   * first generation, with the Workspace Key sealed to the Admin `userId` who made it.
+   */
+  createShared(workspaceId: string, userId: string, sealedKey: Hex): CreateWorkspaceResult {
+    const stored = this.get();
+    if (stored === null) {
+      this.ctx.storage.kv.put<StoredWorkspace>(KEY, {
+        workspaceId,
+        personal: false,
+        generation: FIRST_GENERATION,
+      });
+      this.#putMemberKey(userId, { generation: FIRST_GENERATION, sealedKey });
+      const workspace = this.forMember(userId);
+      return workspace === null ? { outcome: "taken" } : { outcome: "created", workspace };
+    }
+    const mine = this.#memberKey(userId);
+    if (stored.personal || mine?.sealedKey !== sealedKey) {
+      return { outcome: "taken" };
+    }
+    const workspace = this.forMember(userId);
+    return workspace === null ? { outcome: "taken" } : { outcome: "exists", workspace };
+  }
+
   /** The Workspace, or null before it is set up. */
-  get(): WorkspaceRecord | null {
-    return this.ctx.storage.kv.get<WorkspaceRecord>(KEY) ?? null;
+  get(): StoredWorkspace | null {
+    return this.ctx.storage.kv.get<StoredWorkspace>(KEY) ?? null;
+  }
+
+  /**
+   * The Workspace as the Member `userId` sees it, or null before it is set up. A shared
+   * Workspace's key is null for a Member no Admin has sealed the current generation to.
+   */
+  forMember(userId: string): WorkspaceRecord | null {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return stored;
+    }
+    const key = this.#memberKey(userId);
+    return {
+      ...stored,
+      sealedKey: key?.generation === stored.generation ? key.sealedKey : null,
+    };
+  }
+
+  /**
+   * Keeps the Workspace Key, sealed to the Member `userId` for `generation`, replacing any
+   * they had.
+   */
+  sealForMember(userId: string, generation: number, sealedKey: Hex): SealForMemberResult {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return { outcome: "not_found" };
+    }
+    if (generation !== stored.generation) {
+      return { outcome: "old_generation" };
+    }
+    this.#putMemberKey(userId, { generation, sealedKey });
+    return { outcome: "sealed" };
+  }
+
+  #memberKey(userId: string): MemberKey | undefined {
+    return this.ctx.storage.kv.get<MemberKey>(MEMBER_PREFIX + userId);
+  }
+
+  #putMemberKey(userId: string, key: MemberKey): void {
+    this.ctx.storage.kv.put<MemberKey>(MEMBER_PREFIX + userId, key);
   }
 
   /** Lists `driveId` in the Workspace, for a Drive Key wrapped for `generation`. */

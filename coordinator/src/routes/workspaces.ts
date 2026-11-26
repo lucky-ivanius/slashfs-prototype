@@ -3,14 +3,29 @@
  * `lib/workspace-request.ts` for the body and `services/workspaces.ts` for what each route
  * does. Every route needs a Clerk sign-in token.
  *
- * - `GET /v1/workspaces`: `{ "userId": "user_…", "workspaces": [...] }`, the Workspaces that
- *   are set up.
+ * - `GET /v1/workspaces`: `{ "userId": "user_…", "canCreateWorkspaces": true,
+ *   "workspaces": [...] }`, the Workspaces that are set up, the personal one first.
+ *   `canCreateWorkspaces` is whether Clerk lets the caller make shared ones.
  * - `PUT /v1/workspaces/personal`: sets up the caller's personal Workspace with its
  *   Workspace Key wrapped under their Master Key. 201 when new, 200 when a retry found it
  *   set up.
+ * - `POST /v1/workspaces`: makes a shared Workspace, a Clerk Organization whose first Admin
+ *   is the caller. 201 with `{ "workspaceId": "org_…", "name": "Acme" }`. It is not listed
+ *   until it is set up. 403 `workspaces_off` while Clerk lets the caller make none.
+ * - `PUT /v1/workspaces/:workspaceId`: sets up a shared Workspace, for its Admin, with the
+ *   Workspace Key sealed to their own public key. 201 when new, 200 when a retry found it
+ *   set up.
+ * - `POST /v1/workspaces/:workspaceId/members/lookup`: the account with this email, `{
+ *   "userId": "user_…", "publicKey": "0x…" }`, for an Admin to seal the Workspace Key to.
+ * - `PUT /v1/workspaces/:workspaceId/members/:userId`: adds that account as a Member, for
+ *   an Admin, with the Workspace Key sealed to it. 204.
  *
- * A Workspace is `{ "workspaceId": "user_…", "personal": true, "generation": 1,
- * "wrappedKey": "0x…" }`.
+ * A personal Workspace is `{ "workspaceId": "user_…", "personal": true, "name": null,
+ * "admin": true, "generation": 1, "wrappedKey": "0x…" }`. A shared one is `{ "workspaceId":
+ * "org_…", "personal": false, "name": "Acme", "admin": false, "generation": 1, "sealedKey":
+ * "0x…" }`, whose `sealedKey` is null until an Admin seals the Workspace Key to the caller.
+ * Who is a Member, and who is an Admin, comes from Clerk (ADR-0016). A Member who isn't an
+ * Admin is refused with 403 `not_admin` where only Admins may act.
  *
  * A Workspace's Admins manage its Agents (SPEC §5.6, ADR-0018). See `lib/agent-request.ts`
  * for the body and `services/agents.ts` for what each route does:
@@ -34,22 +49,65 @@ import { Hono } from "hono";
 
 import { parseAgentId, parseCreateAgent } from "../lib/agent-request.ts";
 import { readJson } from "../lib/validate.ts";
-import { parseCreatePersonalWorkspace, parseWorkspaceId } from "../lib/workspace-request.ts";
+import {
+  parseAddMember,
+  parseCreatePersonalWorkspace,
+  parseCreateSharedWorkspace,
+  parseFindAccount,
+  parseSetUpSharedWorkspace,
+  parseUserId,
+  parseWorkspaceId,
+} from "../lib/workspace-request.ts";
 import { requireSignIn } from "../middleware/auth.ts";
 import { createAgent, listAgents, removeAgent } from "../services/agents.ts";
-import { createPersonalWorkspace, listWorkspaces } from "../services/workspaces.ts";
+import {
+  addMember,
+  createPersonalWorkspace,
+  createSharedWorkspace,
+  findAccount,
+  listWorkspaces,
+  setUpSharedWorkspace,
+} from "../services/workspaces.ts";
 import type { AppEnv } from "../types.ts";
 
 export const workspaces = new Hono<AppEnv>()
   // The pattern matches `/v1/workspaces` itself too.
   .use("/v1/workspaces/*", requireSignIn)
   .get("/v1/workspaces", async (c) =>
-    c.json({ userId: c.var.userId, workspaces: await listWorkspaces(c.env, c.var.userId) }),
+    c.json({ userId: c.var.userId, ...(await listWorkspaces(c.env, c.var.userId)) }),
   )
+  .post("/v1/workspaces", async (c) => {
+    const { name } = parseCreateSharedWorkspace(await readJson(c.req));
+    return c.json(await createSharedWorkspace(c.env, c.var.userId, name), 201);
+  })
+  // Registered before `:workspaceId`, which would match `personal` too.
   .put("/v1/workspaces/personal", async (c) => {
     const { wrappedKey } = parseCreatePersonalWorkspace(await readJson(c.req));
     const { created, workspace } = await createPersonalWorkspace(c.env, c.var.userId, wrappedKey);
     return c.json(workspace, created ? 201 : 200);
+  })
+  .put("/v1/workspaces/:workspaceId", async (c) => {
+    const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
+    const { sealedKey } = parseSetUpSharedWorkspace(await readJson(c.req));
+    const { created, workspace } = await setUpSharedWorkspace(
+      c.env,
+      c.var.userId,
+      workspaceId,
+      sealedKey,
+    );
+    return c.json(workspace, created ? 201 : 200);
+  })
+  .post("/v1/workspaces/:workspaceId/members/lookup", async (c) => {
+    const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
+    const { email } = parseFindAccount(await readJson(c.req));
+    return c.json(await findAccount(c.env, c.var.userId, workspaceId, email));
+  })
+  .put("/v1/workspaces/:workspaceId/members/:userId", async (c) => {
+    const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
+    const memberId = parseUserId(c.req.param("userId"));
+    const request = parseAddMember(await readJson(c.req));
+    await addMember(c.env, c.var.userId, workspaceId, { memberId, ...request });
+    return c.body(null, 204);
   })
   .get("/v1/workspaces/:workspaceId/agents", async (c) => {
     const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
