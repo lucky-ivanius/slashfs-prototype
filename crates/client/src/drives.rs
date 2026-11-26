@@ -2,8 +2,9 @@
 //!
 //! Every Drive belongs to a Workspace, and every account has a personal one. The Coordinator
 //! keeps the account's X25519 public key, the personal Workspace's Workspace Key wrapped
-//! under the user's Master Key, and, in each Drive's Durable Object, its Drive Key wrapped
-//! under the Workspace Key together with the Drive's name, and its Head. The Master Key lives
+//! under the user's Master Key, each shared Workspace's Workspace Key sealed to the
+//! account's public key ([`crate::workspaces`]), and, in each Drive's Durable Object, its
+//! Drive Key wrapped under the Workspace Key together with the Drive's name, and its Head. The Master Key lives
 //! in the device's [`SecretStore`]. To open a Drive by name, the Client lists the account's
 //! Workspaces and Drives, unwraps the Workspace Key and then each Drive Key, and picks the
 //! Drive with that name. The Coordinator never sees a name or a key in plaintext.
@@ -11,6 +12,7 @@
 //! - [`init`] sets slashfs up and makes a Drive. The first time, it creates the Master Key,
 //!   stores the account's public key and sets up its personal Workspace. It shows the user
 //!   nothing: the Master Key reaches their other Macs through iCloud Keychain (ADR-0019).
+//!   [`create`] makes a Drive in any Workspace this Mac opens, a shared one included.
 //! - [`recover`] puts the Master Key on a device that lacks it from the Recovery Key, as
 //!   the 24 words or the code ([`crate::recovery`]), which is how a Mac without iCloud
 //!   Keychain gets the user's Drives (SPEC §5.6).
@@ -34,7 +36,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentRecord, CoordinatorClient, CoordinatorError, CreatedAgent, DriveAccess,
-    DriveRecord, LiveSync, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
+    DriveRecord, FoundAccount, LiveSync, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
 };
 use slashfs_core::crypto::{DriveKeys, KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
@@ -47,6 +49,7 @@ use crate::network::{Network, Services};
 use crate::recovery::RecoveryKey;
 use crate::secrets::SecretStore;
 use crate::sign_in;
+use crate::workspaces::{Workspace, WorkspaceError};
 
 /// The name `slashfs init` gives a Drive when the user names none.
 pub const DEFAULT_DRIVE_NAME: &str = "Drive";
@@ -59,10 +62,12 @@ const MAX_NAME_CHARS: usize = 64;
 pub struct Listing {
     /// The account's Clerk user ID, which its Master Key is kept under.
     pub user_id: String,
-    /// The Workspaces the account is a Member of that are set up.
+    /// The Workspaces the account is a Member of that are set up, the personal one first.
     pub workspaces: Vec<WorkspaceRecord>,
     /// Every Drive in those Workspaces.
     pub drives: Vec<DriveRecord>,
+    /// Whether Clerk lets the account make shared Workspaces. The alpha turns this off.
+    pub can_create_workspaces: bool,
 }
 
 impl Listing {
@@ -135,6 +140,26 @@ pub trait DriveDirectory: HeadDirectory {
     /// Removes an Agent, whose API key stops working at once. Fails with
     /// [`CoordinatorError::AgentNotFound`] if the Workspace has no such Agent.
     fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()>;
+    /// Makes a shared Workspace called `name`, a Clerk Organization whose first Admin is the
+    /// account, and returns its ID. Fails with [`CoordinatorError::WorkspacesOff`] while
+    /// Clerk lets the account make none.
+    fn create_shared_workspace(&self, name: &str) -> Result<String>;
+    /// Sets up a shared Workspace the account is an Admin of, at the first Drive Key
+    /// Generation, with its Workspace Key sealed to the account's own public key.
+    fn set_up_shared_workspace(&self, workspace_id: &str, sealed_key: &[u8]) -> Result<()>;
+    /// The account whose email address is `email`, with its public key, for an Admin of
+    /// `workspace_id` to add. Fails with [`CoordinatorError::AccountNotFound`] or
+    /// [`CoordinatorError::AccountNotSetUp`].
+    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount>;
+    /// Makes `user_id` a Member of `workspace_id`, which the account is an Admin of, with
+    /// the Workspace Key sealed to them at `generation`.
+    fn add_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        generation: u32,
+        sealed_key: &[u8],
+    ) -> Result<()>;
 }
 
 /// One Live Sync connection to a Drive's Durable Object, as a mount follows it. The first
@@ -206,6 +231,7 @@ impl DriveDirectory for CoordinatorDirectory {
             user_id: drives.user_id,
             workspaces: workspaces.workspaces,
             drives: drives.drives,
+            can_create_workspaces: workspaces.can_create_workspaces,
         })
     }
 
@@ -258,6 +284,41 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(self
             .runtime
             .block_on(self.client.remove_agent(workspace_id, agent_id))?)
+    }
+
+    fn create_shared_workspace(&self, name: &str) -> Result<String> {
+        Ok(self
+            .runtime
+            .block_on(self.client.create_shared_workspace(name))?)
+    }
+
+    fn set_up_shared_workspace(&self, workspace_id: &str, sealed_key: &[u8]) -> Result<()> {
+        self.runtime.block_on(
+            self.client
+                .set_up_shared_workspace(workspace_id, sealed_key),
+        )?;
+        Ok(())
+    }
+
+    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount> {
+        Ok(self
+            .runtime
+            .block_on(self.client.find_account(workspace_id, email))?)
+    }
+
+    fn add_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        generation: u32,
+        sealed_key: &[u8],
+    ) -> Result<()> {
+        Ok(self.runtime.block_on(self.client.add_member(
+            workspace_id,
+            user_id,
+            generation,
+            sealed_key,
+        ))?)
     }
 }
 
@@ -538,13 +599,16 @@ pub fn check_name(name: &str) -> Result<()> {
 }
 
 /// The Drive Key Generation a new Workspace starts at.
-const FIRST_GENERATION: u32 = 1;
+pub(crate) const FIRST_GENERATION: u32 = 1;
 
-/// A Workspace whose Workspace Key this Mac has unwrapped.
-struct OpenWorkspace {
-    id: String,
-    generation: u32,
-    key: Arc<WorkspaceKey>,
+/// A Workspace whose Workspace Key this Mac has opened.
+pub(crate) struct OpenWorkspace {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) personal: bool,
+    pub(crate) admin: bool,
+    pub(crate) generation: u32,
+    pub(crate) key: Arc<WorkspaceKey>,
 }
 
 impl OpenWorkspace {
@@ -555,42 +619,82 @@ impl OpenWorkspace {
             generation,
         }
     }
+
+    /// The Workspace as a front end shows it.
+    pub(crate) fn summary(&self) -> Workspace {
+        Workspace {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            personal: self.personal,
+            admin: self.admin,
+        }
+    }
 }
 
-/// The account's personal Workspace and Drives that `master` opens, and how many Drives it
-/// does not.
-struct Unlocked {
+/// The account's Workspaces and Drives that `master` opens, and how many Drives it does not.
+pub(crate) struct Unlocked {
     /// The personal Workspace, if it is set up and `master` opens its Workspace Key.
-    personal: Option<OpenWorkspace>,
-    drives: Vec<NamedDrive>,
-    unopened: usize,
+    pub(crate) personal: Option<OpenWorkspace>,
+    /// The shared Workspaces whose Workspace Key, sealed to the account, `master` opens.
+    pub(crate) shared: Vec<OpenWorkspace>,
+    pub(crate) drives: Vec<NamedDrive>,
+    pub(crate) unopened: usize,
 }
 
 impl Unlocked {
-    fn new(master: &MasterKey, listing: Listing) -> Self {
-        let personal = listing.personal().and_then(|w| {
-            let key = master
-                .unwrap_workspace_key(&w.workspace_id, &w.wrapped_key)
-                .ok()?;
-            Some(OpenWorkspace {
+    pub(crate) fn new(master: &MasterKey, listing: Listing) -> Self {
+        let mut personal = None;
+        let mut shared = Vec::new();
+        for w in &listing.workspaces {
+            let Some(key) = &w.key else { continue };
+            // The personal Workspace's key is wrapped under the Master Key, and a shared
+            // one's is sealed to the account's key pair, which the Master Key gives. Each
+            // opens only for its own Workspace ID, so the Coordinator can't swap them.
+            let opened = if w.personal {
+                if w.workspace_id != listing.user_id {
+                    continue;
+                }
+                master.unwrap_workspace_key(&w.workspace_id, key)
+            } else {
+                master.open_workspace_key(&w.workspace_id, w.generation, key)
+            };
+            let Ok(key) = opened else { continue };
+            let open = OpenWorkspace {
                 id: w.workspace_id.clone(),
+                name: w.name.clone(),
+                personal: w.personal,
+                admin: w.admin,
                 generation: w.generation,
                 key: Arc::new(key),
-            })
-        });
+            };
+            if w.personal {
+                personal = Some(open);
+            } else {
+                shared.push(open);
+            }
+        }
+        // A shared Workspace no Admin has sealed the key to this account for yet. Its Drives
+        // wait for that; the Recovery Key wouldn't open them.
+        let waiting = |id: &str| {
+            listing
+                .workspaces
+                .iter()
+                .any(|w| !w.personal && w.key.is_none() && w.workspace_id == id)
+        };
         let mut drives = Vec::with_capacity(listing.drives.len());
         let mut unopened = 0;
-        for record in listing.drives {
+        for record in &listing.drives {
             // Each Drive Key unwraps only under its own Workspace's key, for its own Drive ID
             // and generation, so the Coordinator can't swap one Drive's key for another's.
             // The older generations open under the newest.
             let opened = personal
-                .as_ref()
-                .filter(|w| w.id == record.workspace_id)
+                .iter()
+                .chain(&shared)
+                .find(|w| w.id == record.workspace_id)
                 .and_then(|w| {
                     let opener = KeyOpener::member(&w.id, Arc::clone(&w.key));
                     let opened = opener
-                        .open(&record.drive_id, &SealedKeys::from(&record))
+                        .open(&record.drive_id, &SealedKeys::from(record))
                         .ok()?;
                     Some((opener, opened))
                 });
@@ -602,16 +706,18 @@ impl Unlocked {
                         keys: opened.keys,
                     },
                     head: record.head,
-                    workspace_id: record.workspace_id,
+                    workspace_id: record.workspace_id.clone(),
                     generation: record.generation,
                     access: DriveAccess::ReadWrite,
                     opener,
                 }),
+                None if waiting(&record.workspace_id) => {}
                 None => unopened += 1,
             }
         }
         Self {
             personal,
+            shared,
             drives,
             unopened,
         }
@@ -619,6 +725,23 @@ impl Unlocked {
 
     fn names(&self) -> Vec<String> {
         self.drives.iter().map(|d| d.name.clone()).collect()
+    }
+
+    /// Every Workspace this Mac opens, the personal one first.
+    pub(crate) fn workspaces(&self) -> Vec<Workspace> {
+        self.personal
+            .iter()
+            .chain(&self.shared)
+            .map(OpenWorkspace::summary)
+            .collect()
+    }
+
+    /// The Workspace `workspace_id`, if this Mac opens it.
+    pub(crate) fn workspace(&self, workspace_id: &str) -> Option<&OpenWorkspace> {
+        self.personal
+            .iter()
+            .chain(&self.shared)
+            .find(|w| w.id == workspace_id)
     }
 }
 
@@ -651,6 +774,9 @@ fn set_up_account(
     }
     let workspace = OpenWorkspace {
         id: user_id.to_string(),
+        name: None,
+        personal: true,
+        admin: true,
         generation: FIRST_GENERATION,
         key: Arc::new(WorkspaceKey::generate()),
     };
@@ -716,10 +842,43 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
             &set_up_here
         }
     };
+    make_drive(directory, &unlocked, workspace, name)
+}
+
+/// Makes a Drive called `name` in the Workspace `workspace_id`, personal or shared, which
+/// this Mac must open. Every Member of a shared Workspace can make its Drives. The account
+/// must be set up first, with [`init`].
+///
+/// # Errors
+///
+/// Returns an error if the name is not valid or already used by one of the account's
+/// Drives, [`WorkspaceError::NoSuchWorkspace`] if this Mac opens no Workspace with that ID,
+/// or an error if the Coordinator or the secret store fails.
+pub fn create(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    workspace_id: &str,
+    name: &str,
+) -> Result<NamedDrive> {
+    check_name(name)?;
+    let unlocked = unlock(directory, keys)?;
+    let workspace = unlocked
+        .workspace(workspace_id)
+        .ok_or(WorkspaceError::NoSuchWorkspace)?;
+    make_drive(directory, &unlocked, workspace, name)
+}
+
+/// Makes a Drive called `name` in `workspace`, unless one of the account's Drives has that
+/// name already: each mounts at `~/slashfs/<name>`.
+fn make_drive(
+    directory: &dyn DriveDirectory,
+    unlocked: &Unlocked,
+    workspace: &OpenWorkspace,
+    name: &str,
+) -> Result<NamedDrive> {
     if unlocked.drives.iter().any(|d| d.name == name) {
         return Err(DriveError::NameTaken(name.to_string()).into());
     }
-
     let drive = Drive::generate();
     let wrapped = workspace.key.wrap_drive_key(
         &workspace.at(workspace.generation),
@@ -768,16 +927,13 @@ pub fn recover(
     if listing.personal().is_none() {
         return Err(DriveError::NothingToRecover.into());
     }
-    let Unlocked {
-        personal,
-        drives,
-        unopened,
-    } = Unlocked::new(&master, listing);
-    if personal.is_none() {
+    let can_create_workspaces = listing.can_create_workspaces;
+    let unlocked = Unlocked::new(&master, listing);
+    if unlocked.personal.is_none() {
         return Err(DriveError::WrongRecoveryKey.into());
     }
     keys.save(&user_id, &master)?;
-    Ok(DriveList { drives, unopened })
+    Ok(DriveList::new(unlocked, can_create_workspaces))
 }
 
 /// The user's Drive called `name`, with its Drive Key and Head.
@@ -840,8 +996,25 @@ pub struct DriveList {
     /// The Drives this Mac's Master Key opens, in the Coordinator's order.
     pub drives: Vec<NamedDrive>,
     /// How many of the account's Drives it does not open: all of them on a Mac with no
-    /// Master Key yet, which needs the Recovery Key.
+    /// Master Key yet, which needs the Recovery Key. The Drives of a shared Workspace whose
+    /// key no Admin has sealed to the account yet are not counted.
     pub unopened: usize,
+    /// The Workspaces this Mac opens, the personal one first. A front end groups the Drives
+    /// by them once there is a shared one.
+    pub workspaces: Vec<Workspace>,
+    /// Whether Clerk lets the account make shared Workspaces. The alpha turns this off.
+    pub can_create_workspaces: bool,
+}
+
+impl DriveList {
+    fn new(unlocked: Unlocked, can_create_workspaces: bool) -> Self {
+        Self {
+            workspaces: unlocked.workspaces(),
+            drives: unlocked.drives,
+            unopened: unlocked.unopened,
+            can_create_workspaces,
+        }
+    }
 }
 
 /// Every Drive on the account, unwrapped with this Mac's Master Key where it can be. Unlike
@@ -861,6 +1034,7 @@ pub(crate) fn list_for_account(
 ) -> Result<(String, DriveList)> {
     let listing = directory.list()?;
     let user_id = listing.user_id.clone();
+    let can_create_workspaces = listing.can_create_workspaces;
     let Some(master) = keys.load(&user_id)? else {
         let unopened = listing.drives.len();
         return Ok((
@@ -868,17 +1042,17 @@ pub(crate) fn list_for_account(
             DriveList {
                 drives: Vec::new(),
                 unopened,
+                workspaces: Vec::new(),
+                can_create_workspaces,
             },
         ));
     };
-    let Unlocked {
-        drives, unopened, ..
-    } = Unlocked::new(&master, listing);
-    Ok((user_id, DriveList { drives, unopened }))
+    let unlocked = Unlocked::new(&master, listing);
+    Ok((user_id, DriveList::new(unlocked, can_create_workspaces)))
 }
 
-/// The account's Drives that this Mac's Master Key opens.
-fn unlock(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Unlocked> {
+/// The account's Workspaces and Drives that this Mac's Master Key opens.
+pub(crate) fn unlock(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Unlocked> {
     let listing = directory.list()?;
     let Some(master) = keys.load(&listing.user_id)? else {
         if listing.personal().is_none() {

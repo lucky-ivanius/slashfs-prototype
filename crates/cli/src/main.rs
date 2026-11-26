@@ -520,6 +520,37 @@ mod tests {
         fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> anyhow::Result<()> {
             self.inner.remove_agent(workspace_id, agent_id)
         }
+
+        fn create_shared_workspace(&self, name: &str) -> anyhow::Result<String> {
+            self.inner.create_shared_workspace(name)
+        }
+
+        fn set_up_shared_workspace(
+            &self,
+            workspace_id: &str,
+            sealed_key: &[u8],
+        ) -> anyhow::Result<()> {
+            self.inner.set_up_shared_workspace(workspace_id, sealed_key)
+        }
+
+        fn find_account(
+            &self,
+            workspace_id: &str,
+            email: &str,
+        ) -> anyhow::Result<slashfs_core::coordinator::FoundAccount> {
+            self.inner.find_account(workspace_id, email)
+        }
+
+        fn add_member(
+            &self,
+            workspace_id: &str,
+            user_id: &str,
+            generation: u32,
+            sealed_key: &[u8],
+        ) -> anyhow::Result<()> {
+            self.inner
+                .add_member(workspace_id, user_id, generation, sealed_key)
+        }
     }
 
     impl HeadDirectory for RacedDirectory<'_> {

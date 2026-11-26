@@ -37,6 +37,7 @@ use crate::drives::{self, DriveDirectory, HeadDirectory, LiveConnection, NamePro
 use crate::generations::{KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::Services;
+use crate::workspaces::WorkspaceError;
 
 /// The environment variable a sandbox gives the CLI its Agent token in.
 pub const AGENT_TOKEN_ENV: &str = "SLASHFS_AGENT_TOKEN";
@@ -273,13 +274,16 @@ pub fn check_name(name: &str) -> Result<()> {
 }
 
 /// Makes an Agent called `name` that uses each of `choices`, a Drive ID and its access. The
-/// Drives must be the Admin's, and this Mac must open them.
+/// Drives must be of one Workspace the account is an Admin of, and this Mac must open them.
+/// An Agent of a shared Workspace signs in with a Clerk API key whose subject is the
+/// Workspace's Organization.
 ///
 /// # Errors
 ///
 /// Returns an [`AgentError`] for a bad name, no Drives, a Drive this Mac doesn't open or
-/// Drives in several Workspaces, or an error if the Coordinator or the secret store fails.
-/// Nothing is made then.
+/// Drives in several Workspaces, [`WorkspaceError::NotAdmin`] if the account is no Admin of
+/// their Workspace, or an error if the Coordinator or the secret store fails. Nothing is made
+/// then.
 pub fn create(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -304,6 +308,13 @@ pub fn create(
     let workspace_id = chosen[0].0.workspace_id.clone();
     if chosen.iter().any(|(d, _)| d.workspace_id != workspace_id) {
         return Err(AgentError::SeveralWorkspaces.into());
+    }
+    if !mine
+        .workspaces
+        .iter()
+        .any(|w| w.id == workspace_id && w.admin)
+    {
+        return Err(WorkspaceError::NotAdmin.into());
     }
 
     let secret_key = AgentSecretKey::generate();
@@ -342,8 +353,8 @@ pub fn create(
     })
 }
 
-/// The Agents of the Admin's personal Workspace, with the names of the Drives this Mac
-/// opens.
+/// The Agents of every Workspace the account is an Admin of, its personal one first, with
+/// the names of the Drives this Mac opens.
 ///
 /// # Errors
 ///
@@ -351,11 +362,21 @@ pub fn create(
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Vec<Agent>> {
     let (user_id, mine) = drives::list_for_account(directory, keys)?;
     // The personal Workspace's ID is the account's, and the account is its Admin.
-    let records = directory.agents(&user_id)?;
-    Ok(records
-        .into_iter()
-        .map(|record| Agent::new(record, &mine.drives))
-        .collect())
+    let shared = mine
+        .workspaces
+        .iter()
+        .filter(|w| !w.personal && w.admin)
+        .map(|w| w.id.as_str());
+    let mut agents = Vec::new();
+    for workspace_id in std::iter::once(user_id.as_str()).chain(shared) {
+        agents.extend(
+            directory
+                .agents(workspace_id)?
+                .into_iter()
+                .map(|record| Agent::new(record, &mine.drives)),
+        );
+    }
+    Ok(agents)
 }
 
 /// Removes the Agent `agent_id` of `workspace_id`. Its API key is revoked at once.

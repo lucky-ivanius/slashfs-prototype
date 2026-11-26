@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError, CreatedAgent,
-    DriveAccess, DriveAgent, DriveRecord, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
+    DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive, NewGeneration,
+    WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
@@ -93,27 +94,93 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// One account's public key, personal Workspace, Drives and Agents, kept the way the
-/// Coordinator keeps them. Its Live Sync pushes every Head move to each connection on the
-/// Drive, as the Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent)
-/// reaches it as one of its Agents. Removing an Agent marks its Drives as needing a new
-/// Drive Key Generation, and Live Sync says so (ADR-0017).
+/// One account's view of a Coordinator kept in memory: the account's public key, its
+/// personal Workspace, the shared Workspaces it belongs to, their Drives and their Agents,
+/// kept the way the Coordinator keeps them. [`another_account`](Self::another_account) signs
+/// another account in to the same Coordinator, so tests can share Workspaces between
+/// accounts, and the Coordinator refuses every account the Drives of Workspaces it isn't a
+/// Member of. Its Live Sync pushes every Head move to each connection on the Drive, as the
+/// Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent) reaches it as
+/// one of its Agents. Removing an Agent marks its Drives as needing a new Drive Key
+/// Generation, and Live Sync says so (ADR-0017).
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
-    account_key: Mutex<Option<[u8; 32]>>,
+    coordinator: Arc<FakeCoordinator>,
     /// The devices that have opened the account's Drives, by device ID.
     devices: Mutex<HashSet<DeviceId>>,
     recovery_key_copied: AtomicBool,
-    workspaces: Mutex<Vec<WorkspaceRecord>>,
+    /// Records [`plant`](Self::plant) lists for this account as they are.
+    planted: Mutex<Vec<DriveRecord>>,
+    /// How many of the next `create` calls fail as if the Coordinator were down.
+    pub failing_creates: Mutex<usize>,
+}
+
+/// What the Coordinator keeps, shared by every account signed in to it.
+#[derive(Debug, Default)]
+struct FakeCoordinator {
+    /// Each account's email address and public key, by Clerk user ID.
+    accounts: Mutex<HashMap<String, FakeAccount>>,
+    workspaces: Mutex<Vec<FakeWorkspace>>,
     /// Shared with the Live Sync connections, which read the Head under the same lock as
     /// moves push it, so they hear everything in the order it happened.
     drives: Arc<Mutex<Vec<DriveRecord>>>,
     live: Arc<FakeLiveSync>,
-    /// The account's Agents, shared with their [`FakeAgentDirectory`]s.
+    /// Every Workspace's Agents, shared with their [`FakeAgentDirectory`]s.
     agents: Arc<Mutex<Vec<FakeAgent>>>,
-    /// How many of the next `create` calls fail as if the Coordinator were down.
-    pub failing_creates: Mutex<usize>,
+    /// Whether Clerk lets nobody make shared Workspaces, as in the alpha.
+    workspaces_off: AtomicBool,
+    /// How many Organizations have been made, for their IDs.
+    organizations: AtomicU64,
+}
+
+/// One account, as Clerk and the Coordinator keep it.
+#[derive(Debug, Clone, Default)]
+struct FakeAccount {
+    email: Option<String>,
+    public_key: Option<[u8; 32]>,
+}
+
+/// One Workspace: a personal one, or a shared one, which is a Clerk Organization.
+#[derive(Debug, Clone)]
+struct FakeWorkspace {
+    workspace_id: String,
+    personal: bool,
+    name: Option<String>,
+    generation: u32,
+    /// Whether its Workspace Key is kept. A shared Workspace's Organization exists in Clerk
+    /// before that.
+    set_up: bool,
+    members: Vec<FakeMember>,
+}
+
+/// One Member of a Workspace, and the Workspace Key as they open it.
+#[derive(Debug, Clone)]
+struct FakeMember {
+    user_id: String,
+    admin: bool,
+    /// Wrapped under their Master Key in their personal Workspace, sealed to them in a
+    /// shared one. `None` until it is kept.
+    key: Option<Vec<u8>>,
+}
+
+impl FakeWorkspace {
+    fn member(&self, user_id: &str) -> Option<&FakeMember> {
+        self.members.iter().find(|m| m.user_id == user_id)
+    }
+
+    /// The Workspace as `user_id` lists it, if they are a Member and it is set up.
+    fn record_for(&self, user_id: &str) -> Option<WorkspaceRecord> {
+        let member = self.member(user_id)?;
+        self.set_up.then(|| WorkspaceRecord {
+            workspace_id: self.workspace_id.clone(),
+            personal: self.personal,
+            name: self.name.clone(),
+            admin: member.admin,
+            generation: self.generation,
+            key: member.key.clone(),
+        })
+    }
 }
 
 /// One Agent as the fake keeps it: its record, its API key and its grants.
@@ -165,6 +232,12 @@ fn generation_heard(drive: &DriveRecord) -> Heard {
     }
 }
 
+/// The refusal for a Workspace the caller is no Member of, or that isn't set up.
+fn no_workspace(workspace_id: &str) -> anyhow::Error {
+    CoordinatorError::WorkspaceNotFound(format!("you have no Workspace with ID {workspace_id}"))
+        .into()
+}
+
 impl Default for FakeDirectory {
     fn default() -> Self {
         Self::for_user(TEST_USER)
@@ -173,20 +246,60 @@ impl Default for FakeDirectory {
 
 impl FakeDirectory {
     /// The account `user_id`, which is not set up yet: it has no public key, no personal
-    /// Workspace and no Drives.
+    /// Workspace and no Drives, on a Coordinator of its own.
     #[must_use]
     pub fn for_user(user_id: &str) -> Self {
+        Self::signed_in(user_id, Arc::default())
+    }
+
+    fn signed_in(user_id: &str, coordinator: Arc<FakeCoordinator>) -> Self {
+        lock(&coordinator.accounts)
+            .entry(user_id.to_string())
+            .or_default();
         Self {
             user_id: user_id.to_string(),
-            account_key: Mutex::default(),
+            coordinator,
             devices: Mutex::default(),
             recovery_key_copied: AtomicBool::new(false),
-            workspaces: Mutex::default(),
-            drives: Arc::default(),
-            live: Arc::default(),
-            agents: Arc::default(),
+            planted: Mutex::default(),
             failing_creates: Mutex::new(0),
         }
+    }
+
+    /// Another account, `user_id`, whose slashfs account has the email address `email`,
+    /// signed in to the same Coordinator. It is not set up yet.
+    #[must_use]
+    pub fn another_account(&self, user_id: &str, email: &str) -> Self {
+        let other = Self::signed_in(user_id, Arc::clone(&self.coordinator));
+        lock(&self.coordinator.accounts)
+            .entry(user_id.to_string())
+            .or_default()
+            .email = Some(email.to_string());
+        other
+    }
+
+    /// Makes Clerk let nobody make shared Workspaces, as in the alpha, or let them again.
+    pub fn set_workspaces_off(&self, off: bool) {
+        self.coordinator.workspaces_off.store(off, Ordering::SeqCst);
+    }
+
+    /// Makes `user_id` a Member of the shared Workspace `workspace_id`, not an Admin, as
+    /// Clerk's dashboard can, with no Workspace Key sealed to them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no such Workspace.
+    pub fn add_in_clerk(&self, workspace_id: &str, user_id: &str) {
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        let workspace = workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .expect("the Workspace exists");
+        workspace.members.push(FakeMember {
+            user_id: user_id.to_string(),
+            admin: false,
+            key: None,
+        });
     }
 
     /// The Coordinator as the Agent whose API key is `api_key` reaches it. It refuses every
@@ -195,29 +308,59 @@ impl FakeDirectory {
     pub fn as_agent(&self, api_key: &str) -> FakeAgentDirectory {
         FakeAgentDirectory {
             api_key: api_key.to_string(),
-            drives: Arc::clone(&self.drives),
-            live: Arc::clone(&self.live),
-            agents: Arc::clone(&self.agents),
+            drives: Arc::clone(&self.coordinator.drives),
+            live: Arc::clone(&self.coordinator.live),
+            agents: Arc::clone(&self.coordinator.agents),
         }
     }
 
-    /// The grants of the account's Agents, by Agent ID, as the Drives' Durable Objects keep
-    /// them.
+    /// The grants of every Agent, by Agent ID, as the Drives' Durable Objects keep them.
     #[must_use]
     pub fn agent_grants(&self) -> Vec<([u8; 16], Vec<AgentGrant>)> {
-        lock(&self.agents)
+        lock(&self.coordinator.agents)
             .iter()
             .map(|a| (a.record.agent_id, a.grants.clone()))
             .collect()
     }
 
-    /// Every Drive the account has, as the Coordinator keeps it, each with the Agents a new
-    /// generation is to be sealed to while it needs one.
+    /// The IDs of the Workspaces the account is a Member of.
+    fn reachable(&self) -> Vec<String> {
+        lock(&self.coordinator.workspaces)
+            .iter()
+            .filter(|w| w.member(&self.user_id).is_some())
+            .map(|w| w.workspace_id.clone())
+            .collect()
+    }
+
+    /// The account's membership of `workspace_id`: whether it is an Admin, if it is a Member
+    /// of the Workspace, which must be set up.
+    fn admin_of(&self, workspace_id: &str) -> Result<bool> {
+        lock(&self.coordinator.workspaces)
+            .iter()
+            .find(|w| w.workspace_id == workspace_id && w.set_up)
+            .and_then(|w| w.member(&self.user_id).map(|m| m.admin))
+            .ok_or_else(|| no_workspace(workspace_id))
+    }
+
+    /// Fails unless the account is an Admin of the set-up shared Workspace `workspace_id`.
+    fn require_shared_admin(&self, workspace_id: &str) -> Result<()> {
+        let personal = workspace_id == self.user_id;
+        match self.admin_of(workspace_id)? {
+            _ if personal => Err(no_workspace(workspace_id)),
+            true => Ok(()),
+            false => Err(CoordinatorError::NotAdmin("only Admins can".into()).into()),
+        }
+    }
+
+    /// Every Drive the account reaches, as the Coordinator keeps it, each with the Agents a
+    /// new generation is to be sealed to while it needs one, then the planted ones.
     #[must_use]
     pub fn drives(&self) -> Vec<DriveRecord> {
-        let agents = lock(&self.agents);
-        lock(&self.drives)
+        let reachable = self.reachable();
+        let agents = lock(&self.coordinator.agents);
+        let mut drives: Vec<DriveRecord> = lock(&self.coordinator.drives)
             .iter()
+            .filter(|drive| reachable.contains(&drive.workspace_id))
             .map(|drive| {
                 let mut drive = drive.clone();
                 if drive.needs_generation {
@@ -232,7 +375,9 @@ impl FakeDirectory {
                 }
                 drive
             })
-            .collect()
+            .collect();
+        drives.extend(lock(&self.planted).iter().cloned());
+        drives
     }
 
     /// The Drive `drive_id`, as [`drives`](Self::drives) lists it.
@@ -246,7 +391,9 @@ impl FakeDirectory {
     /// The account's public key, once a Mac has stored it.
     #[must_use]
     pub fn account_key(&self) -> Option<[u8; 32]> {
-        *lock(&self.account_key)
+        lock(&self.coordinator.accounts)
+            .get(&self.user_id)
+            .and_then(|a| a.public_key)
     }
 
     /// How many devices have opened the account's Drives.
@@ -255,16 +402,19 @@ impl FakeDirectory {
         lock(&self.devices).len()
     }
 
-    /// The account's Workspaces that are set up, as the Coordinator keeps them.
+    /// The account's Workspaces that are set up, as the Coordinator lists them to it.
     #[must_use]
     pub fn workspaces(&self) -> Vec<WorkspaceRecord> {
-        lock(&self.workspaces).clone()
+        lock(&self.coordinator.workspaces)
+            .iter()
+            .filter_map(|w| w.record_for(&self.user_id))
+            .collect()
     }
 
     /// Lists `record` among the account's Drives as it is, as a Coordinator that made it up
     /// or moved it would.
     pub fn plant(&self, record: DriveRecord) {
-        lock(&self.drives).push(record);
+        lock(&self.planted).push(record);
     }
 
     /// Moves a Drive's Head as another writer's Commit would, and pushes the move over Live
@@ -272,27 +422,27 @@ impl FakeDirectory {
     ///
     /// # Panics
     ///
-    /// Panics if the account has no Drive `drive_id`.
+    /// Panics if there is no Drive `drive_id`.
     pub fn move_behind_the_clients_back(&self, drive_id: &[u8; 32], head: Head) {
-        let mut drives = lock(&self.drives);
+        let mut drives = lock(&self.coordinator.drives);
         let drive = drives
             .iter_mut()
             .find(|d| d.drive_id == *drive_id)
-            .expect("the account has this Drive");
+            .expect("the Coordinator has this Drive");
         drive.head = Some(head);
-        self.live.push(drive_id, head);
+        self.coordinator.live.push(drive_id, head);
     }
 
     /// Drops every Live Sync connection, and refuses new ones until
     /// [`restore_live_sync`](Self::restore_live_sync), as when the network goes.
     pub fn cut_live_sync(&self) {
-        self.live.cut.store(true, Ordering::SeqCst);
-        lock(&self.live.connections).clear();
+        self.coordinator.live.cut.store(true, Ordering::SeqCst);
+        lock(&self.coordinator.live.connections).clear();
     }
 
     /// Lets Live Sync connect again.
     pub fn restore_live_sync(&self) {
-        self.live.cut.store(false, Ordering::SeqCst);
+        self.coordinator.live.cut.store(false, Ordering::SeqCst);
     }
 }
 
@@ -302,11 +452,13 @@ impl DriveDirectory for FakeDirectory {
             user_id: self.user_id.clone(),
             workspaces: self.workspaces(),
             drives: self.drives(),
+            can_create_workspaces: !self.coordinator.workspaces_off.load(Ordering::SeqCst),
         })
     }
 
     fn set_account_key(&self, public_key: &[u8; 32]) -> Result<()> {
-        let mut stored = lock(&self.account_key);
+        let mut accounts = lock(&self.coordinator.accounts);
+        let stored = &mut accounts.entry(self.user_id.clone()).or_default().public_key;
         match *stored {
             None => *stored = Some(*public_key),
             Some(key) if key == *public_key => {}
@@ -337,15 +489,22 @@ impl DriveDirectory for FakeDirectory {
     }
 
     fn create_personal_workspace(&self, wrapped_key: &[u8]) -> Result<()> {
-        let mut workspaces = lock(&self.workspaces);
-        match workspaces.iter().find(|w| w.personal) {
-            None => workspaces.push(WorkspaceRecord {
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        match workspaces.iter().find(|w| w.workspace_id == self.user_id) {
+            None => workspaces.push(FakeWorkspace {
                 workspace_id: self.user_id.clone(),
                 personal: true,
+                name: None,
                 generation: 1,
-                wrapped_key: wrapped_key.to_vec(),
+                set_up: true,
+                members: vec![FakeMember {
+                    user_id: self.user_id.clone(),
+                    admin: true,
+                    key: Some(wrapped_key.to_vec()),
+                }],
             }),
-            Some(w) if w.wrapped_key == wrapped_key => {}
+            Some(w)
+                if w.member(&self.user_id).and_then(|m| m.key.as_deref()) == Some(wrapped_key) => {}
             Some(_) => {
                 return Err(CoordinatorError::WorkspaceExists("another key".into()).into());
             }
@@ -361,19 +520,22 @@ impl DriveDirectory for FakeDirectory {
                 return Err(anyhow!("the Coordinator is unreachable"));
             }
         }
-        let generation = self
-            .workspaces()
-            .into_iter()
-            .find(|w| w.workspace_id == drive.workspace_id)
+        let generation = lock(&self.coordinator.workspaces)
+            .iter()
+            .find(|w| {
+                w.workspace_id == drive.workspace_id
+                    && w.set_up
+                    && w.member(&self.user_id).is_some()
+            })
             .map(|w| w.generation);
         match generation {
-            None => bail!("you have no Workspace with ID {}", drive.workspace_id),
+            None => return Err(no_workspace(&drive.workspace_id)),
             Some(g) if g != drive.generation => {
                 bail!("the Drive Key was wrapped for another Drive Key Generation")
             }
             Some(_) => {}
         }
-        let mut drives = lock(&self.drives);
+        let mut drives = lock(&self.coordinator.drives);
         if drives.iter().any(|d| d.drive_id == drive.drive_id) {
             return Err(CoordinatorError::DriveExists("taken".into()).into());
         }
@@ -391,18 +553,19 @@ impl DriveDirectory for FakeDirectory {
     }
 
     fn agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>> {
-        if workspace_id != self.user_id {
-            bail!("you have no Workspace with ID {workspace_id}");
+        if !self.admin_of(workspace_id)? {
+            return Err(CoordinatorError::NotAdmin("only Admins can".into()).into());
         }
-        Ok(lock(&self.agents)
+        Ok(lock(&self.coordinator.agents)
             .iter()
+            .filter(|a| a.record.workspace_id == workspace_id)
             .map(|a| a.record.clone())
             .collect())
     }
 
     fn create_agent(&self, workspace_id: &str, agent: &NewAgent) -> Result<CreatedAgent> {
-        if workspace_id != self.user_id || !self.workspaces().iter().any(|w| w.personal) {
-            bail!("you have no Workspace with ID {workspace_id}");
+        if !self.admin_of(workspace_id)? {
+            return Err(CoordinatorError::NotAdmin("only Admins can".into()).into());
         }
         let drives = self.drives();
         for grant in &agent.drives {
@@ -414,7 +577,7 @@ impl DriveDirectory for FakeDirectory {
                 _ => return Err(CoordinatorError::DriveNotFound("no such Drive".into()).into()),
             }
         }
-        let mut agents = lock(&self.agents);
+        let mut agents = lock(&self.coordinator.agents);
         let n = agents.len() + 1;
         let mut agent_id = [0u8; 16];
         agent_id[8..].copy_from_slice(&(n as u64).to_be_bytes());
@@ -444,7 +607,10 @@ impl DriveDirectory for FakeDirectory {
     }
 
     fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> Result<()> {
-        let mut agents = lock(&self.agents);
+        if !self.admin_of(workspace_id)? {
+            return Err(CoordinatorError::NotAdmin("only Admins can".into()).into());
+        }
+        let mut agents = lock(&self.coordinator.agents);
         let Some(i) = agents
             .iter()
             .position(|a| a.record.workspace_id == workspace_id && a.record.agent_id == *agent_id)
@@ -454,14 +620,121 @@ impl DriveDirectory for FakeDirectory {
         let removed = agents.remove(i);
         drop(agents);
         // Each of its Drives needs a new generation, and every mount of it hears so.
-        let mut drives = lock(&self.drives);
+        let mut drives = lock(&self.coordinator.drives);
         for grant in &removed.grants {
             if let Some(drive) = drives.iter_mut().find(|d| d.drive_id == grant.drive_id)
                 && !drive.needs_generation
             {
                 drive.needs_generation = true;
-                self.live.say(&drive.drive_id, generation_heard(drive));
+                self.coordinator
+                    .live
+                    .say(&drive.drive_id, generation_heard(drive));
             }
+        }
+        Ok(())
+    }
+
+    fn create_shared_workspace(&self, name: &str) -> Result<String> {
+        if self.coordinator.workspaces_off.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::WorkspacesOff("not open yet".into()).into());
+        }
+        let n = self
+            .coordinator
+            .organizations
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let workspace_id = format!("org_fake{n}");
+        lock(&self.coordinator.workspaces).push(FakeWorkspace {
+            workspace_id: workspace_id.clone(),
+            personal: false,
+            name: Some(name.to_string()),
+            generation: 1,
+            set_up: false,
+            members: vec![FakeMember {
+                user_id: self.user_id.clone(),
+                admin: true,
+                key: None,
+            }],
+        });
+        Ok(workspace_id)
+    }
+
+    fn set_up_shared_workspace(&self, workspace_id: &str, sealed_key: &[u8]) -> Result<()> {
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        let workspace = workspaces
+            .iter_mut()
+            .find(|w| !w.personal && w.workspace_id == workspace_id)
+            .ok_or_else(|| no_workspace(workspace_id))?;
+        let set_up = workspace.set_up;
+        let member = workspace
+            .members
+            .iter_mut()
+            .find(|m| m.user_id == self.user_id)
+            .ok_or_else(|| no_workspace(workspace_id))?;
+        if !member.admin {
+            return Err(CoordinatorError::NotAdmin("only Admins can".into()).into());
+        }
+        if set_up {
+            if member.key.as_deref() == Some(sealed_key) {
+                return Ok(());
+            }
+            return Err(CoordinatorError::WorkspaceExists("another key".into()).into());
+        }
+        member.key = Some(sealed_key.to_vec());
+        workspace.set_up = true;
+        Ok(())
+    }
+
+    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount> {
+        self.require_shared_admin(workspace_id)?;
+        let accounts = lock(&self.coordinator.accounts);
+        let (user_id, account) = accounts
+            .iter()
+            .find(|(_, a)| {
+                a.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(email))
+            })
+            .ok_or_else(|| CoordinatorError::AccountNotFound("nobody has it".into()))?;
+        let public_key = account
+            .public_key
+            .ok_or_else(|| CoordinatorError::AccountNotSetUp("not set up".into()))?;
+        Ok(FoundAccount {
+            user_id: user_id.clone(),
+            public_key,
+        })
+    }
+
+    fn add_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        generation: u32,
+        sealed_key: &[u8],
+    ) -> Result<()> {
+        self.require_shared_admin(workspace_id)?;
+        if lock(&self.coordinator.accounts)
+            .get(user_id)
+            .and_then(|a| a.public_key)
+            .is_none()
+        {
+            return Err(CoordinatorError::AccountNotFound("no such account".into()).into());
+        }
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        let workspace = workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| no_workspace(workspace_id))?;
+        if generation != workspace.generation {
+            return Err(CoordinatorError::OldGeneration("another generation".into()).into());
+        }
+        match workspace.members.iter_mut().find(|m| m.user_id == user_id) {
+            Some(member) => member.key = Some(sealed_key.to_vec()),
+            None => workspace.members.push(FakeMember {
+                user_id: user_id.to_string(),
+                admin: false,
+                key: Some(sealed_key.to_vec()),
+            }),
         }
         Ok(())
     }
@@ -469,12 +742,7 @@ impl DriveDirectory for FakeDirectory {
 
 impl HeadDirectory for FakeDirectory {
     fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>> {
-        Ok(self
-            .drives()
-            .into_iter()
-            .find(|d| d.drive_id == *drive_id)
-            .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()))?
-            .head)
+        Ok(self.drive(drive_id)?.head)
     }
 
     fn move_head(
@@ -484,9 +752,11 @@ impl HeadDirectory for FakeDirectory {
         head: Head,
         generation: u32,
     ) -> Result<()> {
+        // Refused, as by the Coordinator, to an account that isn't a Member.
+        self.drive(drive_id)?;
         swap_head(
-            &self.drives,
-            &self.live,
+            &self.coordinator.drives,
+            &self.coordinator.live,
             drive_id,
             expected,
             head,
@@ -499,9 +769,10 @@ impl HeadDirectory for FakeDirectory {
     }
 
     fn add_generation(&self, drive_id: &[u8; 32], next: &NewGeneration) -> Result<()> {
+        self.drive(drive_id)?;
         // The Drive's lock is held throughout, as the Durable Object runs one call at a time.
-        let mut agents = lock(&self.agents);
-        let mut drives = lock(&self.drives);
+        let mut agents = lock(&self.coordinator.agents);
+        let mut drives = lock(&self.coordinator.drives);
         let drive = drives
             .iter_mut()
             .find(|d| d.drive_id == *drive_id)
@@ -536,12 +807,13 @@ impl HeadDirectory for FakeDirectory {
         drive.wrapped_key.clone_from(&next.wrapped_key);
         drive.previous_keys.push(next.previous_key.clone());
         drive.needs_generation = false;
-        self.live.say(drive_id, generation_heard(drive));
+        self.coordinator.live.say(drive_id, generation_heard(drive));
         Ok(())
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
-        connect_live_sync(&self.drives, &self.live, drive_id)
+        self.drive(drive_id)?;
+        connect_live_sync(&self.coordinator.drives, &self.coordinator.live, drive_id)
     }
 }
 
