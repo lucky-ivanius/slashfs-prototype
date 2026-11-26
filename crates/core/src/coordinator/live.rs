@@ -17,6 +17,10 @@
 //! { "type": "generation", "generation": 2, "needsGeneration": false }
 //! ```
 //!
+//! When the caller is removed from the Drive's Workspace, a Member or an Agent, it hears
+//! `{ "type": "removed" }`, or only the close code [`REMOVED_CLOSE_CODE`], and nothing more
+//! (ADR-0017): both are [`Heard::Removed`].
+//!
 //! `{ "type": "ask" }` asks what the Head is now, and the answer comes in that same order.
 //! [`LiveSync`] turns these into [`Heard`]s for a [`DriveView`](crate::view::DriveView).
 //!
@@ -45,6 +49,9 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 
 /// How long a ping may go unanswered before the connection counts as lost.
 const PING_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The close code the Durable Object closes a removed caller's socket with.
+pub const REMOVED_CLOSE_CODE: u16 = 4001;
 
 /// One Live Sync connection to a Drive's Durable Object. See the module docs.
 pub struct LiveSync {
@@ -147,6 +154,9 @@ impl LiveSync {
                         return Ok(Some(heard));
                     }
                 }
+                Message::Close(Some(frame)) if u16::from(frame.code) == REMOVED_CLOSE_CODE => {
+                    return Ok(Some(Heard::Removed));
+                }
                 Message::Close(_) => {
                     return Err(CoordinatorError::LiveSync(
                         "the Coordinator closed it".into(),
@@ -216,6 +226,7 @@ enum LiveBody {
         generation: u32,
         needs_generation: bool,
     },
+    Removed,
     /// A message a later Coordinator sends that this client doesn't know.
     #[serde(other)]
     Other,
@@ -235,6 +246,7 @@ fn parse(text: &str) -> Result<Option<Heard>, CoordinatorError> {
             generation,
             needed: needs_generation,
         }),
+        LiveBody::Removed => Some(Heard::Removed),
         LiveBody::Other => None,
     })
 }
@@ -361,9 +373,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn says_nothing_when_nothing_came_in_time_and_skips_messages_it_does_not_know() {
+    async fn hears_that_the_caller_was_removed_from_the_message_or_the_close_code() {
         let url = coordinator(|mut socket| async move {
             socket.send(text(r#"{"type":"removed"}"#)).await.unwrap();
+            socket
+                .close(Some(tungstenite::protocol::CloseFrame {
+                    code: REMOVED_CLOSE_CODE.into(),
+                    reason: "removed from the Workspace".into(),
+                }))
+                .await
+                .unwrap();
+            while socket.next().await.is_some() {}
+        })
+        .await;
+        let client = CoordinatorClient::new(&url, TOKEN.to_string());
+
+        let mut live = client.live_sync(&[0xab; 32]).await.unwrap();
+        let wait = Duration::from_secs(5);
+
+        assert_eq!(live.next(wait).await.unwrap(), Some(Heard::Removed));
+        assert_eq!(live.next(wait).await.unwrap(), Some(Heard::Removed));
+    }
+
+    #[tokio::test]
+    async fn says_nothing_when_nothing_came_in_time_and_skips_messages_it_does_not_know() {
+        let url = coordinator(|mut socket| async move {
+            socket.send(text(r#"{"type":"renamed"}"#)).await.unwrap();
             while socket.next().await.is_some() {}
         })
         .await;

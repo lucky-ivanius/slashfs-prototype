@@ -218,6 +218,9 @@ pub enum Heard {
         /// Whether a Member's app should make the next one.
         needed: bool,
     },
+    /// The caller was removed from the Drive's Workspace, a Member or an Agent (ADR-0017).
+    /// Nothing more comes, and the Drive's mount should unmount and forget its keys.
+    Removed,
 }
 
 /// A lazily loaded, writable view of one Drive. See the module docs.

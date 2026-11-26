@@ -73,7 +73,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
     /// be fetched. Nothing changes then, and [`take_head_request`](Self::take_head_request)
     /// asks for the Head again.
     pub fn follow(&self, heard: Heard) -> Result<()> {
-        if let Heard::Generation { .. } = heard {
+        if let Heard::Generation { .. } | Heard::Removed = heard {
             return Ok(());
         }
         let _one = lock(&self.follow_lock);
@@ -93,7 +93,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                     state.live.awaiting_current = false;
                     head
                 }
-                Heard::Generation { .. } => return Ok(()),
+                Heard::Generation { .. } | Heard::Removed => return Ok(()),
             };
             if state.commit.in_flight {
                 // Once the Commit lands, the view asks for the Head anyway.

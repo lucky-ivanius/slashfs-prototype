@@ -7,13 +7,16 @@
 //! the email of their slashfs account: [`CoordinatorClient::find_account`] gives the
 //! account's public key, and [`CoordinatorClient::add_member`] keeps the Workspace Key
 //! sealed to it and makes the account a Member.
+//!
+//! Once a Member is removed, a remaining Member's app makes the Workspace Key's next
+//! generation and keeps it with [`CoordinatorClient::add_workspace_generation`] (ADR-0017).
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CoordinatorClient, CoordinatorError, DRIVE_TIMEOUT, WorkspaceBody, WorkspaceRecord, fixed,
-    hex_bytes,
+    CoordinatorClient, CoordinatorError, DRIVE_TIMEOUT, NewWorkspaceGeneration, WorkspaceBody,
+    WorkspaceRecord, fixed, hex_bytes,
 };
 
 /// An account an Admin can add to a Workspace.
@@ -123,6 +126,54 @@ impl CoordinatorClient {
             .await?;
         Ok(())
     }
+
+    /// Keeps the next generation of the shared Workspace `workspace_id`'s Workspace Key, if
+    /// the Workspace still needs it and is at the generation before (ADR-0017), and returns
+    /// the Workspace as the user sees it then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinatorError::OldGeneration`] if another app made it first or the
+    /// Workspace needs none, [`CoordinatorError::MembersChanged`] if it isn't sealed to
+    /// exactly the Workspace's Members, or another [`CoordinatorError`] if the call fails.
+    pub async fn add_workspace_generation(
+        &self,
+        workspace_id: &str,
+        next: &NewWorkspaceGeneration,
+    ) -> Result<WorkspaceRecord, CoordinatorError> {
+        let body = NewWorkspaceGenerationBody {
+            generation: next.generation,
+            previous_key: hex_bytes(&next.previous_key),
+            members: next
+                .members
+                .iter()
+                .map(|m| SealedForMemberBody {
+                    user_id: &m.user_id,
+                    sealed_key: hex_bytes(&m.sealed_key),
+                })
+                .collect(),
+        };
+        let path = format!("/v1/workspaces/{workspace_id}/generations");
+        let made: WorkspaceBody = self
+            .call(Method::POST, &path, Some(&body), DRIVE_TIMEOUT)
+            .await?;
+        made.parse()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewWorkspaceGenerationBody<'a> {
+    generation: u32,
+    previous_key: String,
+    members: Vec<SealedForMemberBody<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedForMemberBody<'a> {
+    user_id: &'a str,
+    sealed_key: String,
 }
 
 #[derive(Serialize)]
@@ -204,9 +255,76 @@ mod tests {
                 admin: false,
                 generation: 2,
                 key: Some(vec![0xbb]),
+                previous_keys: Vec::new(),
+                needs_generation: false,
+                members: Vec::new(),
             }
         );
         assert_eq!(listed.workspaces[2].key, None);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_needs_a_new_generation_lists_the_members_to_seal_it_to_and_keeps_it()
+    {
+        let mut coordinator = mockito::Server::new_async().await;
+        let listed = coordinator
+            .mock("GET", "/v1/workspaces")
+            .with_body(
+                json!({ "userId": "user_alice", "workspaces": [
+                    { "workspaceId": "org_acme", "personal": false, "name": "Acme",
+                      "admin": true, "generation": 2, "sealedKey": "0xbb",
+                      "previousKeys": ["0x01"], "needsGeneration": true,
+                      "members": [{ "userId": "user_alice",
+                                    "publicKey": format!("0x{}", "07".repeat(32)) }] },
+                ] })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let made = coordinator
+            .mock("POST", "/v1/workspaces/org_acme/generations")
+            .match_body(Matcher::Json(json!({
+                "generation": 3, "previousKey": "0x02",
+                "members": [{ "userId": "user_alice", "sealedKey": "0xcc" }],
+            })))
+            .with_body(
+                json!({ "workspaceId": "org_acme", "personal": false, "name": "Acme",
+                        "admin": true, "generation": 3, "sealedKey": "0xcc",
+                        "previousKeys": ["0x01", "0x02"], "needsGeneration": false })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let client = client(&coordinator);
+
+        let workspace = client.list_workspaces().await.unwrap().workspaces.remove(0);
+        let next = NewWorkspaceGeneration {
+            generation: 3,
+            previous_key: vec![2],
+            members: vec![crate::coordinator::SealedForMember {
+                user_id: "user_alice".into(),
+                sealed_key: vec![0xcc],
+            }],
+        };
+        let kept = client
+            .add_workspace_generation("org_acme", &next)
+            .await
+            .unwrap();
+
+        listed.assert_async().await;
+        made.assert_async().await;
+        assert!(workspace.needs_generation);
+        assert_eq!(workspace.previous_keys, vec![vec![1]]);
+        assert_eq!(
+            workspace.members,
+            vec![crate::coordinator::WorkspaceMember {
+                user_id: "user_alice".into(),
+                public_key: [7; 32],
+            }]
+        );
+        assert_eq!(kept.generation, 3);
+        assert_eq!(kept.previous_keys, vec![vec![1], vec![2]]);
+        assert!(!kept.needs_generation && kept.members.is_empty());
     }
 
     #[tokio::test]
@@ -313,7 +431,18 @@ mod tests {
             .with_body(json!({ "error": "workspaces_off", "message": "off" }).to_string())
             .create_async()
             .await;
+        coordinator
+            .mock("POST", "/v1/workspaces/org_e/generations")
+            .with_status(409)
+            .with_body(json!({ "error": "members_changed", "message": "changed" }).to_string())
+            .create_async()
+            .await;
         let client = client(&coordinator);
+        let next = NewWorkspaceGeneration {
+            generation: 2,
+            previous_key: vec![1],
+            members: Vec::new(),
+        };
 
         let errors = [
             client.find_account("org_a", "x@y.z").await.unwrap_err(),
@@ -321,6 +450,10 @@ mod tests {
             client.find_account("org_c", "x@y.z").await.unwrap_err(),
             client.find_account("org_d", "x@y.z").await.unwrap_err(),
             client.create_shared_workspace("Acme").await.unwrap_err(),
+            client
+                .add_workspace_generation("org_e", &next)
+                .await
+                .unwrap_err(),
         ];
 
         assert!(matches!(errors[0], CoordinatorError::NotAdmin(_)));
@@ -328,5 +461,6 @@ mod tests {
         assert!(matches!(errors[2], CoordinatorError::AccountNotFound(_)));
         assert!(matches!(errors[3], CoordinatorError::AccountNotSetUp(_)));
         assert!(matches!(errors[4], CoordinatorError::WorkspacesOff(_)));
+        assert!(matches!(errors[5], CoordinatorError::MembersChanged(_)));
     }
 }
