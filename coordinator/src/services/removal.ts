@@ -12,12 +12,16 @@
  * A cache entry the webhook never reached runs out within 5 minutes, as every entry does.
  */
 
-import { forgetMemberships } from "./membership.ts";
+import { forgetMemberships, membershipOf } from "./membership.ts";
 
 /**
  * Takes `userId`, whom Clerk no longer counts as a Member of `workspaceId`, out of the
  * Workspace. Doing it again changes nothing more, so a retried webhook finishes what a
- * failed one started.
+ * failed one started. Clerk is asked first: a Member it counts again, as one added back
+ * before a late webhook arrived, keeps their key.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk can't be asked; nothing but the
+ *   cache entry changed then.
  */
 export async function removeMember(
   env: CloudflareBindings,
@@ -26,6 +30,9 @@ export async function removeMember(
 ): Promise<void> {
   // First, so they are refused from now on, whatever fails below.
   await forgetMemberships(env, userId);
+  if ((await membershipOf(env, userId, workspaceId)) !== null) {
+    return;
+  }
   const { drives, nextGeneration } =
     await env.WORKSPACE_STATE.getByName(workspaceId).removeMember(userId);
   await Promise.all(

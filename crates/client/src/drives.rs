@@ -130,6 +130,12 @@ pub trait HeadDirectory: Send + Sync {
         let _ = (workspace_id, generation);
         bail!("an Agent can't make a Workspace Key")
     }
+    /// The IDs of the Drives of `workspace_id` the caller reaches that need a new Drive Key
+    /// Generation. None for an Agent, which can't make one.
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        let _ = workspace_id;
+        Ok(Vec::new())
+    }
 }
 
 /// The Coordinator's record of the user's account, Workspaces, Drives and Agents (SPEC
@@ -405,6 +411,23 @@ impl HeadDirectory for CoordinatorDirectory {
         )?;
         Ok(())
     }
+
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        Ok(needing_generation(
+            &self.runtime.block_on(self.client.list_drives())?.drives,
+            workspace_id,
+        ))
+    }
+}
+
+/// The IDs of the Drives among `drives` of `workspace_id` that need a new Drive Key
+/// Generation.
+pub(crate) fn needing_generation(drives: &[DriveRecord], workspace_id: &str) -> Vec<[u8; 32]> {
+    drives
+        .iter()
+        .filter(|d| d.workspace_id == workspace_id && d.needs_generation)
+        .map(|d| d.drive_id)
+        .collect()
 }
 
 /// A Drive's Head through `client`, a person's or an Agent's.

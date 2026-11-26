@@ -916,6 +916,13 @@ impl HeadDirectory for FakeDirectory {
         )
     }
 
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        Ok(crate::drives::needing_generation(
+            &self.drives(),
+            workspace_id,
+        ))
+    }
+
     fn workspace(&self, workspace_id: &str) -> Result<WorkspaceRecord> {
         self.workspaces()
             .into_iter()

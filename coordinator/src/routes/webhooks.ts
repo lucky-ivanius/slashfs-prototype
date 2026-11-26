@@ -40,8 +40,11 @@ export const webhooks = new Hono<AppEnv>().post("/v1/webhooks/clerk", async (c) 
     return c.body(null, 204);
   }
   const removed = removedMember(event.data);
-  // Checked, so the ID can be trusted: the signature covers it.
-  const messageId = c.req.header("svix-id") ?? "";
+  // The signature covers the ID, and the check above fails without one.
+  const messageId = c.req.header("svix-id");
+  if (messageId === undefined) {
+    throw new CoordinatorError(400, "bad_webhook", "the webhook has no ID; nothing was changed");
+  }
   const workspace = c.env.WORKSPACE_STATE.getByName(removed.workspaceId);
   if (!(await workspace.claimWebhook(messageId, Date.now()))) {
     throw new CoordinatorError(

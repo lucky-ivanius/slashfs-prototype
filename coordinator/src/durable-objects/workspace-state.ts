@@ -305,9 +305,13 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
 
   /**
    * Keeps the next generation of the Workspace Key, if the Workspace needs one, is still at
-   * the generation before, and it is sealed to exactly the Members it keeps a key for.
+   * the generation before, and it is sealed to exactly `members`: those of {@link members}
+   * whom Clerk still counts as Members. The keys kept for anyone else are forgotten.
    */
-  addGeneration(next: NewWorkspaceGeneration): AddWorkspaceGenerationResult {
+  addGeneration(
+    next: NewWorkspaceGeneration,
+    members: readonly string[],
+  ): AddWorkspaceGenerationResult {
     const stored = this.get();
     if (stored === null || stored.personal) {
       return { outcome: "not_found" };
@@ -315,10 +319,14 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
     if (stored.needsGeneration !== true || next.generation !== stored.generation + 1) {
       return { outcome: "old_generation" };
     }
-    const members = new Set(this.members());
+    const kept = this.members();
+    const expected = new Set(members.filter((id) => kept.includes(id)));
     const sealedTo = new Set(next.members.map((m) => m.userId));
-    if (members.size !== sealedTo.size || [...members].some((id) => !sealedTo.has(id))) {
+    if (expected.size !== sealedTo.size || [...expected].some((id) => !sealedTo.has(id))) {
       return { outcome: "members_changed" };
+    }
+    for (const id of kept.filter((id) => !sealedTo.has(id))) {
+      this.ctx.storage.kv.delete(MEMBER_PREFIX + id);
     }
     for (const { userId, sealedKey } of next.members) {
       this.#putMemberKey(userId, { generation: next.generation, sealedKey });

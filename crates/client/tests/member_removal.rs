@@ -178,6 +178,23 @@ impl Team {
         self.alice.open("Plans").drive.id
     }
 
+    /// Drive `id` as the Coordinator keeps it: its Drive Key Generation, the generation of
+    /// the Workspace Key it is wrapped under, and whether it needs a new one.
+    fn generations_of(&self, id: &[u8; 32]) -> (u32, u32, bool) {
+        let drive = self
+            .alice
+            .directory
+            .drives()
+            .into_iter()
+            .find(|d| d.drive_id == *id)
+            .unwrap();
+        (
+            drive.generation,
+            drive.workspace_generation,
+            drive.needs_generation,
+        )
+    }
+
     fn head(&self) -> Option<Head> {
         self.alice.directory.head(&self.plans()).unwrap()
     }
@@ -420,4 +437,27 @@ fn a_drive_made_after_a_removal_is_wrapped_under_the_new_workspace_key() {
     );
     assert_eq!(team.carol.open("Later").drive.id, made.drive.id);
     unmount(carols);
+}
+
+#[test]
+fn the_mac_that_makes_the_new_workspace_key_also_makes_the_new_keys_of_drives_nobody_mounts() {
+    let team = Team::new();
+    let logs = drives::create(
+        team.alice.directory.as_ref(),
+        &team.alice.keys,
+        &team.acme.id,
+        "Logs",
+    )
+    .unwrap();
+    let alices = team.alice.mount(&team.storage, "Plans");
+
+    team.remove_bob();
+
+    eventually(
+        "the Drive nobody mounts gets generation 2 of both keys",
+        || team.generations_of(&logs.drive.id) == (2, 2, false),
+    );
+    assert_eq!(team.generations(), (2, 2, false));
+    assert_eq!(team.carol.open("Logs").generation, 2);
+    unmount(alices);
 }

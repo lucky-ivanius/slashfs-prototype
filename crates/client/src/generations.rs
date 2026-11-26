@@ -16,6 +16,9 @@
 //! generation before, so the app that loses reads the winner's. The new Drive Key is then
 //! wrapped under the new Workspace Key, which the removed Member never gets, and every other
 //! Member's app fetches the newer Workspace Key when it meets a Drive Key wrapped under it.
+//! The app that makes a Drive's generation then makes it for every other Drive of the
+//! Workspace that needs one, so a Drive nobody mounts, as one only Agents write to, gets it
+//! too.
 //!
 //! A [`KeyOpener`] is what opens a Drive's keys on this device: the Workspace Keys for a
 //! Member, the Agent's secret key for an Agent. It exists only in RAM, like the keys it
@@ -383,6 +386,48 @@ pub fn catch_up<D: HeadDirectory + ?Sized>(
     opener: &KeyOpener,
     drive_id: &[u8; 32],
 ) -> Result<DriveKeys> {
+    let (keys, made) = make_newest(directory, opener, drive_id)?;
+    if made && let Opener::Member(member) = &opener.0 {
+        catch_up_others(directory, opener, &member.workspace_id, drive_id);
+    }
+    Ok(keys)
+}
+
+/// Makes the next generation of every Drive of `workspace_id` but `done` that needs one. A
+/// Drive that fails is left for the next app to try, and the failure only logged.
+fn catch_up_others<D: HeadDirectory + ?Sized>(
+    directory: &D,
+    opener: &KeyOpener,
+    workspace_id: &str,
+    done: &[u8; 32],
+) {
+    let others = match directory.drives_needing_generation(workspace_id) {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not list the Workspace's Drives that need a new Drive Key Generation"
+            );
+            return;
+        }
+    };
+    for other in others.iter().filter(|id| *id != done) {
+        if let Err(error) = make_newest(directory, opener, other) {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not make another Drive's new Drive Key Generation yet"
+            );
+        }
+    }
+}
+
+/// As [`catch_up`], for Drive `drive_id` alone. Also returns whether this app made the
+/// generation.
+fn make_newest<D: HeadDirectory + ?Sized>(
+    directory: &D,
+    opener: &KeyOpener,
+    drive_id: &[u8; 32],
+) -> Result<(DriveKeys, bool)> {
     for _ in 0..MAKE_ATTEMPTS {
         let sealed = directory.sealed_keys(drive_id)?;
         opener.ensure(directory, sealed.workspace_generation)?;
@@ -390,7 +435,7 @@ pub fn catch_up<D: HeadDirectory + ?Sized>(
             .open(drive_id, &sealed)
             .context("opening the Drive's keys")?;
         if !sealed.needs_generation {
-            return Ok(current.keys);
+            return Ok((current.keys, false));
         }
         if let Opener::Member(member) = &opener.0 {
             member
@@ -401,7 +446,7 @@ pub fn catch_up<D: HeadDirectory + ?Sized>(
             .next(drive_id, &current, &sealed.agents)
             .context("making a new Drive Key Generation")?
         else {
-            return Ok(current.keys);
+            return Ok((current.keys, false));
         };
         match directory.add_generation(drive_id, &next) {
             Ok(()) => {
@@ -409,7 +454,7 @@ pub fn catch_up<D: HeadDirectory + ?Sized>(
                     generation = next.generation,
                     "made a new Drive Key Generation"
                 );
-                return Ok(keys);
+                return Ok((keys, true));
             }
             Err(error) => match error.downcast_ref::<CoordinatorError>() {
                 // Another app made it first, or the Agents changed: read the Drive again.
@@ -418,5 +463,5 @@ pub fn catch_up<D: HeadDirectory + ?Sized>(
             },
         }
     }
-    newest(directory, opener, drive_id)
+    Ok((newest(directory, opener, drive_id)?, false))
 }

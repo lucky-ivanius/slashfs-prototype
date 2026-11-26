@@ -126,6 +126,27 @@ describe("POST /v1/webhooks/clerk", () => {
     expect((await call("GET", `/v1/drives/${drive}`, bob)).status).toBe(200);
   });
 
+  it("leaves a Member Clerk counts again by the time their removal arrives", async () => {
+    const { alice, bob, workspaceId, drive } = await team();
+    await call("GET", `/v1/drives/${drive}`, bob);
+
+    // Clerk still counts Bob, as when he was added back before a late webhook arrived.
+    const sent = await sendWebhook(membershipDeleted(workspaceId, bob.userId));
+
+    expect(sent.status).toBe(204);
+    expect((await call("GET", `/v1/drives/${drive}`, bob)).status).toBe(200);
+    const listed = (await (await call("GET", "/v1/workspaces", alice)).json()) as {
+      workspaces: { workspaceId: string; needsGeneration: boolean }[];
+    };
+    expect(listed.workspaces.find((w) => w.workspaceId === workspaceId)).toMatchObject({
+      needsGeneration: false,
+    });
+    const bobs = (await (await call("GET", "/v1/workspaces", bob)).json()) as {
+      workspaces: { workspaceId: string; sealedKey: string | null }[];
+    };
+    expect(bobs.workspaces.find((w) => w.workspaceId === workspaceId)?.sealedKey).not.toBeNull();
+  });
+
   it("takes other events and does nothing with them", async () => {
     const sent = await sendWebhook({ type: "user.updated", object: "event", data: { id: "x" } });
 
@@ -301,6 +322,29 @@ describe("POST /v1/workspaces/:workspaceId/generations", () => {
       expect(await made.json()).toMatchObject({ error: "members_changed" });
     }
     expect(await workspaceOf(alice, workspaceId)).toMatchObject({ generation: 1 });
+  });
+
+  it("is sealed only to the Members Clerk still counts, though a webhook was missed", async () => {
+    const { alice, bob, carol, workspaceId } = await team3();
+    // Carol leaves in Clerk, and her webhook never arrives.
+    clerk.removeMember(workspaceId, carol.userId);
+    await removeInClerk(workspaceId, bob);
+
+    const workspace = await workspaceOf(alice, workspaceId);
+    expect(workspace?.members?.map((m) => m.userId)).toEqual([alice.userId]);
+    const toCarol = await call("POST", `/v1/workspaces/${workspaceId}/generations`, {
+      ...alice,
+      body: nextWorkspaceKey(2, [alice, carol]),
+    });
+    expect(toCarol.status).toBe(409);
+    expect(await toCarol.json()).toMatchObject({ error: "members_changed" });
+
+    const made = await call("POST", `/v1/workspaces/${workspaceId}/generations`, {
+      ...alice,
+      body: nextWorkspaceKey(2, [alice]),
+    });
+
+    expect(made.status).toBe(200);
   });
 
   it("refuses the removed Member, as if the Workspace didn't exist", async () => {

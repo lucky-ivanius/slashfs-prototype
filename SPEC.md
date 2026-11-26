@@ -489,10 +489,15 @@ files only.
      stored one after the other. The app stores the new Workspace Key first, sealed to every
      Member left and holding the previous one encrypted under it, so the newest Workspace
      Key opens every older one. Each Drive then gets its new Drive Key wrapped under it,
-     through the same step as for a removed Agent. A Drive an app didn't reach stays marked,
-     and the next Member's mount of it finishes it. A Member's app that meets a Drive Key
-     wrapped under a newer Workspace Key than it has fetches that Workspace Key first.
-     Only a Member removed after a Workspace Key was sealed to them starts a new generation.
+     through the same step as for a removed Agent: the app makes it for the Drive it mounts,
+     then for every other Drive of the Workspace that needs one, so a Drive nobody mounts,
+     as one only Agents write to, gets it too. A Drive an app didn't reach stays marked, and
+     the next Member's mount finishes it. A Member's app that meets a Drive Key wrapped under
+     a newer Workspace Key than it has fetches that Workspace Key first. The new Workspace
+     Key is sealed only to the Members Clerk still counts, so a Member whose webhook never
+     arrived gets none, and the keys kept for anyone else are dropped. Only a Member removed
+     after a Workspace Key was sealed to them starts a new generation, and a removal webhook
+     for an account Clerk counts as a Member again changes nothing.
   3. The Coordinator refuses Head moves sealed with an older generation (`old_generation`).
      The writer seals its Pending data again under the new one and Commits again, so nothing
      is lost.

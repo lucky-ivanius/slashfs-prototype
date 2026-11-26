@@ -37,10 +37,10 @@ export type CreatedWorkspace = { created: boolean; workspace: ListedWorkspace };
  * it needs a new generation of its Workspace Key, the Members to seal it to.
  */
 export type ListedWorkspace = WorkspaceRecord &
-  Pick<Membership, "name" | "admin"> & { members?: MemberKey[] };
+  Pick<Membership, "name" | "admin"> & { members?: MemberToSeal[] };
 
 /** A Member a new Workspace Key is to be sealed to. */
-export type MemberKey = { userId: string; publicKey: Hex };
+export type MemberToSeal = { userId: string; publicKey: Hex };
 
 /** The caller's Workspaces that are set up, and whether they may make more. */
 export type WorkspaceList = { workspaces: ListedWorkspace[]; canCreateWorkspaces: boolean };
@@ -172,7 +172,8 @@ export async function addWorkspaceGeneration(
   if (membership === null || membership.personal) {
     throw workspaceNotFound(workspaceId);
   }
-  const added = await env.WORKSPACE_STATE.getByName(workspaceId).addGeneration(next);
+  const state = env.WORKSPACE_STATE.getByName(workspaceId);
+  const added = await state.addGeneration(next, await sealedMembers(env, workspaceId));
   switch (added.outcome) {
     case "added":
       break;
@@ -204,6 +205,21 @@ export async function addWorkspaceGeneration(
   return workspace;
 }
 
+/**
+ * The Members of the shared Workspace `workspaceId` it keeps a sealed Workspace Key for, but
+ * only those Clerk still counts, so a Member whose removal webhook never arrived gets no new
+ * Workspace Key (ADR-0017).
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk must be asked and can't be.
+ */
+async function sealedMembers(env: CloudflareBindings, workspaceId: string): Promise<string[]> {
+  const ids = await env.WORKSPACE_STATE.getByName(workspaceId).members();
+  const counted = await Promise.all(
+    ids.map(async (id) => ((await membershipOf(env, id, workspaceId)) === null ? null : id)),
+  );
+  return counted.filter((id) => id !== null);
+}
+
 /** The Workspace of `membership` as `userId` lists it, or null if it isn't set up. */
 async function listedWorkspace(
   env: CloudflareBindings,
@@ -217,14 +233,14 @@ async function listedWorkspace(
   }
   const listed: ListedWorkspace = { ...workspace, name: membership.name, admin: membership.admin };
   if (workspace.needsGeneration) {
-    const ids = await state.members();
+    const ids = await sealedMembers(env, membership.workspaceId);
     const keys = await Promise.all(
       ids.map(async (id) => ({
         userId: id,
         publicKey: await env.ACCOUNT_STATE.getByName(id).publicKey(),
       })),
     );
-    listed.members = keys.filter((m): m is MemberKey => m.publicKey !== null);
+    listed.members = keys.filter((m): m is MemberToSeal => m.publicKey !== null);
   }
   return listed;
 }
