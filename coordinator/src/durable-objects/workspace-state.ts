@@ -15,6 +15,14 @@
  * It also keeps the Workspace's Agents (ADR-0018): each one's name, public key, Drives and
  * their access, the Clerk API key it signs in with, and when it last connected. Each Drive's
  * {@link DriveState} keeps the Drive Key sealed to each of its Agents.
+ *
+ * Removing a Member (ADR-0017) forgets their sealed Workspace Key and marks a shared
+ * Workspace as needing a new generation of its Workspace Key. A remaining Member's app makes
+ * it: a fresh Workspace Key sealed to every Member left, which holds the previous one
+ * encrypted under it (its *previous key*), so the newest opens every older one.
+ * {@link WorkspaceState.addGeneration} keeps it only if the Workspace still needs it and is
+ * at the generation before, so two apps making it at once leave exactly one. The Workspace
+ * also remembers the Clerk webhooks it took for a while, so one sent again is refused.
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -34,8 +42,14 @@ export const MAX_AGENTS_PER_WORKSPACE = 100;
  */
 export const LAST_CONNECTED_GRANULARITY_MS = 60 * 1000;
 
-/** The Drive Key Generation a new Workspace starts at. */
+/** The generation a new Workspace, or a new Drive, starts at. */
 export const FIRST_GENERATION = 1;
+
+/**
+ * How long a Clerk webhook's ID is remembered. Clerk's signature check refuses one sent more
+ * than 5 minutes either side of now, so twice that covers every one it lets through.
+ */
+export const WEBHOOK_MEMORY_MS = 10 * 60 * 1000;
 
 /** A Workspace as the Coordinator keeps it. */
 export type StoredWorkspace =
@@ -50,8 +64,15 @@ export type StoredWorkspace =
   | {
       workspaceId: string;
       personal: false;
-      /** The current Drive Key Generation, from 1. */
+      /** The current generation of the Workspace Key, from 1. */
       generation: number;
+      /** Whether a Member was removed since `generation` was made. */
+      needsGeneration?: boolean;
+      /**
+       * Each earlier Workspace Key, encrypted under the Workspace Key of the generation after
+       * it, oldest first. Missing or empty at the first generation.
+       */
+      previousKeys?: Hex[];
     };
 
 /**
@@ -60,8 +81,54 @@ export type StoredWorkspace =
  * null until an Admin has sealed it to them.
  */
 export type WorkspaceRecord =
-  | { workspaceId: string; personal: true; generation: number; wrappedKey: Hex }
-  | { workspaceId: string; personal: false; generation: number; sealedKey: Hex | null };
+  | {
+      workspaceId: string;
+      personal: true;
+      generation: number;
+      wrappedKey: Hex;
+      previousKeys: Hex[];
+      needsGeneration: boolean;
+    }
+  | {
+      workspaceId: string;
+      personal: false;
+      generation: number;
+      sealedKey: Hex | null;
+      /** As in {@link StoredWorkspace}: the older Workspace Keys, each under the one after it. */
+      previousKeys: Hex[];
+      /** Whether a Member's app should make the next generation. */
+      needsGeneration: boolean;
+    };
+
+/** A new generation of a shared Workspace's Workspace Key, as a Member's app made it. */
+export type NewWorkspaceGeneration = {
+  /** The Workspace's generation plus 1. */
+  generation: number;
+  /** The Workspace's current Workspace Key, encrypted under the new one. */
+  previousKey: Hex;
+  /** The new Workspace Key sealed to each Member, by Clerk user ID. */
+  members: { userId: string; sealedKey: Hex }[];
+};
+
+/**
+ * - `added`: the Workspace is at the new generation.
+ * - `not_found`: the Workspace isn't set up, or is a personal one, which has no Members to
+ *   remove.
+ * - `old_generation`: the Workspace needs no new generation, or is not at the one before:
+ *   another app made it first. Nothing changed.
+ * - `members_changed`: the generation isn't sealed to exactly the Members the Workspace keeps
+ *   a key for. Nothing changed.
+ */
+export type AddWorkspaceGenerationResult = {
+  outcome: "added" | "not_found" | "old_generation" | "members_changed";
+};
+
+/**
+ * What removing a Member left to do: the Workspace's Drives, and the generation of the
+ * Workspace Key the next generation of each Drive's key must be wrapped under, or null if
+ * none is needed.
+ */
+export type RemovedMember = { drives: Hex[]; nextGeneration: number | null };
 
 /**
  * - `created`: the Workspace is new, at the first generation.
@@ -86,8 +153,13 @@ export type SealForMemberResult = { outcome: "sealed" | "not_found" | "old_gener
  * - `old_generation`: the Drive Key was wrapped for another generation than the
  *   Workspace's, so its Members couldn't open it. Nothing changed.
  * - `full`: the Workspace has {@link MAX_DRIVES_PER_WORKSPACE} other Drives.
+ *
+ * `nextGeneration` is the generation of the Workspace Key the Drive's next key must be
+ * wrapped under, while a removed Member still has the current one, or null.
  */
-export type AddDriveResult = { outcome: "added" | "not_found" | "old_generation" | "full" };
+export type AddDriveResult =
+  | { outcome: "added"; nextGeneration: number | null }
+  | { outcome: "not_found" | "old_generation" | "full" };
 
 /** One Drive an Agent uses, and what it may do with it. */
 export type AgentDrive = { driveId: Hex; access: AgentAccess };
@@ -125,6 +197,7 @@ const KEY = "workspace";
 const DRIVE_PREFIX = "drive:";
 const AGENT_PREFIX = "agent:";
 const MEMBER_PREFIX = "member:";
+const WEBHOOK_PREFIX = "webhook:";
 
 /** A Member's sealed Workspace Key, and the generation it holds. */
 type MemberKey = { generation: number; sealedKey: Hex };
@@ -141,10 +214,13 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
         wrappedKey,
       };
       this.ctx.storage.kv.put<StoredWorkspace>(KEY, workspace);
-      return { outcome: "created", workspace };
+      return {
+        outcome: "created",
+        workspace: { ...workspace, previousKeys: [], needsGeneration: false },
+      };
     }
     return stored.personal && stored.wrappedKey === wrappedKey
-      ? { outcome: "exists", workspace: stored }
+      ? { outcome: "exists", workspace: { ...stored, previousKeys: [], needsGeneration: false } }
       : { outcome: "taken" };
   }
 
@@ -183,14 +259,109 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
    */
   forMember(userId: string): WorkspaceRecord | null {
     const stored = this.get();
-    if (stored === null || stored.personal) {
-      return stored;
+    if (stored === null) {
+      return null;
+    }
+    if (stored.personal) {
+      return { ...stored, previousKeys: [], needsGeneration: false };
     }
     const key = this.#memberKey(userId);
     return {
-      ...stored,
+      workspaceId: stored.workspaceId,
+      personal: false,
+      generation: stored.generation,
       sealedKey: key?.generation === stored.generation ? key.sealedKey : null,
+      previousKeys: stored.previousKeys ?? [],
+      needsGeneration: stored.needsGeneration ?? false,
     };
+  }
+
+  /** The Members the Workspace keeps a sealed Workspace Key for, in user ID order. */
+  members(): string[] {
+    return Array.from(this.ctx.storage.kv.list({ prefix: MEMBER_PREFIX }), ([key]) =>
+      key.slice(MEMBER_PREFIX.length),
+    );
+  }
+
+  /**
+   * Forgets the Workspace Key sealed to `userId`, who is no longer a Member. If one was
+   * sealed to them, a shared Workspace then needs a new generation (ADR-0017).
+   */
+  removeMember(userId: string): RemovedMember {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return { drives: [], nextGeneration: null };
+    }
+    const key = MEMBER_PREFIX + userId;
+    const hadKey = this.ctx.storage.kv.get(key) !== undefined;
+    this.ctx.storage.kv.delete(key);
+    const needed = (stored.needsGeneration ?? false) || hadKey;
+    if (needed && stored.needsGeneration !== true) {
+      this.ctx.storage.kv.put<StoredWorkspace>(KEY, { ...stored, needsGeneration: true });
+    }
+    // Asked again, as when the webhook is retried, it says the same, so every Drive is marked.
+    return { drives: this.drives(), nextGeneration: needed ? stored.generation + 1 : null };
+  }
+
+  /**
+   * Keeps the next generation of the Workspace Key, if the Workspace needs one, is still at
+   * the generation before, and it is sealed to exactly `members`: those of {@link members}
+   * whom Clerk still counts as Members. The keys kept for anyone else are forgotten.
+   */
+  addGeneration(
+    next: NewWorkspaceGeneration,
+    members: readonly string[],
+  ): AddWorkspaceGenerationResult {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return { outcome: "not_found" };
+    }
+    if (stored.needsGeneration !== true || next.generation !== stored.generation + 1) {
+      return { outcome: "old_generation" };
+    }
+    const kept = this.members();
+    const expected = new Set(members.filter((id) => kept.includes(id)));
+    const sealedTo = new Set(next.members.map((m) => m.userId));
+    if (expected.size !== sealedTo.size || [...expected].some((id) => !sealedTo.has(id))) {
+      return { outcome: "members_changed" };
+    }
+    for (const id of kept.filter((id) => !sealedTo.has(id))) {
+      this.ctx.storage.kv.delete(MEMBER_PREFIX + id);
+    }
+    for (const { userId, sealedKey } of next.members) {
+      this.#putMemberKey(userId, { generation: next.generation, sealedKey });
+    }
+    this.ctx.storage.kv.put<StoredWorkspace>(KEY, {
+      workspaceId: stored.workspaceId,
+      personal: false,
+      generation: next.generation,
+      needsGeneration: false,
+      previousKeys: [...(stored.previousKeys ?? []), next.previousKey],
+    });
+    return { outcome: "added" };
+  }
+
+  /**
+   * Records that the Clerk webhook `messageId` is being taken at `now`, unless it was within
+   * {@link WEBHOOK_MEMORY_MS}. Returns whether it is new. Older records are forgotten.
+   */
+  claimWebhook(messageId: string, now: number): boolean {
+    for (const [key, at] of this.ctx.storage.kv.list<number>({ prefix: WEBHOOK_PREFIX })) {
+      if (now - at > WEBHOOK_MEMORY_MS) {
+        this.ctx.storage.kv.delete(key);
+      }
+    }
+    const key = WEBHOOK_PREFIX + messageId;
+    if (this.ctx.storage.kv.get(key) !== undefined) {
+      return false;
+    }
+    this.ctx.storage.kv.put(key, now);
+    return true;
+  }
+
+  /** Forgets the webhook `messageId`, which failed to be taken, so Clerk's retry is taken. */
+  releaseWebhook(messageId: string): void {
+    this.ctx.storage.kv.delete(WEBHOOK_PREFIX + messageId);
   }
 
   /**
@@ -226,15 +397,17 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
     if (generation !== workspace.generation) {
       return { outcome: "old_generation" };
     }
+    const nextGeneration =
+      !workspace.personal && workspace.needsGeneration === true ? workspace.generation + 1 : null;
     const key = DRIVE_PREFIX + driveId;
     if (this.ctx.storage.kv.get(key) !== undefined) {
-      return { outcome: "added" };
+      return { outcome: "added", nextGeneration };
     }
     if (this.drives().length >= MAX_DRIVES_PER_WORKSPACE) {
       return { outcome: "full" };
     }
     this.ctx.storage.kv.put(key, true);
-    return { outcome: "added" };
+    return { outcome: "added", nextGeneration };
   }
 
   removeDrive(driveId: Hex): void {

@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentDriveListing, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError,
     CreatedAgent, DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive,
-    NewGeneration, WorkspaceRecord,
+    NewGeneration, NewWorkspaceGeneration, WorkspaceMember, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
 use slashfs_core::{Head, Storage};
@@ -102,7 +102,9 @@ impl SecretStore for MemorySecrets {
 /// Member of. Its Live Sync pushes every Head move to each connection on the Drive, as the
 /// Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent) reaches it as
 /// one of its Agents. Removing an Agent marks its Drives as needing a new Drive Key
-/// Generation, and Live Sync says so (ADR-0017).
+/// Generation, and Live Sync says so (ADR-0017). [`remove_in_clerk`](Self::remove_in_clerk)
+/// removes a Member as Clerk's webhook does: their Live Sync connections hear they were
+/// removed, and the Workspace and its Drives need a new generation.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -147,7 +149,12 @@ struct FakeWorkspace {
     workspace_id: String,
     personal: bool,
     name: Option<String>,
+    /// The generation of its Workspace Key.
     generation: u32,
+    /// Each earlier Workspace Key, under the one after it.
+    previous_keys: Vec<Vec<u8>>,
+    /// Whether a Member was removed since `generation` was made.
+    needs_generation: bool,
     /// Whether its Workspace Key is kept. A shared Workspace's Organization exists in Clerk
     /// before that.
     set_up: bool,
@@ -169,9 +176,29 @@ impl FakeWorkspace {
         self.members.iter().find(|m| m.user_id == user_id)
     }
 
-    /// The Workspace as `user_id` lists it, if they are a Member and it is set up.
-    fn record_for(&self, user_id: &str) -> Option<WorkspaceRecord> {
+    /// The Workspace as `user_id` lists it, if they are a Member and it is set up, with the
+    /// Members a new generation is to be sealed to, by their public keys in `accounts`,
+    /// while it needs one.
+    fn record_for(
+        &self,
+        user_id: &str,
+        accounts: &HashMap<String, FakeAccount>,
+    ) -> Option<WorkspaceRecord> {
         let member = self.member(user_id)?;
+        let members = if self.needs_generation {
+            self.members
+                .iter()
+                .filter(|m| m.key.is_some())
+                .filter_map(|m| {
+                    Some(WorkspaceMember {
+                        user_id: m.user_id.clone(),
+                        public_key: accounts.get(&m.user_id)?.public_key?,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.set_up.then(|| WorkspaceRecord {
             workspace_id: self.workspace_id.clone(),
             personal: self.personal,
@@ -179,6 +206,9 @@ impl FakeWorkspace {
             admin: member.admin,
             generation: self.generation,
             key: member.key.clone(),
+            previous_keys: self.previous_keys.clone(),
+            needs_generation: self.needs_generation,
+            members,
         })
     }
 }
@@ -204,6 +234,8 @@ struct FakeLiveSync {
 struct Listener {
     id: u64,
     drive_id: [u8; 32],
+    /// Who connected: a Clerk user ID, or `agent` for an Agent.
+    caller: String,
     tx: mpsc::Sender<Heard>,
 }
 
@@ -211,6 +243,18 @@ impl FakeLiveSync {
     /// Tells every connection on Drive `drive_id` that its Head moved.
     fn push(&self, drive_id: &[u8; 32], head: Head) {
         self.say(drive_id, Heard::Moved(head));
+    }
+
+    /// Tells each connection of `caller` on Drive `drive_id` that they were removed, and
+    /// closes it, as the Durable Object does.
+    fn remove(&self, drive_id: &[u8; 32], caller: &str) {
+        lock(&self.connections).retain(|listener| {
+            let theirs = listener.drive_id == *drive_id && listener.caller == caller;
+            if theirs {
+                let _ = listener.tx.send(Heard::Removed);
+            }
+            !theirs
+        });
     }
 
     /// Tells every connection on Drive `drive_id` `heard`.
@@ -300,6 +344,39 @@ impl FakeDirectory {
             admin: false,
             key: None,
         });
+    }
+
+    /// Takes `user_id` out of the shared Workspace `workspace_id`, as Clerk's dashboard can,
+    /// and does what the Coordinator does when Clerk's webhook says so: forgets the
+    /// Workspace Key sealed to them, tells their Live Sync connections they were removed,
+    /// and, if a key was sealed to them, marks the Workspace and its Drives as needing a new
+    /// generation, which Live Sync tells every other mount (ADR-0017).
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no such Workspace.
+    pub fn remove_in_clerk(&self, workspace_id: &str, user_id: &str) {
+        let needed = {
+            let mut workspaces = lock(&self.coordinator.workspaces);
+            let workspace = workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+                .expect("the Workspace exists");
+            let had_key = workspace.member(user_id).is_some_and(|m| m.key.is_some());
+            workspace.members.retain(|m| m.user_id != user_id);
+            workspace.needs_generation |= had_key;
+            workspace.needs_generation
+        };
+        let mut drives = lock(&self.coordinator.drives);
+        for drive in drives.iter_mut().filter(|d| d.workspace_id == workspace_id) {
+            self.coordinator.live.remove(&drive.drive_id, user_id);
+            if needed && !drive.needs_generation {
+                drive.needs_generation = true;
+                self.coordinator
+                    .live
+                    .say(&drive.drive_id, generation_heard(drive));
+            }
+        }
     }
 
     /// The Coordinator as the Agent whose API key is `api_key` reaches it. It refuses every
@@ -405,9 +482,10 @@ impl FakeDirectory {
     /// The account's Workspaces that are set up, as the Coordinator lists them to it.
     #[must_use]
     pub fn workspaces(&self) -> Vec<WorkspaceRecord> {
+        let accounts = lock(&self.coordinator.accounts);
         lock(&self.coordinator.workspaces)
             .iter()
-            .filter_map(|w| w.record_for(&self.user_id))
+            .filter_map(|w| w.record_for(&self.user_id, &accounts))
             .collect()
     }
 
@@ -496,6 +574,8 @@ impl DriveDirectory for FakeDirectory {
                 personal: true,
                 name: None,
                 generation: 1,
+                previous_keys: Vec::new(),
+                needs_generation: false,
                 set_up: true,
                 members: vec![FakeMember {
                     user_id: self.user_id.clone(),
@@ -520,21 +600,22 @@ impl DriveDirectory for FakeDirectory {
                 return Err(anyhow!("the Coordinator is unreachable"));
             }
         }
-        let generation = lock(&self.coordinator.workspaces)
+        let workspace = lock(&self.coordinator.workspaces)
             .iter()
             .find(|w| {
                 w.workspace_id == drive.workspace_id
                     && w.set_up
                     && w.member(&self.user_id).is_some()
             })
-            .map(|w| w.generation);
-        match generation {
+            .map(|w| (w.generation, w.needs_generation));
+        let needs_generation = match workspace {
             None => return Err(no_workspace(&drive.workspace_id)),
-            Some(g) if g != drive.generation => {
-                bail!("the Drive Key was wrapped for another Drive Key Generation")
+            Some((g, _)) if g != drive.generation => {
+                bail!("the Drive Key was wrapped for another Workspace Key")
             }
-            Some(_) => {}
-        }
+            // A removed Member still has the Workspace Key, so the Drive needs a new key too.
+            Some((_, needed)) => needed,
+        };
         let mut drives = lock(&self.coordinator.drives);
         if drives.iter().any(|d| d.drive_id == drive.drive_id) {
             return Err(CoordinatorError::DriveExists("taken".into()).into());
@@ -542,10 +623,11 @@ impl DriveDirectory for FakeDirectory {
         drives.push(DriveRecord {
             workspace_id: drive.workspace_id.clone(),
             drive_id: drive.drive_id,
-            generation: drive.generation,
+            generation: 1,
+            workspace_generation: drive.generation,
             wrapped_key: drive.wrapped_key.clone(),
             previous_keys: Vec::new(),
-            needs_generation: false,
+            needs_generation,
             agents: Vec::new(),
             head: None,
         });
@@ -649,6 +731,8 @@ impl DriveDirectory for FakeDirectory {
             personal: false,
             name: Some(name.to_string()),
             generation: 1,
+            previous_keys: Vec::new(),
+            needs_generation: false,
             set_up: false,
             members: vec![FakeMember {
                 user_id: self.user_id.clone(),
@@ -769,7 +853,17 @@ impl HeadDirectory for FakeDirectory {
     }
 
     fn add_generation(&self, drive_id: &[u8; 32], next: &NewGeneration) -> Result<()> {
-        self.drive(drive_id)?;
+        let workspace_id = self.drive(drive_id)?.workspace_id;
+        let newest = lock(&self.coordinator.workspaces)
+            .iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .is_some_and(|w| !w.needs_generation && w.generation == next.workspace_generation);
+        if !newest {
+            return Err(CoordinatorError::OldGeneration(
+                "it must be wrapped under the newest Workspace Key".into(),
+            )
+            .into());
+        }
         // The Drive's lock is held throughout, as the Durable Object runs one call at a time.
         let mut agents = lock(&self.coordinator.agents);
         let mut drives = lock(&self.coordinator.drives);
@@ -804,6 +898,7 @@ impl HeadDirectory for FakeDirectory {
             }
         }
         drive.generation = next.generation;
+        drive.workspace_generation = next.workspace_generation;
         drive.wrapped_key.clone_from(&next.wrapped_key);
         drive.previous_keys.push(next.previous_key.clone());
         drive.needs_generation = false;
@@ -813,7 +908,66 @@ impl HeadDirectory for FakeDirectory {
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
         self.drive(drive_id)?;
-        connect_live_sync(&self.coordinator.drives, &self.coordinator.live, drive_id)
+        connect_live_sync(
+            &self.coordinator.drives,
+            &self.coordinator.live,
+            drive_id,
+            &self.user_id,
+        )
+    }
+
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        Ok(crate::drives::needing_generation(
+            &self.drives(),
+            workspace_id,
+        ))
+    }
+
+    fn workspace(&self, workspace_id: &str) -> Result<WorkspaceRecord> {
+        self.workspaces()
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| no_workspace(workspace_id))
+    }
+
+    fn add_workspace_generation(
+        &self,
+        workspace_id: &str,
+        next: &NewWorkspaceGeneration,
+    ) -> Result<()> {
+        // The Workspace's lock is held throughout, as its Durable Object runs one call at a
+        // time.
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        let workspace = workspaces
+            .iter_mut()
+            .find(|w| {
+                w.workspace_id == workspace_id && !w.personal && w.member(&self.user_id).is_some()
+            })
+            .ok_or_else(|| no_workspace(workspace_id))?;
+        if !workspace.needs_generation || next.generation != workspace.generation + 1 {
+            return Err(CoordinatorError::OldGeneration("another app made it".into()).into());
+        }
+        let mut sealed: Vec<&str> = workspace
+            .members
+            .iter()
+            .filter(|m| m.key.is_some())
+            .map(|m| m.user_id.as_str())
+            .collect();
+        let mut sealed_to: Vec<&str> = next.members.iter().map(|m| m.user_id.as_str()).collect();
+        sealed.sort_unstable();
+        sealed_to.sort_unstable();
+        if sealed != sealed_to {
+            return Err(CoordinatorError::MembersChanged("the Members changed".into()).into());
+        }
+        for member in &mut workspace.members {
+            if let Some(key) = next.members.iter().find(|m| m.user_id == member.user_id) {
+                member.key = Some(key.sealed_key.clone());
+            }
+        }
+        workspace.generation = next.generation;
+        workspace.previous_keys.push(next.previous_key.clone());
+        workspace.needs_generation = false;
+        Ok(())
     }
 }
 
@@ -916,7 +1070,7 @@ impl HeadDirectory for FakeAgentDirectory {
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
         self.grant(drive_id)?;
-        connect_live_sync(&self.drives, &self.live, drive_id)
+        connect_live_sync(&self.drives, &self.live, drive_id, "agent")
     }
 }
 
@@ -951,11 +1105,13 @@ fn swap_head(
     Ok(())
 }
 
-/// Opens a Live Sync connection on Drive `drive_id`, which first hears the Head now.
+/// Opens a Live Sync connection on Drive `drive_id` for `caller`, which first hears the Head
+/// now.
 fn connect_live_sync(
     drives: &Arc<Mutex<Vec<DriveRecord>>>,
     live: &Arc<FakeLiveSync>,
     drive_id: &[u8; 32],
+    caller: &str,
 ) -> Result<Box<dyn LiveConnection>> {
     if live.cut.load(Ordering::SeqCst) {
         bail!("the Coordinator is unreachable");
@@ -972,6 +1128,7 @@ fn connect_live_sync(
     lock(&live.connections).push(Listener {
         id,
         drive_id: *drive_id,
+        caller: caller.to_string(),
         tx,
     });
     Ok(Box::new(FakeLive {

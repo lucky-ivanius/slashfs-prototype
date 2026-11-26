@@ -15,6 +15,9 @@
 //   - Organizations must be on (Configure > Organizations): shared Workspaces are Clerk
 //     Organizations (ADR-0016). "Allow user-created organizations" decides whether accounts
 //     may make one: on for the dev instance, off for the alpha (#14).
+//   - A webhook endpoint (Configure > Webhooks) at `<Worker URL>/v1/webhooks/clerk`, sending
+//     `organizationMembership.deleted`, so a Member removed in Clerk loses access at once
+//     (ADR-0017). Its signing secret is CLERK_WEBHOOK_SIGNING_SECRET, a secret.
 // Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
@@ -37,7 +40,8 @@
   "secrets": {
     // SPONSOR_PRIVATE_KEY: the sponsor wallet that pays for every 0G transaction.
     // CLERK_SECRET_KEY: lets the Coordinator fetch the Clerk instance's token-signing keys.
-    "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY"],
+    // CLERK_WEBHOOK_SIGNING_SECRET: checks the webhooks Clerk sends (`whsec_…`).
+    "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY", "CLERK_WEBHOOK_SIGNING_SECRET"],
   },
   "durable_objects": {
     "bindings": [
@@ -85,7 +89,7 @@
         "CLERK_OAUTH_CLIENT_ID": "REPLACE_ME",
       },
       "secrets": {
-        "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY"],
+        "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY", "CLERK_WEBHOOK_SIGNING_SECRET"],
       },
       "durable_objects": {
         "bindings": [

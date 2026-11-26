@@ -37,8 +37,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentRecord, CoordinatorClient, CoordinatorError, CreatedAgent, DriveAccess,
-    DriveRecord, FoundAccount, LiveSync, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
+    DriveRecord, FoundAccount, LiveSync, NewAgent, NewDrive, NewGeneration, NewWorkspaceGeneration,
+    WorkspaceRecord,
 };
+use slashfs_core::crypto::member::WorkspaceKeys;
 use slashfs_core::crypto::{DriveKeys, KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
 use slashfs_core::{Drive, Head, HeadStore};
@@ -110,6 +112,30 @@ pub trait HeadDirectory: Send + Sync {
     /// Opens Live Sync for a Drive: a connection on which its Durable Object says what the
     /// Head is now, then each Head move, in the order the Head moved (SPEC §5.6).
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>>;
+    /// The Workspace `workspace_id` as the Coordinator keeps it for the caller, with its
+    /// newest Workspace Key sealed to them. Fails for an Agent, which has no Workspace Key.
+    fn workspace(&self, workspace_id: &str) -> Result<WorkspaceRecord> {
+        let _ = workspace_id;
+        bail!("an Agent has no Workspace Key")
+    }
+    /// Keeps the next generation of a shared Workspace's Workspace Key (ADR-0017). Fails
+    /// with [`CoordinatorError::OldGeneration`] if another app made it first or the
+    /// Workspace needs none, with [`CoordinatorError::MembersChanged`] if it isn't sealed to
+    /// exactly the Workspace's Members, and always for an Agent.
+    fn add_workspace_generation(
+        &self,
+        workspace_id: &str,
+        generation: &NewWorkspaceGeneration,
+    ) -> Result<()> {
+        let _ = (workspace_id, generation);
+        bail!("an Agent can't make a Workspace Key")
+    }
+    /// The IDs of the Drives of `workspace_id` the caller reaches that need a new Drive Key
+    /// Generation. None for an Agent, which can't make one.
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        let _ = workspace_id;
+        Ok(Vec::new())
+    }
 }
 
 /// The Coordinator's record of the user's account, Workspaces, Drives and Agents (SPEC
@@ -359,6 +385,49 @@ impl HeadDirectory for CoordinatorDirectory {
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
         coordinator_live_sync(&self.client, drive_id)
     }
+
+    fn workspace(&self, workspace_id: &str) -> Result<WorkspaceRecord> {
+        self.runtime
+            .block_on(self.client.list_workspaces())?
+            .workspaces
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| {
+                CoordinatorError::WorkspaceNotFound(format!(
+                    "you have no Workspace with ID {workspace_id}"
+                ))
+                .into()
+            })
+    }
+
+    fn add_workspace_generation(
+        &self,
+        workspace_id: &str,
+        generation: &NewWorkspaceGeneration,
+    ) -> Result<()> {
+        self.runtime.block_on(
+            self.client
+                .add_workspace_generation(workspace_id, generation),
+        )?;
+        Ok(())
+    }
+
+    fn drives_needing_generation(&self, workspace_id: &str) -> Result<Vec<[u8; 32]>> {
+        Ok(needing_generation(
+            &self.runtime.block_on(self.client.list_drives())?.drives,
+            workspace_id,
+        ))
+    }
+}
+
+/// The IDs of the Drives among `drives` of `workspace_id` that need a new Drive Key
+/// Generation.
+pub(crate) fn needing_generation(drives: &[DriveRecord], workspace_id: &str) -> Vec<[u8; 32]> {
+    drives
+        .iter()
+        .filter(|d| d.workspace_id == workspace_id && d.needs_generation)
+        .map(|d| d.drive_id)
+        .collect()
 }
 
 /// A Drive's Head through `client`, a person's or an Agent's.
@@ -614,7 +683,7 @@ pub fn check_name(name: &str) -> Result<()> {
     }
 }
 
-/// The Drive Key Generation a new Workspace starts at.
+/// The generation a new Workspace's Workspace Key, and a new Drive's Drive Key, start at.
 pub(crate) const FIRST_GENERATION: u32 = 1;
 
 /// A Workspace whose Workspace Key this Mac has opened.
@@ -623,17 +692,31 @@ pub(crate) struct OpenWorkspace {
     pub(crate) name: Option<String>,
     pub(crate) personal: bool,
     pub(crate) admin: bool,
+    /// The generation of its newest Workspace Key, from 1.
     pub(crate) generation: u32,
-    pub(crate) key: Arc<WorkspaceKey>,
+    /// Every generation of its Workspace Key, which the newest opens (ADR-0017).
+    pub(crate) keys: WorkspaceKeys,
 }
 
 impl OpenWorkspace {
-    /// What the Workspace's keys are bound to, at `generation`.
+    /// What the Workspace's Drive Keys are bound to, at Drive Key Generation `generation`.
     fn at(&self, generation: u32) -> KeyBinding<'_> {
         KeyBinding {
             workspace_id: &self.id,
             generation,
         }
+    }
+
+    /// The Workspace's newest Workspace Key.
+    pub(crate) fn key(&self) -> &WorkspaceKey {
+        self.keys.newest()
+    }
+
+    /// What opens the keys of the Workspace's Drives on this Mac. `master` fetches a shared
+    /// Workspace's newer Workspace Keys.
+    fn opener(&self, master: &Arc<MasterKey>) -> KeyOpener {
+        let master = (!self.personal).then(|| Arc::clone(master));
+        KeyOpener::member(&self.id, self.keys.clone(), master)
     }
 
     /// The Workspace as a front end shows it.
@@ -651,6 +734,8 @@ impl OpenWorkspace {
 pub(crate) struct Unlocked {
     /// The account's Clerk user ID.
     pub(crate) user_id: String,
+    /// The account's Master Key, which opens a shared Workspace's newer Workspace Keys.
+    master: Arc<MasterKey>,
     /// The personal Workspace, if it is set up and `master` opens its Workspace Key.
     pub(crate) personal: Option<OpenWorkspace>,
     /// The shared Workspaces whose Workspace Key, sealed to the account, `master` opens.
@@ -661,29 +746,37 @@ pub(crate) struct Unlocked {
 
 impl Unlocked {
     pub(crate) fn new(master: &MasterKey, listing: Listing) -> Self {
+        let master = Arc::new(MasterKey::from_bytes(master.to_bytes()));
         let mut personal = None;
         let mut shared = Vec::new();
         for w in &listing.workspaces {
             let Some(key) = &w.key else { continue };
             // The personal Workspace's key is wrapped under the Master Key, and a shared
             // one's is sealed to the account's key pair, which the Master Key gives. Each
-            // opens only for its own Workspace ID, so the Coordinator can't swap them.
+            // opens only for its own Workspace ID, so the Coordinator can't swap them. A
+            // shared one's newest opens its earlier ones.
             let opened = if w.personal {
                 if w.workspace_id != listing.user_id {
                     continue;
                 }
-                master.unwrap_workspace_key(&w.workspace_id, key)
+                master
+                    .unwrap_workspace_key(&w.workspace_id, key)
+                    .map(WorkspaceKeys::first)
             } else {
-                master.open_workspace_key(&w.workspace_id, w.generation, key)
+                master
+                    .open_workspace_key(&w.workspace_id, w.generation, key)
+                    .and_then(|newest| {
+                        WorkspaceKeys::open(&w.workspace_id, w.generation, newest, &w.previous_keys)
+                    })
             };
-            let Ok(key) = opened else { continue };
+            let Ok(keys) = opened else { continue };
             let open = OpenWorkspace {
                 id: w.workspace_id.clone(),
                 name: w.name.clone(),
                 personal: w.personal,
                 admin: w.admin,
                 generation: w.generation,
-                key: Arc::new(key),
+                keys,
             };
             if w.personal {
                 personal = Some(open);
@@ -710,7 +803,7 @@ impl Unlocked {
                 .chain(&shared)
                 .find(|w| w.id == record.workspace_id)
                 .and_then(|w| {
-                    let opener = KeyOpener::member(&w.id, Arc::clone(&w.key));
+                    let opener = w.opener(&master);
                     let opened = opener
                         .open(&record.drive_id, &SealedKeys::from(record))
                         .ok()?;
@@ -736,6 +829,7 @@ impl Unlocked {
         }
         Self {
             user_id: listing.user_id.clone(),
+            master,
             personal,
             shared,
             drives,
@@ -805,9 +899,9 @@ fn set_up_account(
         personal: true,
         admin: true,
         generation: FIRST_GENERATION,
-        key: Arc::new(WorkspaceKey::generate()),
+        keys: WorkspaceKeys::first(WorkspaceKey::generate()),
     };
-    let wrapped = master.wrap_workspace_key(&workspace.id, &workspace.key)?;
+    let wrapped = master.wrap_workspace_key(&workspace.id, workspace.key())?;
     directory
         .create_personal_workspace(&wrapped)
         .context("setting up your personal Workspace")?;
@@ -906,9 +1000,11 @@ fn make_drive(
     if unlocked.drives.iter().any(|d| d.name == name) {
         return Err(DriveError::NameTaken(name.to_string()).into());
     }
+    // A new Drive starts at the first Drive Key Generation, wrapped under the Workspace's
+    // newest Workspace Key, whose generation it names.
     let drive = Drive::generate();
-    let wrapped = workspace.key.wrap_drive_key(
-        &workspace.at(workspace.generation),
+    let wrapped = workspace.key().wrap_drive_key(
+        &workspace.at(FIRST_GENERATION),
         &drive.id,
         drive.keys.newest(),
         name,
@@ -926,9 +1022,9 @@ fn make_drive(
         drive,
         head: None,
         workspace_id: workspace.id.clone(),
-        generation: workspace.generation,
+        generation: FIRST_GENERATION,
         access: DriveAccess::ReadWrite,
-        opener: KeyOpener::member(&workspace.id, Arc::clone(&workspace.key)),
+        opener: workspace.opener(&unlocked.master),
         account_id: unlocked.user_id.clone(),
     })
 }

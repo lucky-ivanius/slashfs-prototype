@@ -36,6 +36,10 @@ pub struct DriveStatus {
     /// change to it fails with `EROFS`.
     #[serde(default)]
     pub read_only: bool,
+    /// Whether the Member or Agent mounting it was removed from its Workspace, so it was
+    /// unmounted and gave up what was Pending (ADR-0017).
+    #[serde(default)]
+    pub removed: bool,
     /// The Pending bytes of file content: what is not yet uploaded.
     pub pending_bytes: u64,
     /// Whether anything at all is Pending, file content or not.

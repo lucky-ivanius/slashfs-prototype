@@ -126,6 +126,8 @@ describe("making a shared Workspace", () => {
       admin: true,
       generation: 1,
       sealedKey: sealedKey(1),
+      previousKeys: [],
+      needsGeneration: false,
     };
     expect(setUp.status).toBe(201);
     expect(await setUp.json()).toEqual(workspace);
@@ -238,6 +240,8 @@ describe("adding a Member", () => {
           admin: false,
           generation: 1,
           sealedKey: sealedKey(2),
+          previousKeys: [],
+          needsGeneration: false,
         },
       ],
     });

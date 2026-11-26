@@ -232,6 +232,11 @@ fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 's
             );
         }
         MountEvent::AllCommitted => eprintln!("slashfs: everything saved is Committed."),
+        MountEvent::Removed { mountpoint } => eprintln!(
+            "slashfs: you were removed from the Workspace of Drive {name:?}, so it was \
+             unmounted from {} and its keys forgotten. Changes not yet Committed are lost.",
+            mountpoint.display()
+        ),
     }
 }
 

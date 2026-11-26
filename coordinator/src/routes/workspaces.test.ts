@@ -134,6 +134,8 @@ describe("the personal Workspace", () => {
       admin: true,
       generation: 1,
       wrappedKey: wrappedWorkspaceKey(1),
+      previousKeys: [],
+      needsGeneration: false,
     };
     expect(created.status).toBe(201);
     expect(await created.json()).toEqual(workspace);
@@ -199,6 +201,7 @@ describe("Drives in a Workspace", () => {
       workspaceId,
       driveId: id(1),
       generation: 1,
+      workspaceGeneration: 1,
       wrappedKey: wrappedKey(1),
       previousKeys: [],
       needsGeneration: false,

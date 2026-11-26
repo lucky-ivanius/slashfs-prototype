@@ -173,6 +173,9 @@ pub enum MountState {
         /// Why, in English, for diagnosis.
         detail: String,
     },
+    /// Over, because the account was removed from the Drive's Workspace: the Drive was
+    /// unmounted, what wasn't uploaded is lost, and the Mac forgot its keys (ADR-0017).
+    Removed,
 }
 
 /// One mount of a Drive.
@@ -196,6 +199,7 @@ pub struct MountReport {
 impl From<mount::MountReport> for MountReport {
     fn from(report: mount::MountReport) -> Self {
         let state = match (report.phase, report.failure) {
+            (MountPhase::Done, _) if report.status.removed => MountState::Removed,
             (MountPhase::Starting, _) => MountState::Mounting,
             (MountPhase::Serving, _) => MountState::Mounted,
             (MountPhase::Quitting, _) => MountState::Unmounting,

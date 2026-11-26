@@ -166,7 +166,7 @@ pub fn add_member(
         &account.public_key,
         workspace_id,
         workspace.generation,
-        &workspace.key,
+        workspace.key(),
     )
     .context("sealing the Workspace Key")?;
     directory

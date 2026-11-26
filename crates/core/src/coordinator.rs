@@ -114,6 +114,9 @@ pub struct DriveRecord {
     pub drive_id: [u8; 32],
     /// The Drive Key Generation `wrapped_key` holds, from 1.
     pub generation: u32,
+    /// The generation of the Workspace Key `wrapped_key` is wrapped under, from 1. Only a
+    /// shared Workspace has more than one (ADR-0017).
+    pub workspace_generation: u32,
     /// The Drive Key, with the Drive's name, wrapped under the Workspace Key, as a Member's
     /// Mac sealed it.
     pub wrapped_key: Vec<u8>,
@@ -143,6 +146,9 @@ pub struct DriveAgent {
 pub struct NewGeneration {
     /// The new generation: the Drive's current one plus 1.
     pub generation: u32,
+    /// The generation of the Workspace Key `wrapped_key` is wrapped under: the Workspace's
+    /// newest.
+    pub workspace_generation: u32,
     /// The new Drive Key, with the Drive's name, wrapped under the Workspace Key for it.
     pub wrapped_key: Vec<u8>,
     /// The Drive's previous Drive Key, encrypted under the new one.
@@ -167,7 +173,8 @@ pub struct NewDrive {
     pub workspace_id: String,
     /// The new Drive's ID.
     pub drive_id: [u8; 32],
-    /// The Workspace's current Drive Key Generation, which `wrapped_key` was wrapped for.
+    /// The Workspace Key's current generation, which `wrapped_key` was wrapped under. The
+    /// Drive starts at the first Drive Key Generation.
     pub generation: u32,
     /// The Drive Key, with the Drive's name, wrapped under the Workspace Key.
     pub wrapped_key: Vec<u8>,
@@ -196,12 +203,50 @@ pub struct WorkspaceRecord {
     /// Whether the user is one of its Admins, who add its Members and Agents. The user is
     /// the Admin of their personal Workspace.
     pub admin: bool,
-    /// The current Drive Key Generation, from 1.
+    /// The current generation of the Workspace Key, from 1.
     pub generation: u32,
     /// The Workspace Key as this account opens it: wrapped under the Master Key in the
     /// personal Workspace, sealed to the account's public key in a shared one. `None` in a
     /// shared Workspace until an Admin seals the current generation to the account.
     pub key: Option<Vec<u8>>,
+    /// Each earlier Workspace Key, encrypted under the Workspace Key of the generation after
+    /// it, oldest first (ADR-0017). Empty at the first generation.
+    pub previous_keys: Vec<Vec<u8>>,
+    /// Whether a Member was removed since `generation` was made, so a Member's app should
+    /// make the next one.
+    pub needs_generation: bool,
+    /// The Members the next generation must be sealed to, while `needs_generation`.
+    pub members: Vec<WorkspaceMember>,
+}
+
+/// A Member of a shared Workspace, which a new Workspace Key is sealed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMember {
+    /// The Member's Clerk user ID.
+    pub user_id: String,
+    /// The X25519 public key of their account.
+    pub public_key: [u8; 32],
+}
+
+/// A new generation of a shared Workspace's Workspace Key, as a Member's app makes it once a
+/// Member was removed (ADR-0017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorkspaceGeneration {
+    /// The new generation: the Workspace's current one plus 1.
+    pub generation: u32,
+    /// The Workspace's previous Workspace Key, encrypted under the new one.
+    pub previous_key: Vec<u8>,
+    /// The new Workspace Key sealed to each remaining Member, with HPKE.
+    pub members: Vec<SealedForMember>,
+}
+
+/// A new Workspace Key sealed to one Member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedForMember {
+    /// The Member's Clerk user ID.
+    pub user_id: String,
+    /// The Workspace Key sealed to their account's public key.
+    pub sealed_key: Vec<u8>,
 }
 
 /// The signed-in user's Workspaces that are set up, as the Coordinator lists them.
@@ -298,6 +343,11 @@ pub enum CoordinatorError {
     /// or removed since the Drive was read.
     #[error("{0}")]
     AgentsChanged(String),
+
+    /// A new Workspace Key was not sealed to exactly the Workspace's Members: one was added
+    /// or removed since the Workspace was read.
+    #[error("{0}")]
+    MembersChanged(String),
 
     /// The Workspace has no Agent with this ID.
     #[error("{0}")]
@@ -636,6 +686,7 @@ impl CoordinatorClient {
     ) -> Result<DriveRecord, CoordinatorError> {
         let body = NewGenerationBody {
             generation: generation.generation,
+            workspace_generation: generation.workspace_generation,
             wrapped_key: hex_bytes(&generation.wrapped_key),
             previous_key: hex_bytes(&generation.previous_key),
             agents: generation
@@ -729,6 +780,7 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "read_only" => CoordinatorError::ReadOnly(refusal.message),
         "old_generation" => CoordinatorError::OldGeneration(refusal.message),
         "agents_changed" => CoordinatorError::AgentsChanged(refusal.message),
+        "members_changed" => CoordinatorError::MembersChanged(refusal.message),
         "agent_not_found" => CoordinatorError::AgentNotFound(refusal.message),
         "workspace_not_found" => CoordinatorError::WorkspaceNotFound(refusal.message),
         "not_admin" => CoordinatorError::NotAdmin(refusal.message),
@@ -856,10 +908,27 @@ struct WorkspaceBody {
     wrapped_key: Option<String>,
     #[serde(default)]
     sealed_key: Option<String>,
+    #[serde(default)]
+    previous_keys: Vec<String>,
+    #[serde(default)]
+    needs_generation: bool,
+    #[serde(default)]
+    members: Vec<MemberBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberBody {
+    user_id: String,
+    public_key: String,
 }
 
 fn default_admin() -> bool {
     true
+}
+
+fn first_generation() -> u32 {
+    1
 }
 
 impl WorkspaceBody {
@@ -879,6 +948,18 @@ impl WorkspaceBody {
             admin: self.admin,
             generation: self.generation,
             key,
+            previous_keys: parse_previous_keys(&self.previous_keys)?,
+            needs_generation: self.needs_generation,
+            members: self
+                .members
+                .into_iter()
+                .map(|m| {
+                    Ok(WorkspaceMember {
+                        public_key: fixed(&m.public_key, "a public key")?,
+                        user_id: m.user_id,
+                    })
+                })
+                .collect::<Result<_, CoordinatorError>>()?,
         })
     }
 }
@@ -896,6 +977,10 @@ struct DriveBody {
     workspace_id: String,
     drive_id: String,
     generation: u32,
+    /// A Coordinator made before Members could be removed sends none: every Drive Key was
+    /// wrapped under the Workspace's first Workspace Key.
+    #[serde(default = "first_generation")]
+    workspace_generation: u32,
     wrapped_key: String,
     #[serde(default)]
     previous_keys: Vec<String>,
@@ -922,6 +1007,7 @@ impl DriveBody {
             workspace_id: self.workspace_id,
             drive_id,
             generation: self.generation,
+            workspace_generation: self.workspace_generation,
             wrapped_key: from_hex(&self.wrapped_key)?,
             previous_keys: parse_previous_keys(&self.previous_keys)?,
             needs_generation: self.needs_generation,
@@ -956,6 +1042,7 @@ fn fixed<const N: usize>(text: &str, what: &str) -> Result<[u8; N], CoordinatorE
 #[serde(rename_all = "camelCase")]
 struct NewGenerationBody {
     generation: u32,
+    workspace_generation: u32,
     wrapped_key: String,
     previous_key: String,
     agents: Vec<SealedForAgentBody>,
@@ -1246,7 +1333,7 @@ mod tests {
                     { "workspaceId": "user_alice", "driveId": format!("0xab{}01", "00".repeat(30)),
                       "generation": 1, "wrappedKey": "0xaabb", "head": null },
                     { "workspaceId": "org_team", "driveId": format!("0x{}", "cd".repeat(32)),
-                      "generation": 3, "wrappedKey": "0x01",
+                      "generation": 3, "workspaceGeneration": 2, "wrappedKey": "0x01",
                       "previousKeys": ["0x02", "0x0304"], "needsGeneration": true,
                       "agents": [{ "agentId": format!("0x{}", "11".repeat(16)),
                                    "publicKey": format!("0x{}", "22".repeat(32)) }],
@@ -1268,6 +1355,7 @@ mod tests {
                     workspace_id: "user_alice".to_string(),
                     drive_id: drive(),
                     generation: 1,
+                    workspace_generation: 1,
                     wrapped_key: vec![0xaa, 0xbb],
                     previous_keys: Vec::new(),
                     needs_generation: false,
@@ -1278,6 +1366,7 @@ mod tests {
                     workspace_id: "org_team".to_string(),
                     drive_id: [0xcd; 32],
                     generation: 3,
+                    workspace_generation: 2,
                     wrapped_key: vec![1],
                     previous_keys: vec![vec![2], vec![3, 4]],
                     needs_generation: true,
@@ -1320,6 +1409,9 @@ mod tests {
                 admin: true,
                 generation: 1,
                 key: Some(vec![0xaa, 0xbb]),
+                previous_keys: Vec::new(),
+                needs_generation: false,
+                members: Vec::new(),
             }]
         );
         assert!(!listed.can_create_workspaces);
@@ -1628,7 +1720,8 @@ mod tests {
             .mock("POST", format!("/v1/drives/{id}/generations").as_str())
             .match_header("authorization", format!("Bearer {TOKEN}").as_str())
             .match_body(Matcher::Json(json!({
-                "generation": 2, "wrappedKey": "0x0102", "previousKey": "0x03",
+                "generation": 2, "workspaceGeneration": 3, "wrappedKey": "0x0102",
+                "previousKey": "0x03",
                 "agents": [{ "agentId": format!("0x{}", "11".repeat(16)), "sealedKey": "0x04" }],
             })))
             .with_body(
@@ -1646,6 +1739,7 @@ mod tests {
                 &drive(),
                 &NewGeneration {
                     generation: 2,
+                    workspace_generation: 3,
                     wrapped_key: vec![1, 2],
                     previous_key: vec![3],
                     agents: vec![SealedForAgent {
@@ -1680,6 +1774,7 @@ mod tests {
         let client = CoordinatorClient::new(&coordinator.url(), TOKEN.to_string());
         let made = NewGeneration {
             generation: 2,
+            workspace_generation: 1,
             wrapped_key: vec![1],
             previous_key: vec![2],
             agents: Vec::new(),

@@ -88,6 +88,7 @@ mod tests {
             drive: "Drive".to_string(),
             state: MountState::Mounted,
             read_only: false,
+            removed: false,
             pending_bytes: 3 * 1024 * 1024 / 2,
             pending: true,
             committing: true,

@@ -15,7 +15,10 @@
 //!    reconnects and reads the Head again when the connection drops. When someone loses
 //!    access to the Drive, a Member's mount makes its next Drive Key Generation, and every
 //!    mount takes the newest keys for its Commits from then on (ADR-0017). A read-only Agent's
-//!    Drive ([`NamedDrive::access`]) is mounted read-only: every change fails with `EROFS`;
+//!    Drive ([`NamedDrive::access`]) is mounted read-only: every change fails with `EROFS`.
+//!    When the Coordinator says the Member or Agent was removed from the Drive's Workspace,
+//!    the mount force-unmounts the Drive, gives up what it had Pending, which can no longer
+//!    be Committed, and ends with [`Removed`], forgetting the Drive's keys;
 //! 4. once the Drive is unmounted, by [`MountControl::unmount`] or by the user, Commits
 //!    everything still Pending and waits for it, unless the user discards it
 //!    ([`MountControl::discard`]) or a deadline passes ([`MountControl::quit_by`]). With a
@@ -199,6 +202,12 @@ pub enum MountEvent {
     },
     /// Everything that was Pending when the Drive was unmounted is Committed.
     AllCommitted,
+    /// The Member or Agent mounting the Drive was removed from its Workspace, so the Drive
+    /// was unmounted from `mountpoint`, and whatever was Pending is given up (ADR-0017).
+    Removed {
+        /// Where it was mounted.
+        mountpoint: PathBuf,
+    },
 }
 
 /// Where a mount is in its life.
@@ -218,6 +227,15 @@ pub enum MountPhase {
 #[derive(Debug, thiserror::Error)]
 #[error("Drive {drive:?} is already mounted on this device")]
 pub struct AlreadyMounted {
+    /// The Drive's name.
+    pub drive: String,
+}
+
+/// The Member or Agent mounting the Drive was removed from its Workspace, so the Drive was
+/// unmounted, and its keys forgotten (ADR-0017).
+#[derive(Debug, thiserror::Error)]
+#[error("you were removed from the Workspace of Drive {drive:?}, so it was unmounted")]
+pub struct Removed {
     /// The Drive's name.
     pub drive: String,
 }
@@ -311,6 +329,8 @@ struct Control {
     cancelled: bool,
     discard: bool,
     deadline: Option<Instant>,
+    /// Whether the Coordinator said the caller was removed from the Drive's Workspace.
+    removed: bool,
 }
 
 /// What a mount's thread and its handles share.
@@ -354,6 +374,7 @@ impl Shared {
             drive: self.drive.clone(),
             state,
             read_only: self.read_only,
+            removed: control.removed,
             pending_bytes: view.as_ref().map_or(0, |s| s.pending_bytes),
             pending: view.as_ref().is_some_and(|s| s.pending),
             committing: view.as_ref().is_some_and(|s| s.committing),
@@ -510,6 +531,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
             cancelled: false,
             discard: false,
             deadline: None,
+            removed: false,
         }),
         changed: Condvar::new(),
         view: OnceLock::new(),
@@ -592,6 +614,10 @@ impl<A: MountAdapter> Mount<'_, A> {
             self.drive.opener.clone(),
             self.drive.drive.id,
             &env.timings,
+            {
+                let shared = Arc::clone(self.shared);
+                move || shared.update(|c| c.removed = true)
+            },
         )?;
         let committer = Committer::start(
             Arc::clone(&view),
@@ -688,9 +714,13 @@ impl<A: MountAdapter> Mount<'_, A> {
         Ok((status_server, served))
     }
 
-    /// Waits until the Drive is unmounted, or its server stops.
+    /// Waits until the Drive is unmounted, or its server stops, or the caller is removed from
+    /// its Workspace, which unmounts it.
     fn watch(&self, served: &mut A::Served, mountpoint: &Path) -> Result<()> {
         loop {
+            if self.shared.control().removed {
+                return Err(self.removed(mountpoint));
+            }
             match served.check()? {
                 Serving::Mounted => self.shared.wait(self.env.timings.mount_poll),
                 Serving::Unmounted => return Ok(()),
@@ -703,6 +733,25 @@ impl<A: MountAdapter> Mount<'_, A> {
                 }
             }
         }
+    }
+
+    /// Force-unmounts the Drive of a caller removed from its Workspace, and gives up what is
+    /// Pending: the Coordinator refuses its Commits.
+    fn removed(&self, mountpoint: &Path) -> anyhow::Error {
+        if let Err(error) = (self.shared.unmount)(mountpoint, true) {
+            tracing::warn!(
+                error = %error,
+                "could not unmount a Drive the user was removed from"
+            );
+        }
+        self.shared.update(|c| c.discard = true);
+        (self.events)(MountEvent::Removed {
+            mountpoint: mountpoint.to_path_buf(),
+        });
+        Removed {
+            drive: self.drive.name.clone(),
+        }
+        .into()
     }
 
     /// Commits everything still Pending, and waits for it (SPEC §5.5: unmount and quit wait

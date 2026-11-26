@@ -19,11 +19,18 @@
  *   "userId": "user_…", "publicKey": "0x…" }`, for an Admin to seal the Workspace Key to.
  * - `PUT /v1/workspaces/:workspaceId/members/:userId`: adds that account as a Member, for
  *   an Admin, with the Workspace Key sealed to it. 204.
+ * - `POST /v1/workspaces/:workspaceId/generations`: keeps the next generation of a shared
+ *   Workspace's Workspace Key, for any of its Members, once a Member was removed
+ *   (ADR-0017). Answers with the Workspace. 409 `old_generation` if another app made it
+ *   first, 409 `members_changed` if it isn't sealed to exactly the Workspace's Members.
  *
  * A personal Workspace is `{ "workspaceId": "user_…", "personal": true, "name": null,
  * "admin": true, "generation": 1, "wrappedKey": "0x…" }`. A shared one is `{ "workspaceId":
  * "org_…", "personal": false, "name": "Acme", "admin": false, "generation": 1, "sealedKey":
  * "0x…" }`, whose `sealedKey` is null until an Admin seals the Workspace Key to the caller.
+ * Both also have `previousKeys`, each earlier Workspace Key encrypted under the one after it,
+ * and `needsGeneration`. While that is true, a shared one lists `members`, the `userId` and
+ * `publicKey` of each Member the next Workspace Key is to be sealed to.
  * Who is a Member, and who is an Admin, comes from Clerk (ADR-0016). A Member who isn't an
  * Admin is refused with 403 `not_admin` where only Admins may act.
  *
@@ -54,6 +61,7 @@ import {
   parseCreatePersonalWorkspace,
   parseCreateSharedWorkspace,
   parseFindAccount,
+  parseNewWorkspaceGeneration,
   parseSetUpSharedWorkspace,
   parseUserId,
   parseWorkspaceId,
@@ -62,6 +70,7 @@ import { requireSignIn } from "../middleware/auth.ts";
 import { createAgent, listAgents, removeAgent } from "../services/agents.ts";
 import {
   addMember,
+  addWorkspaceGeneration,
   createPersonalWorkspace,
   createSharedWorkspace,
   findAccount,
@@ -108,6 +117,11 @@ export const workspaces = new Hono<AppEnv>()
     const request = parseAddMember(await readJson(c.req));
     await addMember(c.env, c.var.userId, workspaceId, { memberId, ...request });
     return c.body(null, 204);
+  })
+  .post("/v1/workspaces/:workspaceId/generations", async (c) => {
+    const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
+    const next = parseNewWorkspaceGeneration(await readJson(c.req));
+    return c.json(await addWorkspaceGeneration(c.env, c.var.userId, workspaceId, next));
   })
   .get("/v1/workspaces/:workspaceId/agents", async (c) => {
     const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));

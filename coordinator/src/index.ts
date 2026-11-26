@@ -17,11 +17,15 @@
  *   that have opened their Drives, and whether they copied their Recovery Key.
  * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, makes
  *   shared ones, which are Clerk Organizations, and lets a Workspace's Admins add its
- *   Members and make, list and remove its Agents.
+ *   Members and make, list and remove its Agents. Once a Member is removed, a remaining
+ *   Member's app stores the Workspace Key's next generation there.
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
  *
- * Every route but `/health` needs a Clerk sign-in token. The Drive and Commit routes also
+ * - `POST /v1/webhooks/clerk`: Clerk's webhooks, signed with the endpoint's signing secret.
+ *   A Member removed in Clerk loses access at once (ADR-0017).
+ *
+ * Every route but `/health` and the webhooks needs a Clerk sign-in token. The Drive and Commit routes also
  * take an Agent's Clerk API key (ADR-0018).
  *
  * Errors are JSON: `{ "error": "<code>", "message": "<sentence>", ...details }`.
@@ -35,6 +39,7 @@ import { account } from "./routes/account.ts";
 import { commits } from "./routes/commits.ts";
 import { drives } from "./routes/drives.ts";
 import { health } from "./routes/health.ts";
+import { webhooks } from "./routes/webhooks.ts";
 import { workspaces } from "./routes/workspaces.ts";
 import type { AppEnv } from "./types.ts";
 
@@ -55,6 +60,7 @@ app.route("/", commits);
 app.route("/", account);
 app.route("/", workspaces);
 app.route("/", drives);
+app.route("/", webhooks);
 
 app.onError((error, c) => {
   if (error instanceof CoordinatorError) {
