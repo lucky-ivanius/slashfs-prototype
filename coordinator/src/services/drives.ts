@@ -7,13 +7,21 @@
  * An Agent reaches only the Drives it was made for, sees each with its Drive Key sealed to it,
  * and moves the Head only if it is read-write (ADR-0018).
  *
+ * Once someone loses access to a Drive, a Member's app makes its next Drive Key Generation
+ * with {@link addGeneration}, and Head moves sealed with an older one are refused (ADR-0017).
+ *
  * A Drive in a Workspace the caller can't reach answers exactly like a Drive that doesn't
  * exist, so nobody learns anything about Drives that aren't theirs.
  */
 
 import type { Hex } from "viem";
 
-import type { AgentDriveRecord, DriveRecord, Mover } from "../durable-objects/drive-state.ts";
+import type {
+  AgentDriveRecord,
+  DriveRecord,
+  Mover,
+  NewGeneration,
+} from "../durable-objects/drive-state.ts";
 import { LIVE_CALLER_HEADER, agentTag } from "../durable-objects/drive-state.ts";
 import { MAX_DRIVES_PER_WORKSPACE } from "../durable-objects/workspace-state.ts";
 import type { CreateDriveRequest, Head, MoveHeadRequest } from "../lib/drive-request.ts";
@@ -136,8 +144,9 @@ export async function getDrive(
  * one whose swap loses merges and tries again (ADR-0014).
  *
  * @throws {CoordinatorError} 404 if the caller reaches no such Drive; 403 `read_only` if the
- *   caller is a read-only Agent; 409 `head_moved`, with the current Head, if the Head is no
- *   longer the one the request expected.
+ *   caller is a read-only Agent; 409 `old_generation` if the Commit was sealed with another
+ *   Drive Key Generation than the Drive's; 409 `head_moved`, with the current Head, if the
+ *   Head is no longer the one the request expected.
  */
 export async function moveHead(
   env: CloudflareBindings,
@@ -164,6 +173,58 @@ export async function moveHead(
       throw driveNotFound(driveId);
     case "read_only":
       throw readOnly();
+    case "old_generation":
+      throw new CoordinatorError(
+        409,
+        "old_generation",
+        "the Drive has a newer Drive Key Generation than this Commit was sealed with; seal it " +
+          "again with the newest; nothing was changed",
+      );
+    default: {
+      const _exhaustive: never = result;
+      return _exhaustive;
+    }
+  }
+}
+
+/**
+ * Stores the next Drive Key Generation of `driveId` that the Member `userId` made, if the
+ * Drive still needs it (ADR-0017). Every mount of the Drive hears of it through Live Sync.
+ *
+ * @throws {CoordinatorError} 404 if `userId` reaches no such Drive; 409 `old_generation` if
+ *   the Drive is not at the generation before it, or needs none, as when another app made
+ *   it first; 409 `agents_changed` if it isn't sealed to exactly the Drive's Agents.
+ *   Nothing changes then.
+ */
+export async function addGeneration(
+  env: CloudflareBindings,
+  userId: string,
+  driveId: Hex,
+  next: NewGeneration,
+): Promise<DriveRecord> {
+  const result = await env.DRIVE_STATE.getByName(driveId).addGeneration(
+    reachableWorkspaces(userId),
+    next,
+  );
+  switch (result.outcome) {
+    case "added":
+      return result.drive;
+    case "not_found":
+      throw driveNotFound(driveId);
+    case "old_generation":
+      throw new CoordinatorError(
+        409,
+        "old_generation",
+        "the Drive is not waiting for this Drive Key Generation; another app may have made " +
+          "it first, so read the Drive again; nothing was changed",
+      );
+    case "agents_changed":
+      throw new CoordinatorError(
+        409,
+        "agents_changed",
+        "the new Drive Key Generation must be sealed to exactly the Drive's Agents; read the " +
+          "Drive again; nothing was changed",
+      );
     default: {
       const _exhaustive: never = result;
       return _exhaustive;

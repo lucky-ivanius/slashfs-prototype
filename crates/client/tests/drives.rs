@@ -78,7 +78,10 @@ fn a_new_account_gets_its_key_pair_a_personal_workspace_and_a_first_drive_in_it(
     let unwrapped = workspace_key(&directory, &master)
         .unwrap_drive_key(&PERSONAL, &drive.drive_id, &drive.wrapped_key)
         .unwrap();
-    assert_eq!(unwrapped.key.to_bytes(), made.drive.key.to_bytes());
+    assert_eq!(
+        unwrapped.key.to_bytes(),
+        made.drive.keys.newest().to_bytes()
+    );
     assert_eq!(unwrapped.name, "Drive");
 }
 
@@ -216,7 +219,7 @@ fn the_coordinator_gets_the_keys_and_the_drive_name_only_wrapped() {
     ]
     .concat();
     let contains = |needle: &[u8]| sent.windows(needle.len()).any(|w| w == needle);
-    assert!(!contains(&made.drive.key.to_bytes()));
+    assert!(!contains(&made.drive.keys.newest().to_bytes()));
     assert!(!contains(&workspace.to_bytes()));
     assert!(!contains(&master.to_bytes()));
     assert!(!contains(b"Tax returns"));
@@ -302,7 +305,10 @@ fn open_finds_a_drive_by_name_with_its_key_and_head() {
     let opened = open(&directory, &keys, "Photos").unwrap();
 
     assert_eq!(opened.drive.id, photos.drive.id);
-    assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
+    assert_eq!(
+        opened.drive.keys.newest().to_bytes(),
+        photos.drive.keys.newest().to_bytes()
+    );
     assert_eq!(opened.head, Some(head(42)));
 }
 
@@ -316,7 +322,10 @@ fn open_by_id_finds_a_drive_with_its_name_key_and_head() {
     let opened = open_by_id(&directory, &keys, &photos.drive.id).unwrap();
 
     assert_eq!(opened.name, "Photos");
-    assert_eq!(opened.drive.key.to_bytes(), photos.drive.key.to_bytes());
+    assert_eq!(
+        opened.drive.keys.newest().to_bytes(),
+        photos.drive.keys.newest().to_bytes()
+    );
     assert_eq!(opened.head, Some(head(7)));
 }
 
@@ -406,7 +415,10 @@ fn after_the_stored_master_key_is_lost_the_recovery_key_words_give_access_again(
     let names: Vec<_> = recovered.drives.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, vec!["Drive"]);
     let opened = open(&directory, &keys, "Drive").unwrap();
-    assert_eq!(opened.drive.key.to_bytes(), made.drive.key.to_bytes());
+    assert_eq!(
+        opened.drive.keys.newest().to_bytes(),
+        made.drive.keys.newest().to_bytes()
+    );
     assert_eq!(opened.head, Some(head(7)));
 }
 

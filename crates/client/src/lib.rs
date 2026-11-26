@@ -14,6 +14,8 @@
 //!   keeps the lost-Pending record.
 //! - [`agents`] makes, lists and removes an Admin's Agents, and, in an Agent's sandbox,
 //!   signs in with the Agent token and opens the Agent's Drives (ADR-0018).
+//! - [`generations`] makes a Drive's next Drive Key Generation once someone lost access to
+//!   it, and opens the newest one, which a mount follows through Live Sync (ADR-0017).
 //! - [`network`] says which Coordinator and Clerk app each 0G network uses, and connects to 0G.
 //!
 //! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
@@ -28,6 +30,7 @@
 pub mod agents;
 pub mod devices;
 pub mod drives;
+pub mod generations;
 pub mod keys;
 pub mod login;
 #[cfg(target_os = "macos")]

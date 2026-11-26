@@ -104,6 +104,13 @@ pub enum Error {
         current: Option<crate::engine::Head>,
     },
 
+    /// The Drive has a newer Drive Key Generation than the one something was sealed with
+    /// (ADR-0017). The Coordinator refuses a Head move sealed with an older one, and a
+    /// Commit seals its Pending data again under the newest and tries again; a Head rebuilt
+    /// from the chain is refused if its root was sealed with an older one.
+    #[error("the Drive has a newer Drive Key Generation than this was sealed with")]
+    OldGeneration,
+
     /// A write was waiting for room in a full Pending buffer, but no Commit can ever free
     /// any, because the view is shutting down (SPEC §5.5.2).
     #[error("the Drive can take no more writes")]

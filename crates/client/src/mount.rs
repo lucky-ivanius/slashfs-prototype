@@ -12,7 +12,9 @@
 //!    devices may write to the Drive at the same time: a Commit that finds the Head moved
 //!    is merged with theirs and tried again (SPEC §5.6). Through Live Sync the mount follows
 //!    every Head move within seconds, for every path it has nothing Pending for, and
-//!    reconnects and reads the Head again when the connection drops. A read-only Agent's
+//!    reconnects and reads the Head again when the connection drops. When someone loses
+//!    access to the Drive, a Member's mount makes its next Drive Key Generation, and every
+//!    mount takes the newest keys for its Commits from then on (ADR-0017). A read-only Agent's
 //!    Drive ([`NamedDrive::access`]) is mounted read-only: every change fails with `EROFS`;
 //! 4. once the Drive is unmounted, by [`MountControl::unmount`] or by the user, Commits
 //!    everything still Pending and waits for it, unless the user discards it
@@ -587,12 +589,13 @@ impl<A: MountAdapter> Mount<'_, A> {
         let live = live::Follower::start(
             Arc::clone(&view),
             Arc::clone(&directory),
+            self.drive.opener.clone(),
             self.drive.drive.id,
             &env.timings,
         )?;
         let committer = Committer::start(
             Arc::clone(&view),
-            Arc::new(DriveHeads::new(directory)) as Arc<dyn HeadStore>,
+            Arc::new(DriveHeads::new(directory, self.drive.opener.clone())) as Arc<dyn HeadStore>,
             env.timings.commit,
         )?;
         // If this fails, nothing is mounted, so nothing was saved.

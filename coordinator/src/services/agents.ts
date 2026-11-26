@@ -11,7 +11,9 @@
  * if Clerk verified it, it carries the Agent claim, it is the key made for the Agent the
  * claim names, and that Agent is still in its Workspace. Clerk's answer is kept for 5
  * minutes in the key's {@link AgentKey}. {@link removeAgent} revokes the key, forgets that
- * answer and takes the Agent's grants away, so its token stops working at once.
+ * answer and takes the Agent's grants away, so its token stops working at once. It also
+ * marks each of the Agent's Drives as needing a new Drive Key Generation, so nothing
+ * Committed afterwards opens with the key it had (ADR-0017).
  *
  * An Agent of a Workspace the caller isn't an Admin of answers like one that doesn't exist.
  */
@@ -170,6 +172,7 @@ export async function createAgent(
       const granted = await env.DRIVE_STATE.getByName(grant.driveId).grantAgent(
         workspaceId,
         agentId,
+        request.publicKey,
         grant,
       );
       if (granted.outcome === "old_generation") {
@@ -197,7 +200,8 @@ export async function createAgent(
 /**
  * Removes the Agent `agentId` of `workspaceId`, for its Admin `userId`: revokes its API key,
  * forgets Clerk's answer about it and takes away its grants, so its token stops working at
- * once.
+ * once. Each of its Drives then needs a new Drive Key Generation, which Live Sync tells their
+ * mounts.
  *
  * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Admin; 404
  *   `agent_not_found` if it has no such Agent; 502 `clerk_failed` if Clerk can't revoke the
@@ -213,7 +217,8 @@ export async function removeAgent(
     throw workspaceNotFound(workspaceId);
   }
   const workspace = env.WORKSPACE_STATE.getByName(workspaceId);
-  const agent = (await workspace.agents()).find((a) => a.agentId === agentId);
+  const agents = await workspace.agents();
+  const agent = agents.find((a) => a.agentId === agentId);
   if (agent === undefined) {
     throw new CoordinatorError(
       404,
@@ -223,18 +228,34 @@ export async function removeAgent(
   }
   // Revoked first: if Clerk fails, the Agent is still listed, and removing it again retries.
   await revokeAgentKey(env, agent.apiKeyId);
-  await takeApart(env, agent);
+  const remaining = agents
+    .filter((a) => a.agentId !== agentId)
+    .map(({ agentId: id, publicKey }) => ({ agentId: id, publicKey }));
+  await takeApart(env, agent, remaining);
 }
 
-/** Takes `agent` out of its Workspace, its Drives and the key cache. */
-async function takeApart(env: CloudflareBindings, agent: AgentRecord): Promise<void> {
-  await env.WORKSPACE_STATE.getByName(agent.workspaceId).removeAgent(agent.agentId);
-  await env.AGENT_KEY.getByName(agent.keyHash).forget();
+/**
+ * Takes `agent` out of its Workspace, its Drives and the key cache. With `remaining`, the
+ * Workspace's other Agents, it was in use, so each of its Drives needs a new Drive Key
+ * Generation; without, it never was, as when making it failed.
+ */
+async function takeApart(
+  env: CloudflareBindings,
+  agent: AgentRecord,
+  remaining?: { agentId: Hex; publicKey: Hex }[],
+): Promise<void> {
+  // The Drives first and the Workspace last: if a Drive fails, the Agent is still listed,
+  // and removing it again marks every Drive that still needs it.
   await Promise.all(
-    agent.drives.map(({ driveId }) =>
-      env.DRIVE_STATE.getByName(driveId).revokeAgent(agent.agentId),
-    ),
+    agent.drives.map(({ driveId }) => {
+      const drive = env.DRIVE_STATE.getByName(driveId);
+      return remaining === undefined
+        ? drive.revokeAgent(agent.agentId)
+        : drive.removeAgent(agent.agentId, remaining);
+    }),
   );
+  await env.AGENT_KEY.getByName(agent.keyHash).forget();
+  await env.WORKSPACE_STATE.getByName(agent.workspaceId).removeAgent(agent.agentId);
 }
 
 /** What an Admin sees of an Agent: everything but its key's ID and hash. */

@@ -14,8 +14,17 @@
  * can't interleave and a stale Head can't win.
  *
  * The Drive's Agents (ADR-0018) each have a grant here: their access, read-only or
- * read-write, and the Drive Key sealed to their public key for one Drive Key Generation. An
- * Agent reaches only the Drives it has a grant on, and only a read-write Agent moves the Head.
+ * read-write, their public key, and the Drive Key sealed to it for one Drive Key
+ * Generation. An Agent reaches only the Drives it has a grant on, and only a read-write
+ * Agent moves the Head.
+ *
+ * Drive Key Generations (ADR-0017): removing an Agent marks the Drive as needing a new
+ * generation. A Member's app makes it: the new Drive Key wrapped under the Workspace Key, the
+ * previous Drive Key encrypted under the new one (its *previous key*), and the new key
+ * sealed to every remaining Agent. {@link DriveState.addGeneration} stores it only if the
+ * Drive is still at the generation before it and needs a new one, so two apps making it at
+ * once leave exactly one. A Head move names the generation its Commit was sealed with, and
+ * one sealed with another is refused.
  *
  * Live Sync (SPEC §5.6): every mount of the Drive keeps a WebSocket here, accepted through
  * {@link DriveState.fetch} once the Worker has checked the caller reaches the Drive. Each
@@ -24,6 +33,9 @@
  * - `{ "type": "current", "head": <Head or null> }`: the Head now. Sent first on every
  *   socket, and again whenever the mount sends `{ "type": "ask" }`.
  * - `{ "type": "head", "head": <Head> }`: the Head moved, sent on every move.
+ * - `{ "type": "generation", "generation": <n>, "needsGeneration": <bool> }`: the Drive Key
+ *   Generation now, and whether a Member's app should make the next one. Sent after the
+ *   first `current`, and whenever either changes.
  *
  * Messages go out in the order the Head moved, so a mount that asks for the Head after its
  * own Commit knows every message after the answer is newer. The sockets hibernate: they stay
@@ -37,7 +49,10 @@ import type { AgentAccess, AgentDriveGrant } from "../lib/agent-request.ts";
 import { type Head, type MoveHeadRequest, sameHead } from "../lib/drive-request.ts";
 
 /** What Live Sync sends a mount. */
-type LiveMessage = { type: "current"; head: Head | null } | { type: "head"; head: Head };
+type LiveMessage =
+  | { type: "current"; head: Head | null }
+  | { type: "head"; head: Head }
+  | { type: "generation"; generation: number; needsGeneration: boolean };
 
 /**
  * The header the Worker names the caller in when it hands the Durable Object a Live Sync
@@ -54,6 +69,9 @@ export function agentTag(agentId: Hex): string {
 /** The close code an Agent's Live Sync socket gets when the Agent is removed. */
 export const REMOVED_CLOSE_CODE = 4001;
 
+/** An Agent a new Drive Key Generation is to be sealed to. */
+export type DriveAgent = { agentId: Hex; publicKey: Hex };
+
 /** A Drive as the Members of its Workspace see it. */
 export type DriveRecord = {
   workspaceId: string;
@@ -61,6 +79,15 @@ export type DriveRecord = {
   /** The Drive Key Generation `wrappedKey` is for, from 1. */
   generation: number;
   wrappedKey: Hex;
+  /**
+   * Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
+   * oldest first. Empty at the first generation.
+   */
+  previousKeys: Hex[];
+  /** Whether someone lost access since `generation` was made. */
+  needsGeneration: boolean;
+  /** The Agents the next generation is to be sealed to, while it is needed. */
+  agents: DriveAgent[];
   head: Head | null;
 };
 
@@ -72,8 +99,34 @@ export type AgentDriveRecord = {
   /** The Drive Key Generation `sealedKey` holds, from 1. */
   generation: number;
   sealedKey: Hex;
+  /** As in {@link DriveRecord}: the older Drive Keys, each under the one after it. */
+  previousKeys: Hex[];
   head: Head | null;
 };
+
+/** A new Drive Key Generation, as a Member's app made it. */
+export type NewGeneration = {
+  /** The Drive's generation plus 1. */
+  generation: number;
+  /** The new Drive Key, wrapped under the Workspace Key. */
+  wrappedKey: Hex;
+  /** The Drive's current Drive Key, encrypted under the new one. */
+  previousKey: Hex;
+  /** The new Drive Key sealed to each of the Drive's Agents. */
+  agents: { agentId: Hex; sealedKey: Hex }[];
+};
+
+/**
+ * - `added`: the Drive is at the new generation.
+ * - `not_found`: the caller reaches no Drive with this ID.
+ * - `old_generation`: the Drive is not at the generation before it, or needs no new one:
+ *   another app made it first. Nothing changed.
+ * - `agents_changed`: the Drive's Agents are not the ones the generation was sealed to.
+ *   Nothing changed.
+ */
+export type AddGenerationResult =
+  | { outcome: "added"; drive: DriveRecord }
+  | { outcome: "not_found" | "old_generation" | "agents_changed" };
 
 /** Which Workspaces a caller can reach, by ID. */
 export type Reachable = readonly string[];
@@ -105,20 +158,25 @@ export type CreateResult =
 /**
  * - `moved`: the Head was `expected` and is now the new Head.
  * - `conflict`: the Head had moved on; it is `head`, and nothing changed.
+ * - `old_generation`: the Commit was sealed with another Drive Key Generation than the
+ *   Drive's; nothing changed.
  * - `not_found`: the caller reaches no Drive with this ID.
  * - `read_only`: the caller is a read-only Agent, which never moves the Head.
  */
 export type MoveResult =
   | { outcome: "moved"; head: Head }
   | { outcome: "conflict"; head: Head | null }
-  | { outcome: "not_found" | "read_only" };
+  | { outcome: "not_found" | "read_only" | "old_generation" };
 
-/** What is stored. A Drive made before Workspaces lacks the Workspace and generation. */
-type Stored = Omit<DriveRecord, "workspaceId" | "generation"> &
-  Partial<Pick<DriveRecord, "workspaceId" | "generation">>;
+/**
+ * What is stored. A Drive made before Workspaces lacks the Workspace and generation, and
+ * one made before generations lacks the chain.
+ */
+type Stored = Pick<DriveRecord, "driveId" | "wrappedKey" | "head"> &
+  Partial<Pick<DriveRecord, "workspaceId" | "generation" | "previousKeys" | "needsGeneration">>;
 
-/** An Agent's grant, as stored. */
-type Grant = Omit<AgentDriveGrant, "driveId">;
+/** An Agent's grant, as stored. One made before generations lacks the public key. */
+type Grant = Omit<AgentDriveGrant, "driveId"> & { publicKey?: Hex };
 
 const KEY = "drive";
 const AGENT_PREFIX = "agent:";
@@ -128,12 +186,21 @@ export class DriveState extends DurableObject<CloudflareBindings> {
   create(workspaceId: string, driveId: Hex, generation: number, wrappedKey: Hex): CreateResult {
     const stored = this.#stored();
     if (stored === undefined) {
-      const drive: DriveRecord = { workspaceId, driveId, generation, wrappedKey, head: null };
-      this.ctx.storage.kv.put<Stored>(KEY, drive);
+      const drive: DriveRecord = {
+        workspaceId,
+        driveId,
+        generation,
+        wrappedKey,
+        previousKeys: [],
+        needsGeneration: false,
+        agents: [],
+        head: null,
+      };
+      this.ctx.storage.kv.put<Stored>(KEY, storedOf(drive));
       return { outcome: "created", drive };
     }
     const yours = stored.workspaceId === workspaceId;
-    const drive = record(stored);
+    const drive = this.#drive();
     if (yours && drive !== null && stored.wrappedKey === wrappedKey) {
       return { outcome: "exists", drive };
     }
@@ -152,12 +219,21 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     if (drive === null || grant === undefined) {
       return null;
     }
-    const { workspaceId, driveId, head } = drive;
-    return { workspaceId, driveId, head, ...grant };
+    const { workspaceId, driveId, previousKeys, head } = drive;
+    const { access, generation, sealedKey } = grant;
+    return { workspaceId, driveId, access, generation, sealedKey, previousKeys, head };
   }
 
-  /** Lets the Agent `agentId` of `workspaceId` use the Drive, with its Drive Key sealed to it. */
-  grantAgent(workspaceId: string, agentId: Hex, grant: AgentDriveGrant): GrantResult {
+  /**
+   * Lets the Agent `agentId` of `workspaceId`, whose public key is `publicKey`, use the
+   * Drive, with its Drive Key sealed to it.
+   */
+  grantAgent(
+    workspaceId: string,
+    agentId: Hex,
+    publicKey: Hex,
+    grant: AgentDriveGrant,
+  ): GrantResult {
     const drive = this.#drive();
     if (drive === null || drive.workspaceId !== workspaceId) {
       return { outcome: "not_found" };
@@ -166,7 +242,12 @@ export class DriveState extends DurableObject<CloudflareBindings> {
       return { outcome: "old_generation" };
     }
     const { access, generation, sealedKey } = grant;
-    this.ctx.storage.kv.put<Grant>(AGENT_PREFIX + agentId, { access, generation, sealedKey });
+    this.ctx.storage.kv.put<Grant>(AGENT_PREFIX + agentId, {
+      access,
+      generation,
+      sealedKey,
+      publicKey,
+    });
     return { outcome: "granted" };
   }
 
@@ -182,8 +263,77 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     }
   }
 
-  /** Moves the Head from `expected` to `head`, if it is still at `expected`. */
-  moveHead(mover: Mover, { expected, head }: MoveHeadRequest): MoveResult {
+  /**
+   * Takes away the grant of `agentId`, which was removed from the Workspace, and marks the
+   * Drive as needing a new Drive Key Generation, which Live Sync tells every mount
+   * (ADR-0017). `publicKeys` are the Workspace's remaining Agents' public keys, for grants
+   * made before grants kept them.
+   */
+  removeAgent(agentId: Hex, publicKeys: readonly DriveAgent[]): void {
+    this.revokeAgent(agentId);
+    for (const { agentId: id, publicKey } of publicKeys) {
+      const grant = this.#grant(id);
+      if (grant !== undefined && grant.publicKey === undefined) {
+        this.ctx.storage.kv.put<Grant>(AGENT_PREFIX + id, { ...grant, publicKey });
+      }
+    }
+    const stored = this.#stored();
+    if (stored === undefined || stored.needsGeneration === true) {
+      return;
+    }
+    this.ctx.storage.kv.put<Stored>(KEY, { ...stored, needsGeneration: true });
+    const drive = this.#drive();
+    if (drive !== null) {
+      this.#broadcast(generationMessage(drive));
+    }
+  }
+
+  /**
+   * Stores the next Drive Key Generation, if the Drive needs one and is still at the
+   * generation before it, and the generation is sealed to exactly the Drive's Agents.
+   */
+  addGeneration(reachable: Reachable, next: NewGeneration): AddGenerationResult {
+    const drive = this.#reached(reachable);
+    if (drive === null) {
+      return { outcome: "not_found" };
+    }
+    if (!drive.needsGeneration || next.generation !== drive.generation + 1) {
+      return { outcome: "old_generation" };
+    }
+    // The Agents listed to seal to: a grant with no public key belongs to no Agent of the
+    // Workspace any more, which can't sign in, so it is left at its generation.
+    const grants = this.#grants().filter(([, grant]) => grant.publicKey !== undefined);
+    const sealedTo = new Map(next.agents.map((a) => [a.agentId, a.sealedKey]));
+    if (sealedTo.size !== grants.length || grants.some(([id]) => !sealedTo.has(id))) {
+      return { outcome: "agents_changed" };
+    }
+    for (const [agentId, grant] of grants) {
+      this.ctx.storage.kv.put<Grant>(AGENT_PREFIX + agentId, {
+        ...grant,
+        generation: next.generation,
+        sealedKey: sealedTo.get(agentId) as Hex,
+      });
+    }
+    const stored: Stored = {
+      workspaceId: drive.workspaceId,
+      driveId: drive.driveId,
+      generation: next.generation,
+      wrappedKey: next.wrappedKey,
+      previousKeys: [...drive.previousKeys, next.previousKey],
+      needsGeneration: false,
+      head: drive.head,
+    };
+    this.ctx.storage.kv.put<Stored>(KEY, stored);
+    const added = this.#drive() as DriveRecord;
+    this.#broadcast(generationMessage(added));
+    return { outcome: "added", drive: added };
+  }
+
+  /**
+   * Moves the Head from `expected` to `head`, if it is still at `expected` and the Commit
+   * was sealed with the Drive's generation.
+   */
+  moveHead(mover: Mover, { expected, head, generation }: MoveHeadRequest): MoveResult {
     const stored = this.#reachedBy(mover);
     if (stored === null) {
       return { outcome: "not_found" };
@@ -191,10 +341,14 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     if (mover.kind === "agent" && this.#grant(mover.agentId)?.access !== "read_write") {
       return { outcome: "read_only" };
     }
+    // Checked before the Head: a Commit sealed with an old key must be sealed again anyway.
+    if (generation !== stored.generation) {
+      return { outcome: "old_generation" };
+    }
     if (!sameHead(stored.head, expected)) {
       return { outcome: "conflict", head: stored.head };
     }
-    this.ctx.storage.kv.put<Stored>(KEY, { ...stored, head });
+    this.ctx.storage.kv.put<Stored>(KEY, { ...storedOf(stored), head });
     this.#broadcast({ type: "head", head });
     return { outcome: "moved", head };
   }
@@ -213,6 +367,7 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [caller]);
     server.send(JSON.stringify(current(drive)));
+    server.send(JSON.stringify(generationMessage(drive)));
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -259,15 +414,38 @@ export class DriveState extends DurableObject<CloudflareBindings> {
     return this.ctx.storage.kv.get<Grant>(AGENT_PREFIX + agentId);
   }
 
+  /** Every Agent's grant, by Agent ID. */
+  #grants(): [Hex, Grant][] {
+    return Array.from(this.ctx.storage.kv.list<Grant>({ prefix: AGENT_PREFIX }), ([key, grant]) => [
+      key.slice(AGENT_PREFIX.length) as Hex,
+      grant,
+    ]);
+  }
+
+  /** `drive` with the Agents a new generation is to be sealed to, while it needs one. */
+  #withAgents(drive: DriveRecord): DriveRecord {
+    if (!drive.needsGeneration) {
+      return drive;
+    }
+    const agents = this.#grants().flatMap(([agentId, grant]) =>
+      grant.publicKey === undefined ? [] : [{ agentId, publicKey: grant.publicKey }],
+    );
+    return { ...drive, agents };
+  }
+
   #reached(reachable: Reachable): DriveRecord | null {
     const drive = this.#drive();
     return drive !== null && reachable.includes(drive.workspaceId) ? drive : null;
   }
 
-  /** The Drive as its Members see it, or null if it doesn't exist or was made before Workspaces. */
+  /**
+   * The Drive as its Members see it, or null if it doesn't exist or was made before
+   * Workspaces.
+   */
   #drive(): DriveRecord | null {
     const stored = this.#stored();
-    return stored === undefined ? null : record(stored);
+    const drive = stored === undefined ? null : record(stored);
+    return drive === null ? null : this.#withAgents(drive);
   }
 
   #stored(): Stored | undefined {
@@ -277,6 +455,21 @@ export class DriveState extends DurableObject<CloudflareBindings> {
 
 function current(drive: DriveRecord): LiveMessage {
   return { type: "current", head: drive.head };
+}
+
+function generationMessage(drive: DriveRecord): LiveMessage {
+  return {
+    type: "generation",
+    generation: drive.generation,
+    needsGeneration: drive.needsGeneration,
+  };
+}
+
+/** What is stored of `drive`. */
+function storedOf(drive: DriveRecord): Stored {
+  const { workspaceId, driveId, generation, wrappedKey, previousKeys, needsGeneration, head } =
+    drive;
+  return { workspaceId, driveId, generation, wrappedKey, previousKeys, needsGeneration, head };
 }
 
 function isAsk(message: string): boolean {
@@ -290,16 +483,23 @@ function isAsk(message: string): boolean {
   }
 }
 
-/** The Drive as its Members see it, or null for a Drive made before Workspaces. */
-function record({
-  workspaceId,
-  driveId,
-  generation,
-  wrappedKey,
-  head,
-}: Stored): DriveRecord | null {
+/**
+ * The Drive as its Members see it, with no Agents listed, or null for a Drive made before
+ * Workspaces.
+ */
+function record(stored: Stored): DriveRecord | null {
+  const { workspaceId, driveId, generation, wrappedKey, head } = stored;
   if (workspaceId === undefined || generation === undefined) {
     return null;
   }
-  return { workspaceId, driveId, generation, wrappedKey, head };
+  return {
+    workspaceId,
+    driveId,
+    generation,
+    wrappedKey,
+    previousKeys: stored.previousKeys ?? [],
+    needsGeneration: stored.needsGeneration ?? false,
+    agents: [],
+    head,
+  };
 }

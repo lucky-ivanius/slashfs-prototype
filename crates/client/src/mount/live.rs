@@ -6,6 +6,11 @@
 //! [`Timings::live_retry`] at first, twice as long after each failure in a row, up to
 //! [`Timings::live_max_retry`]. When the view asks for the Head, after each of its Commits,
 //! the thread asks the Durable Object.
+//!
+//! The Durable Object also says the Drive's Drive Key Generation (ADR-0017). When it needs a
+//! new one, a Member's mount makes it ([`generations::catch_up`]); when there is a newer one
+//! than the view's, the mount fetches it. Either way the view seals with the newest keys
+//! from then on.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -13,10 +18,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use slashfs_core::Storage;
-use slashfs_core::view::DriveView;
+use slashfs_core::view::{DriveView, Heard};
 
 use super::{Timings, lock};
 use crate::drives::{HeadDirectory, LiveConnection};
+use crate::generations::{self, KeyOpener};
 
 /// A mount's Live Sync thread, which has its view follow the Drive's Head. Dropping it stops the thread and waits for it.
 pub(super) struct Follower {
@@ -48,10 +54,12 @@ impl Stop {
 }
 
 impl Follower {
-    /// Starts following Drive `drive_id`'s Head into `view`.
+    /// Starts following Drive `drive_id`'s Head and keys into `view`. `opener` opens the
+    /// Drive's keys.
     pub(super) fn start<S: Storage + Send + Sync + 'static>(
         view: Arc<DriveView<S>>,
         directory: Arc<dyn HeadDirectory>,
+        opener: KeyOpener,
         drive_id: [u8; 32],
         timings: &Timings,
     ) -> Result<Self> {
@@ -60,7 +68,15 @@ impl Follower {
             let (stop, timings) = (Arc::clone(&stop), *timings);
             std::thread::Builder::new()
                 .name("slashfs-live-sync".to_string())
-                .spawn(move || run(&view, directory.as_ref(), &drive_id, &stop, &timings))
+                .spawn(move || {
+                    let drive = Followed {
+                        view: &view,
+                        directory: directory.as_ref(),
+                        opener: &opener,
+                        drive_id: &drive_id,
+                    };
+                    run(&drive, &stop, &timings);
+                })
                 .context("starting Live Sync's thread")?
         };
         Ok(Self {
@@ -81,22 +97,44 @@ impl Drop for Follower {
     }
 }
 
+/// What one Live Sync thread follows: a mount's view of a Drive, and where its keys come
+/// from.
+struct Followed<'a, S> {
+    view: &'a DriveView<S>,
+    directory: &'a dyn HeadDirectory,
+    opener: &'a KeyOpener,
+    drive_id: &'a [u8; 32],
+}
+
+impl<S: Storage + Send + Sync + 'static> Followed<'_, S> {
+    /// Takes the newest keys when the Drive has a newer generation than the view, making it
+    /// first if the Drive needs one and this is a Member's mount.
+    fn take_generation(&self, generation: u32, needed: bool) -> Result<()> {
+        let make = needed && self.opener.is_member();
+        if !make && generation <= self.view.generation() {
+            return Ok(());
+        }
+        let keys = generations::catch_up(self.directory, self.opener, self.drive_id)?;
+        self.view.set_keys(&keys);
+        Ok(())
+    }
+}
+
 /// Connects, follows what the connection hears until it is lost, and connects again, until
 /// told to stop.
 fn run<S: Storage + Send + Sync + 'static>(
-    view: &DriveView<S>,
-    directory: &dyn HeadDirectory,
-    drive_id: &[u8; 32],
+    drive: &Followed<'_, S>,
     stop: &Stop,
     timings: &Timings,
 ) {
+    let (view, directory, drive_id) = (drive.view, drive.directory, drive.drive_id);
     let mut delay = timings.live_retry;
     while !stop.is_set() {
         view.connecting();
         let mut heard = false;
         match directory.live_sync(drive_id) {
             Ok(mut connection) => {
-                if let Err(error) = follow(view, connection.as_mut(), stop, timings, &mut heard) {
+                if let Err(error) = follow(drive, connection.as_mut(), stop, timings, &mut heard) {
                     tracing::debug!(
                         error = format!("{error:#}"),
                         "Live Sync lost its connection; reconnecting"
@@ -124,15 +162,16 @@ fn run<S: Storage + Send + Sync + 'static>(
     }
 }
 
-/// Has `view` follow what `connection` hears, until it is lost or the thread is told to
+/// Has the view follow what `connection` hears, until it is lost or the thread is told to
 /// stop. Sets `heard` once anything comes.
 fn follow<S: Storage + Send + Sync + 'static>(
-    view: &DriveView<S>,
+    drive: &Followed<'_, S>,
     connection: &mut dyn LiveConnection,
     stop: &Stop,
     timings: &Timings,
     heard: &mut bool,
 ) -> Result<()> {
+    let view = drive.view;
     while !stop.is_set() {
         if view.take_head_request() {
             connection.ask_current()?;
@@ -141,6 +180,17 @@ fn follow<S: Storage + Send + Sync + 'static>(
             continue;
         };
         *heard = true;
+        if let Heard::Generation { generation, needed } = said {
+            // A Commit sealed with old keys is refused and sealed again, so a failure here
+            // loses nothing; the next connection says the generation again.
+            if let Err(error) = drive.take_generation(generation, needed) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not take the Drive's new Drive Key Generation yet"
+                );
+            }
+            continue;
+        }
         if let Err(error) = view.follow(said) {
             // The view asks for the Head again; give 0G a moment first.
             tracing::warn!(

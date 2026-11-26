@@ -233,7 +233,7 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
 /// Reads back the file node for `path` by walking the Manifest, for white-box checks.
 /// Returns the node and the Pack it was read from, which its references count from.
 fn file_node(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> (FileNode, TxSeq) {
-    let cipher = drive.key.cipher();
+    let cipher = drive.keys.cipher();
     let fetch = |at: Location| {
         let sealed = store
             .read_range(at.tx_seq, at.offset, at.length)

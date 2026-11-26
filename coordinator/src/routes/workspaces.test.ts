@@ -189,6 +189,9 @@ describe("Drives in a Workspace", () => {
       driveId: id(1),
       generation: 1,
       wrappedKey: wrappedKey(1),
+      previousKeys: [],
+      needsGeneration: false,
+      agents: [],
       head: null,
     };
     expect(created.status).toBe(201);

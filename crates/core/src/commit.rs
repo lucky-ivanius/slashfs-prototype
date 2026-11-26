@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::chunk::MIN_SIZE;
-use crate::crypto::ChunkId;
+use crate::crypto::{ChunkId, Cipher, DriveKeys};
 use crate::engine::{Head, Target, append_node, check_consecutive};
 use crate::error::{Error, Result};
 use crate::manifest::{ChunkRef, Entry, FileNode, FolderNode, Kind, Location};
@@ -39,16 +39,32 @@ use crate::rechunk::{Cut, OldChunk, rechunk};
 use crate::storage::Storage;
 use crate::view::{DriveView, NodeId};
 
-/// Where a Drive's Head lives, and the only way to move it (SPEC §4.2).
+/// Where a Drive's Head and keys live, and the only way to move the Head (SPEC §4.2).
 pub trait HeadStore: Send + Sync {
     /// Moves the Head of Drive `drive_id` from `expected` (`None` before the first
-    /// Commit) to `head`, if it is still `expected`.
+    /// Commit) to `head`, if it is still `expected`. `generation` is the Drive Key
+    /// Generation the Commit was sealed with (ADR-0017).
     ///
     /// # Errors
     ///
     /// Returns [`Error::HeadMoved`] with the current Head if it is no longer `expected`,
-    /// or another [`Error`] if the Head could not be moved.
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
+    /// [`Error::OldGeneration`] if the Drive has a newer generation than `generation`, or
+    /// another [`Error`] if the Head could not be moved.
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()>;
+
+    /// The Drive's keys at its newest generation, for a Commit whose Head move was refused
+    /// with [`Error::OldGeneration`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if the keys can't be fetched or opened.
+    fn newest_keys(&self, drive_id: &[u8; 32]) -> Result<DriveKeys>;
 }
 
 /// When Commits start and how they retry. The defaults are SPEC §6's.
@@ -277,7 +293,17 @@ pub(crate) struct LandedNode {
     pub(crate) file: Option<FileNode>,
 }
 
+/// How many times one Commit is sealed again under a newer Drive Key Generation before it
+/// gives up and tries again later. A generation is made only when someone is removed, so
+/// more than one in the time a Commit takes is rare.
+const GENERATION_ATTEMPTS: u32 = 3;
+
 /// Builds, uploads and makes part of the Drive one Commit.
+///
+/// If the Coordinator refuses its Head move because the Drive has a newer Drive Key
+/// Generation (ADR-0017), the view takes the newest keys and the Commit is built again from
+/// what is Pending, sealed under them, and uploaded again, so nothing is lost. Its earlier
+/// Packs stay on 0G with nothing pointing at them.
 fn commit<S: Storage + Send + Sync + 'static>(
     view: &DriveView<S>,
     heads: &dyn HeadStore,
@@ -285,8 +311,35 @@ fn commit<S: Storage + Send + Sync + 'static>(
     snapshot: Snapshot,
 ) -> Result<Landed> {
     let started = Instant::now();
+    let mut attempt = 1;
+    loop {
+        match commit_once(view, heads, config, &snapshot, started) {
+            Err(Error::OldGeneration) if attempt < GENERATION_ATTEMPTS => {
+                attempt += 1;
+                let keys = heads.newest_keys(view.drive_id())?;
+                tracing::info!(
+                    generation = keys.generation(),
+                    "the Drive has a new Drive Key Generation; sealing the Commit again"
+                );
+                view.set_keys(&keys);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One try at [`commit`], sealed with the view's keys as they are now.
+fn commit_once<S: Storage + Send + Sync + 'static>(
+    view: &DriveView<S>,
+    heads: &dyn HeadStore,
+    config: &CommitConfig,
+    snapshot: &Snapshot,
+    started: Instant,
+) -> Result<Landed> {
+    let cipher = view.cipher();
     let mut builder = Builder {
         view,
+        cipher: &cipher,
         set: PackSet::with_cap(config.pack_cap),
         in_commit: HashMap::new(),
         nodes: Vec::new(),
@@ -314,7 +367,7 @@ fn commit<S: Storage + Send + Sync + 'static>(
     let load = |at: Location| view.node_for_commit(at);
     let merger = Merger {
         storage: view.storage(),
-        cipher: view.cipher(),
+        cipher: &cipher,
         drive_id: view.drive_id(),
         load: &load,
     };
@@ -355,6 +408,9 @@ fn commit<S: Storage + Send + Sync + 'static>(
 /// the node that points at it (SPEC §5.3).
 struct Builder<'a, S> {
     view: &'a DriveView<S>,
+    /// The keys everything in the Commit is sealed with: the newest the view had when it
+    /// started.
+    cipher: &'a Cipher,
     set: PackSet,
     /// Chunks sealed into this Commit, so a Chunk repeated within it is stored once.
     in_commit: HashMap<ChunkId, PackSlot>,
@@ -380,7 +436,7 @@ impl<S: Storage + Send + Sync + 'static> Builder<'_, S> {
             children.push((name.as_str(), kind, target));
         }
         let (slot, _) = append_node(
-            self.view.cipher(),
+            self.cipher,
             &mut self.set,
             |holder| FolderNode {
                 entries: children
@@ -402,7 +458,7 @@ impl<S: Storage + Send + Sync + 'static> Builder<'_, S> {
     fn file(&mut self, id: NodeId, content: &Content) -> Result<PackSlot> {
         let old = old_chunks(content)?;
         let view = self.view;
-        let cipher = view.cipher();
+        let cipher = self.cipher;
         let mut parts: Vec<(ChunkId, u64, Target)> = Vec::new();
         rechunk(
             &old,

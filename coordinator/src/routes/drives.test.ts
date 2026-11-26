@@ -34,7 +34,16 @@ async function newDrive(authorization: string, id: Hex, key: Hex = wrappedKey(1)
 
 /** Drive `id` as the Members of `workspaceId` see it. */
 function record(workspaceId: string, id: Hex, key: Hex = wrappedKey(1), at: unknown = null) {
-  return { workspaceId, driveId: id, generation: 1, wrappedKey: key, head: at };
+  return {
+    workspaceId,
+    driveId: id,
+    generation: 1,
+    wrappedKey: key,
+    previousKeys: [],
+    needsGeneration: false,
+    agents: [],
+    head: at,
+  };
 }
 
 describe("POST /v1/drives", () => {

@@ -10,6 +10,13 @@
 //! { "type": "head", "head": { "txSeq": 42, "offset": 0, "length": 120 } }
 //! ```
 //!
+//! It also says the Drive's Drive Key Generation, after the Head when the socket opens and
+//! again whenever it changes or the Drive comes to need a new one (ADR-0017):
+//!
+//! ```json
+//! { "type": "generation", "generation": 2, "needsGeneration": false }
+//! ```
+//!
 //! `{ "type": "ask" }` asks what the Head is now, and the answer comes in that same order.
 //! [`LiveSync`] turns these into [`Heard`]s for a [`DriveView`](crate::view::DriveView).
 //!
@@ -204,6 +211,11 @@ enum LiveBody {
     Current {
         head: Option<HeadBody>,
     },
+    #[serde(rename_all = "camelCase")]
+    Generation {
+        generation: u32,
+        needs_generation: bool,
+    },
     /// A message a later Coordinator sends that this client doesn't know.
     #[serde(other)]
     Other,
@@ -216,6 +228,13 @@ fn parse(text: &str) -> Result<Option<Heard>, CoordinatorError> {
     Ok(match body {
         LiveBody::Head { head } => Some(Heard::Moved(Head::from(head))),
         LiveBody::Current { head } => Some(Heard::Current(head.map(Head::from))),
+        LiveBody::Generation {
+            generation,
+            needs_generation,
+        } => Some(Heard::Generation {
+            generation,
+            needed: needs_generation,
+        }),
         LiveBody::Other => None,
     })
 }
@@ -313,6 +332,31 @@ mod tests {
         assert_eq!(
             live.next(wait).await.unwrap(),
             Some(Heard::Current(Some(head(42))))
+        );
+    }
+
+    #[tokio::test]
+    async fn hears_the_drive_key_generation_and_whether_it_needs_a_new_one() {
+        let url = coordinator(|mut socket| async move {
+            socket
+                .send(text(
+                    r#"{"type":"generation","generation":2,"needsGeneration":true}"#,
+                ))
+                .await
+                .unwrap();
+            while socket.next().await.is_some() {}
+        })
+        .await;
+        let client = CoordinatorClient::new(&url, TOKEN.to_string());
+
+        let mut live = client.live_sync(&[0xab; 32]).await.unwrap();
+
+        assert_eq!(
+            live.next(Duration::from_secs(5)).await.unwrap(),
+            Some(Heard::Generation {
+                generation: 2,
+                needed: true
+            })
         );
     }
 

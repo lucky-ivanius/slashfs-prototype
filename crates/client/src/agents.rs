@@ -28,12 +28,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use slashfs_core::coordinator::{
     AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorClient, CoordinatorError, DriveAccess,
-    NewAgent,
+    NewAgent, NewGeneration,
 };
 use slashfs_core::crypto::agent::{AgentSecretKey, seal_drive_key};
 use slashfs_core::{Drive, Head};
 
 use crate::drives::{self, DriveDirectory, HeadDirectory, LiveConnection, NameProblem, NamedDrive};
+use crate::generations::{KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::Services;
 
@@ -318,7 +319,7 @@ pub fn create(
                     &public_key,
                     &drive.drive.id,
                     drive.generation,
-                    &drive.drive.key,
+                    drive.drive.keys.newest(),
                     &drive.name,
                 )?,
             })
@@ -424,8 +425,33 @@ impl HeadDirectory for AgentConnection {
         drives::coordinator_head(&self.runtime, &self.client, drive_id)
     }
 
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        drives::coordinator_move_head(&self.runtime, &self.client, drive_id, expected, head)
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()> {
+        drives::coordinator_move_head(
+            &self.runtime,
+            &self.client,
+            drive_id,
+            expected,
+            head,
+            generation,
+        )
+    }
+
+    fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys> {
+        let record = self
+            .runtime
+            .block_on(self.client.get_agent_drive(drive_id))
+            .map_err(|e| refused(e.into()))?;
+        Ok(SealedKeys::from(&record))
+    }
+
+    fn add_generation(&self, _drive_id: &[u8; 32], _generation: &NewGeneration) -> Result<()> {
+        anyhow::bail!("an Agent can't make a Drive Key Generation")
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
@@ -442,23 +468,24 @@ impl HeadDirectory for AgentConnection {
 /// or an error if the Coordinator fails.
 pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<NamedDrive>> {
     let records = directory.drives().map_err(refused)?;
+    let opener = KeyOpener::agent(Arc::clone(&token.secret_key));
     records
         .into_iter()
         .map(|record| {
-            let opened = token
-                .secret_key
-                .open_drive_key(&record.drive_id, record.generation, &record.sealed_key)
+            let opened = opener
+                .open(&record.drive_id, &SealedKeys::from(&record))
                 .map_err(|_| AgentError::KeyDoesNotOpen)?;
             Ok(NamedDrive {
                 name: opened.name,
                 drive: Drive {
                     id: record.drive_id,
-                    key: opened.key,
+                    keys: opened.keys,
                 },
                 head: record.head,
                 workspace_id: record.workspace_id,
                 generation: record.generation,
                 access: record.access,
+                opener: opener.clone(),
             })
         })
         .collect()

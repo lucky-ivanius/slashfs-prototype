@@ -18,6 +18,8 @@
 //!   Drive on the account.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
 //!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
+//!   A Commit sealed with an older Drive Key Generation is sealed again with the newest
+//!   ([`crate::generations`]).
 //!   [`HeadDirectory::live_sync`] hears each move, for a mount to follow. A mount needs only
 //!   a [`HeadDirectory`], which an Agent's Coordinator connection also is
 //!   ([`crate::agents`]).
@@ -32,13 +34,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentRecord, CoordinatorClient, CoordinatorError, CreatedAgent, DriveAccess,
-    DriveRecord, LiveSync, NewAgent, NewDrive, WorkspaceRecord,
+    DriveRecord, LiveSync, NewAgent, NewDrive, NewGeneration, WorkspaceRecord,
 };
-use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
+use slashfs_core::crypto::{DriveKeys, KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::view::Heard;
 use slashfs_core::{Drive, Head, HeadStore};
 
 use crate::devices::DeviceId;
+use crate::generations::{self, KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::{Network, Services};
 use crate::recovery::RecoveryKey;
@@ -78,10 +81,26 @@ impl Listing {
 pub trait HeadDirectory: Send + Sync {
     /// A Drive's Head now, or `None` before its first Commit.
     fn head(&self, drive_id: &[u8; 32]) -> Result<Option<Head>>;
-    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap. Fails with
-    /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`, and with
+    /// Moves a Drive's Head from `expected` to `head` by compare-and-swap, for a Commit
+    /// sealed with Drive Key Generation `generation`. Fails with
+    /// [`CoordinatorError::HeadMoved`] if the Head is no longer `expected`, with
+    /// [`CoordinatorError::OldGeneration`] if the Drive is at a newer generation, and with
     /// [`CoordinatorError::ReadOnly`] for a read-only Agent.
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()>;
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()>;
+    /// A Drive's keys as the Coordinator keeps them for the caller, at its newest Drive Key
+    /// Generation.
+    fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys>;
+    /// Stores a Drive's next Drive Key Generation. Fails with
+    /// [`CoordinatorError::OldGeneration`] if another app made it first or the Drive needs
+    /// none, with [`CoordinatorError::AgentsChanged`] if it isn't sealed to exactly the
+    /// Drive's Agents, and always for an Agent.
+    fn add_generation(&self, drive_id: &[u8; 32], generation: &NewGeneration) -> Result<()>;
     /// Opens Live Sync for a Drive: a connection on which its Durable Object says what the
     /// Head is now, then each Head move, in the order the Head moved (SPEC §5.6).
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>>;
@@ -247,8 +266,32 @@ impl HeadDirectory for CoordinatorDirectory {
         coordinator_head(&self.runtime, &self.client, drive_id)
     }
 
-    fn move_head(&self, drive_id: &[u8; 32], expected: Option<Head>, head: Head) -> Result<()> {
-        coordinator_move_head(&self.runtime, &self.client, drive_id, expected, head)
+    fn move_head(
+        &self,
+        drive_id: &[u8; 32],
+        expected: Option<Head>,
+        head: Head,
+        generation: u32,
+    ) -> Result<()> {
+        coordinator_move_head(
+            &self.runtime,
+            &self.client,
+            drive_id,
+            expected,
+            head,
+            generation,
+        )
+    }
+
+    fn sealed_keys(&self, drive_id: &[u8; 32]) -> Result<SealedKeys> {
+        let record = self.runtime.block_on(self.client.get_drive(drive_id))?;
+        Ok(SealedKeys::from(&record))
+    }
+
+    fn add_generation(&self, drive_id: &[u8; 32], generation: &NewGeneration) -> Result<()> {
+        self.runtime
+            .block_on(self.client.add_generation(drive_id, generation))?;
+        Ok(())
     }
 
     fn live_sync(&self, drive_id: &[u8; 32]) -> Result<Box<dyn LiveConnection>> {
@@ -272,8 +315,9 @@ pub(crate) fn coordinator_move_head(
     drive_id: &[u8; 32],
     expected: Option<Head>,
     head: Head,
+    generation: u32,
 ) -> Result<()> {
-    Ok(runtime.block_on(client.move_head(drive_id, expected, head))?)
+    Ok(runtime.block_on(client.move_head(drive_id, expected, head, generation))?)
 }
 
 /// Opens Live Sync through `client`, a person's or an Agent's.
@@ -308,9 +352,12 @@ impl LiveConnection for CoordinatorLive {
 }
 
 /// Drives' Heads, through the Coordinator: the [`HeadStore`] a mount's Committer, or a seed,
-/// moves them with. `P` is a reference or a pointer to a [`HeadDirectory`].
+/// moves them with. `P` is a reference or a pointer to a [`HeadDirectory`]. When a Head move
+/// is refused because the Drive has a newer Drive Key Generation, it opens the newest keys
+/// with its [`KeyOpener`].
 pub struct DriveHeads<P> {
     directory: P,
+    opener: KeyOpener,
 }
 
 impl<P> DriveHeads<P>
@@ -318,9 +365,9 @@ where
     P: std::ops::Deref + Send + Sync,
     P::Target: HeadDirectory,
 {
-    /// The Heads `directory` keeps.
-    pub fn new(directory: P) -> Self {
-        Self { directory }
+    /// The Heads `directory` keeps, for Drives whose keys `opener` opens.
+    pub fn new(directory: P, opener: KeyOpener) -> Self {
+        Self { directory, opener }
     }
 }
 
@@ -334,16 +381,23 @@ where
         drive_id: &[u8; 32],
         expected: Option<Head>,
         head: Head,
+        generation: u32,
     ) -> slashfs_core::Result<()> {
         self.directory
-            .move_head(drive_id, expected, head)
+            .move_head(drive_id, expected, head, generation)
             .map_err(|e| match e.downcast_ref::<CoordinatorError>() {
                 Some(CoordinatorError::HeadMoved { current }) => {
                     slashfs_core::Error::HeadMoved { current: *current }
                 }
                 Some(CoordinatorError::ReadOnly(_)) => slashfs_core::Error::ReadOnly,
+                Some(CoordinatorError::OldGeneration(_)) => slashfs_core::Error::OldGeneration,
                 _ => slashfs_core::Error::Coordinator(e.into()),
             })
+    }
+
+    fn newest_keys(&self, drive_id: &[u8; 32]) -> slashfs_core::Result<DriveKeys> {
+        generations::newest(&*self.directory, &self.opener, drive_id)
+            .map_err(|e| slashfs_core::Error::Coordinator(e.into()))
     }
 }
 
@@ -391,6 +445,8 @@ pub struct NamedDrive {
     /// What the caller may do with it: a Member always reads and writes, and a read-only
     /// Agent's mount is read-only.
     pub access: DriveAccess,
+    /// What opens its keys at later Drive Key Generations, on this device.
+    pub opener: KeyOpener,
 }
 
 /// Why making or recovering a Drive failed, for a front end to tell apart. The CLI shows
@@ -488,7 +544,7 @@ const FIRST_GENERATION: u32 = 1;
 struct OpenWorkspace {
     id: String,
     generation: u32,
-    key: WorkspaceKey,
+    key: Arc<WorkspaceKey>,
 }
 
 impl OpenWorkspace {
@@ -519,7 +575,7 @@ impl Unlocked {
             Some(OpenWorkspace {
                 id: w.workspace_id.clone(),
                 generation: w.generation,
-                key,
+                key: Arc::new(key),
             })
         });
         let mut drives = Vec::with_capacity(listing.drives.len());
@@ -527,29 +583,29 @@ impl Unlocked {
         for record in listing.drives {
             // Each Drive Key unwraps only under its own Workspace's key, for its own Drive ID
             // and generation, so the Coordinator can't swap one Drive's key for another's.
-            let unwrapped = personal
+            // The older generations open under the newest.
+            let opened = personal
                 .as_ref()
                 .filter(|w| w.id == record.workspace_id)
                 .and_then(|w| {
-                    w.key
-                        .unwrap_drive_key(
-                            &w.at(record.generation),
-                            &record.drive_id,
-                            &record.wrapped_key,
-                        )
-                        .ok()
+                    let opener = KeyOpener::member(&w.id, Arc::clone(&w.key));
+                    let opened = opener
+                        .open(&record.drive_id, &SealedKeys::from(&record))
+                        .ok()?;
+                    Some((opener, opened))
                 });
-            match unwrapped {
-                Some(unwrapped) => drives.push(NamedDrive {
-                    name: unwrapped.name,
+            match opened {
+                Some((opener, opened)) => drives.push(NamedDrive {
+                    name: opened.name,
                     drive: Drive {
                         id: record.drive_id,
-                        key: unwrapped.key,
+                        keys: opened.keys,
                     },
                     head: record.head,
                     workspace_id: record.workspace_id,
                     generation: record.generation,
                     access: DriveAccess::ReadWrite,
+                    opener,
                 }),
                 None => unopened += 1,
             }
@@ -596,7 +652,7 @@ fn set_up_account(
     let workspace = OpenWorkspace {
         id: user_id.to_string(),
         generation: FIRST_GENERATION,
-        key: WorkspaceKey::generate(),
+        key: Arc::new(WorkspaceKey::generate()),
     };
     let wrapped = master.wrap_workspace_key(&workspace.id, &workspace.key)?;
     directory
@@ -668,7 +724,7 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
     let wrapped = workspace.key.wrap_drive_key(
         &workspace.at(workspace.generation),
         &drive.id,
-        &drive.key,
+        drive.keys.newest(),
         name,
     )?;
     directory
@@ -686,6 +742,7 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
         workspace_id: workspace.id.clone(),
         generation: workspace.generation,
         access: DriveAccess::ReadWrite,
+        opener: KeyOpener::member(&workspace.id, Arc::clone(&workspace.key)),
     })
 }
 
