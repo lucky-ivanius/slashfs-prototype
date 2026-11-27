@@ -18,5 +18,5 @@ The Coordinator checks membership on every request from its own cache. On a miss
 - The alpha release turns "Allow user-created organizations" off in Clerk, so the alpha is personal Workspaces only. Development builds turn it on.
 - Clerk's free plan covers 100 retained Organizations with up to 20 members each.
 - The Coordinator hands out public keys, and the alpha trusts it to hand out the right ones. A Coordinator that swapped in its own key could be given a Workspace Key.
-- A Member added or removed in Clerk's dashboard takes effect without the app. Removal reaches a cache that missed the webhook within 5 minutes.
+- A Member added or removed in Clerk's dashboard takes effect without the app. Members added through the app join by an Invitation the Coordinator keeps (ADR-0022). Removal reaches a cache that missed the webhook within 5 minutes.
 - Drives made before this decision, wrapped straight under the Master Key, are not migrated. None exists on mainnet.
