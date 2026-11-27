@@ -7,9 +7,12 @@
  *   One taken already, by its `svix-id`, is refused with 409 `webhook_replayed`. Either way
  *   nothing changes.
  *
- * Only `organizationMembership.deleted` does anything: the Member it names is removed from
- * the Workspace that is the Organization (`services/removal.ts`). Every other event is taken
- * and ignored, so Clerk doesn't send it again.
+ * Two events do something. `organizationMembership.deleted` removes the Member it names from
+ * the Workspace that is the Organization (`services/removal.ts`).
+ * `organizationMembership.created`, sent once someone accepts an invitation or is added in
+ * Clerk's dashboard, lets them reach the Workspace at once and records them as waiting for its
+ * Workspace Key (`services/invitations.ts`, ADR-0022). Every other event is taken and ignored,
+ * so Clerk doesn't send it again.
  */
 
 import { verifyWebhook } from "@clerk/backend/webhooks";
@@ -17,11 +20,15 @@ import { Hono } from "hono";
 
 import { CoordinatorError } from "../lib/errors.ts";
 import { isObject } from "../lib/validate.ts";
+import { memberJoined } from "../services/invitations.ts";
 import { removeMember } from "../services/removal.ts";
 import type { AppEnv } from "../types.ts";
 
 /** The event Clerk sends when an account leaves an Organization. */
 const MEMBERSHIP_DELETED = "organizationMembership.deleted";
+
+/** The event Clerk sends when an account joins an Organization. */
+const MEMBERSHIP_CREATED = "organizationMembership.created";
 
 export const webhooks = new Hono<AppEnv>().post("/v1/webhooks/clerk", async (c) => {
   let event: { type: string; data: unknown };
@@ -36,16 +43,16 @@ export const webhooks = new Hono<AppEnv>().post("/v1/webhooks/clerk", async (c) 
       "this webhook isn't one Clerk signed in the last 5 minutes; nothing was changed",
     );
   }
-  if (event.type !== MEMBERSHIP_DELETED) {
+  if (event.type !== MEMBERSHIP_DELETED && event.type !== MEMBERSHIP_CREATED) {
     return c.body(null, 204);
   }
-  const removed = removedMember(event.data);
+  const member = namedMember(event.data);
   // The signature covers the ID, and the check above fails without one.
   const messageId = c.req.header("svix-id");
   if (messageId === undefined) {
     throw new CoordinatorError(400, "bad_webhook", "the webhook has no ID; nothing was changed");
   }
-  const workspace = c.env.WORKSPACE_STATE.getByName(removed.workspaceId);
+  const workspace = c.env.WORKSPACE_STATE.getByName(member.workspaceId);
   if (!(await workspace.claimWebhook(messageId, Date.now()))) {
     throw new CoordinatorError(
       409,
@@ -54,9 +61,13 @@ export const webhooks = new Hono<AppEnv>().post("/v1/webhooks/clerk", async (c) 
     );
   }
   try {
-    await removeMember(c.env, removed.workspaceId, removed.userId);
+    await (event.type === MEMBERSHIP_DELETED ? removeMember : memberJoined)(
+      c.env,
+      member.workspaceId,
+      member.userId,
+    );
   } catch (error) {
-    // So Clerk's retry finishes the removal.
+    // So Clerk's retry finishes it.
     await workspace.releaseWebhook(messageId);
     throw error;
   }
@@ -64,11 +75,11 @@ export const webhooks = new Hono<AppEnv>().post("/v1/webhooks/clerk", async (c) 
 });
 
 /**
- * The Organization and the user an `organizationMembership.deleted` event names.
+ * The Organization and the user an `organizationMembership` event names.
  *
  * @throws {CoordinatorError} 400 `bad_webhook` if it names neither.
  */
-function removedMember(data: unknown): { workspaceId: string; userId: string } {
+function namedMember(data: unknown): { workspaceId: string; userId: string } {
   const organization = isObject(data) ? data.organization : undefined;
   const user = isObject(data) ? data.public_user_data : undefined;
   const workspaceId = isObject(organization) ? organization.id : undefined;

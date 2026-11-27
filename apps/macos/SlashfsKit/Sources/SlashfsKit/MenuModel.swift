@@ -80,10 +80,7 @@ public final class MenuModel {
     public internal(set) var isInvitingMember = false
     /// The email address "Invite Member…" last invited, until the window asks for another.
     public internal(set) var invitedMember: String?
-    /// The shared Workspaces the user accepted an invitation to that this Mac doesn't open
-    /// yet, by ID, with their names. Each waits for an Admin's app to seal its key.
-    public internal(set) var joining: [String: String] = [:]
-    /// The invitations being accepted or declined, by Workspace ID.
+    /// The invitations being declined, by Workspace ID.
     public internal(set) var answeringInvitations: Set<String> = []
 
     @ObservationIgnored let client: (any SlashfsClient)?
@@ -134,12 +131,18 @@ public final class MenuModel {
     @ObservationIgnored let refreshInterval: Duration
     /// Lists the Drives again every `refreshInterval`, for as long as the app runs.
     @ObservationIgnored var refreshing: Task<Void, Never>?
+    /// How often the Drives are listed again after the user opens an invitation's link, until
+    /// Clerk says they joined.
+    @ObservationIgnored let acceptCheckInterval: Duration
+    /// Lists the Drives again while the user accepts an invitation in the browser.
+    @ObservationIgnored var followingAccept: Task<Void, Never>?
 
     /// A model over `client`, which keeps the Drives' toggles in `toggles`, how far setting
     /// up went in `progress`, and words times and sizes with `format`. `launchAtLogin` is
     /// the login job, if the app has one. `notify` posts a notification. `ownerCheck` asks for
     /// the Mac's login password or Touch ID before the Recovery Key shows, and `copy` puts it
-    /// on the pasteboard. The Drives are listed again every `refreshEvery` while signed in.
+    /// on the pasteboard. The Drives are listed again every `refreshEvery` while signed in, and
+    /// every `acceptCheckEvery` while the user accepts an invitation in the browser.
     /// `openURL` shows a web page in the default browser, or a folder in Finder.
     public init(
         client: any SlashfsClient, toggles: any MountToggles,
@@ -149,9 +152,11 @@ public final class MenuModel {
         ownerCheck: (any OwnerCheck)? = nil,
         copy: @escaping @MainActor (String) -> Void = { _ in },
         refreshEvery: Duration = .seconds(5 * 60),
+        acceptCheckEvery: Duration = .seconds(10),
         openURL: @escaping @MainActor (URL) -> Void
     ) {
         refreshInterval = refreshEvery
+        acceptCheckInterval = acceptCheckEvery
         self.client = client
         self.toggles = toggles
         keptProgress = progress
@@ -177,6 +182,7 @@ public final class MenuModel {
         copy = { _ in }
         openURL = { _ in }
         refreshInterval = .seconds(5 * 60)
+        acceptCheckInterval = .seconds(10)
         signIn = .unavailable(Self.detail(of: error))
         toggledOn = []
     }
@@ -349,7 +355,7 @@ public final class MenuModel {
         case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryKey, .NothingToRecover,
             .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives,
             .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid, .WorkspacesOff, .NotAdmin,
-            .InvitationNotFound, .AccountNotSetUp, nil:
+            nil:
             .signInFailed(String(describing: error))
         }
     }
@@ -449,13 +455,13 @@ extension MenuModel {
             [.label(String(localized: "Couldn't unmount \(drive)")), .label(Self.cut(detail))]
         case .mountsUnwatched(let detail):
             [.label(String(localized: "slashfs can't show upload status")), .label(Self.cut(detail))]
-        case .invitationGone(let workspace):
+        case .invitationLinkMissing(let workspace):
             [
-                .label(String(localized: "The invitation to \(workspace) is gone")),
-                .label(String(localized: "It may have been declined on another Mac")),
+                .label(String(localized: "Accept the invitation to \(workspace) from its email")),
+                .label(String(localized: "Look for an email inviting you to \(workspace)")),
             ]
         case .invitationFailed(let workspace, let detail):
-            [.label(String(localized: "Couldn't answer the invitation to \(workspace)")), .label(Self.cut(detail))]
+            [.label(String(localized: "Couldn't decline the invitation to \(workspace)")), .label(Self.cut(detail))]
         }
     }
 

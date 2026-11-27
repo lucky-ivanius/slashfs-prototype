@@ -2,6 +2,12 @@ import Foundation
 import SlashfsKit
 import Testing
 
+/// Where a model opened web pages, in order.
+@MainActor
+final class OpenedURLs {
+    var urls: [URL] = []
+}
+
 /// Shared Workspaces in the menu and their windows (SPEC §5.8, ADR-0016, ADR-0022): Drives
 /// grouped by Workspace once the account belongs to a shared one, "New Workspace…",
 /// "Invite Member…" for an Admin, and the invitations waiting for the account.
@@ -221,7 +227,8 @@ struct MenuModelWorkspacesTests {
 
     static let invitation = InvitationInfo(
         workspaceId: "org_acme", workspaceName: "Acme", invitedByName: "Alice Admin",
-        invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
+        invitedAt: Date(timeIntervalSince1970: 1_780_000_000),
+        acceptUrl: "https://accounts.clerk.test/accept-invitation?ticket=1")
 
     @Test func anInvitationShowsTheWorkspacesNameAndWhoSentItWithAcceptAndDecline() async {
         client.have([Self.notes])
@@ -244,7 +251,7 @@ struct MenuModelWorkspacesTests {
         client.invite([
             InvitationInfo(
                 workspaceId: "org_acme", workspaceName: "Acme", invitedByName: nil,
-                invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
+                invitedAt: Date(timeIntervalSince1970: 1_780_000_000), acceptUrl: nil)
         ])
         let model = await started()
 
@@ -258,22 +265,36 @@ struct MenuModelWorkspacesTests {
             })
     }
 
-    @Test func acceptingJoinsAndWaitsForAnAdminUntilTheWorkspaceOpensHere() async {
+    @Test func acceptingOpensClerksLinkAndSaysJoiningOnceClerkHasTheUserJoin() async throws {
         client.have([Self.notes])
         client.invite([Self.invitation])
-        let model = await started()
+        let opened = OpenedURLs()
+        let model = MenuModel(
+            client: client, toggles: MemoryToggles(), progress: MemoryOnboarding(),
+            format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
+            acceptCheckEvery: .milliseconds(10), openURL: { opened.urls.append($0) })
+        await model.start()
 
         let accepted = await model.acceptInvitation("org_acme")
 
         #expect(accepted)
-        #expect(client.acceptedInvitations == ["org_acme"])
+        #expect(opened.urls.map(\.absoluteString) == [Self.invitation.acceptUrl])
+        #expect(titles(model).contains("Invitation to Acme"), "until Clerk says they joined")
+
+        // They accept in Clerk's pages in the browser; the menu checks again soon.
+        let acme = WorkspaceInfo(id: "org_acme", name: "Acme", personal: false, admin: false)
+        client.joinInClerk([acme])
+        for _ in 0..<200 where !titles(model).contains("Joining Acme…") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let shown = titles(model)
         #expect(!shown.contains("Invitation to Acme"))
         #expect(shown.contains("Joining Acme…"))
         #expect(shown.contains("Its Drives show once an Admin’s slashfs lets you in"))
 
         // An Admin's app sealed the Workspace Key, and the next listing opens it.
-        client.belong(to: [WorkspaceInfo(id: "org_acme", name: "Acme", personal: false, admin: false)])
+        client.joinInClerk([])
+        client.belong(to: [acme])
         client.have([Self.notes, Self.plans])
         await model.refresh()
 
@@ -294,24 +315,20 @@ struct MenuModelWorkspacesTests {
         #expect(!titles(model).contains("Joining Acme…"))
     }
 
-    @Test func anInvitationThatCantBeAcceptedSaysWhyInTheMenu() async {
+    @Test func anInvitationWithNoLinkSaysToAcceptItFromClerksEmail() async {
         client.have([Self.notes])
-        client.invite([Self.invitation])
-        client.failAcceptingInvitations(with: .InvitationNotFound)
+        client.invite([
+            InvitationInfo(
+                workspaceId: "org_acme", workspaceName: "Acme", invitedByName: nil,
+                invitedAt: Date(timeIntervalSince1970: 1_780_000_000), acceptUrl: nil)
+        ])
         let model = await started()
 
         let accepted = await model.acceptInvitation("org_acme")
 
         #expect(!accepted)
-        #expect(model.problem == .invitationGone(workspace: "Acme"))
-        #expect(titles(model).contains("The invitation to Acme is gone"))
-        #expect(!titles(model).contains("Joining Acme…"))
-
-        client.failAcceptingInvitations(with: .AccountNotSetUp)
-        _ = await model.acceptInvitation("org_acme")
-        #expect(
-            model.problem
-                == .invitationFailed(workspace: "Acme", "Finish setting up slashfs on this Mac first"))
+        #expect(model.problem == .invitationLinkMissing(workspace: "Acme"))
+        #expect(titles(model).contains("Accept the invitation to Acme from its email"))
     }
 
     @Test func theMenuListsTheDrivesAgainEveryFewMinutesSoNewInvitationsShow() async throws {

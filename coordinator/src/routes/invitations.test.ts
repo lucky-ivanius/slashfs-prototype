@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { FakeClerk } from "../test/clerk.ts";
+import { ACCEPTING_USER, FakeClerk } from "../test/clerk.ts";
 import { call, head } from "../test/drives.ts";
 import { withClerkJwks } from "../test/sign-in.ts";
+import { membershipCreated, sendWebhook } from "../test/webhooks.ts";
 import {
   accept,
   addMember,
@@ -145,6 +146,7 @@ describe("an invitation", () => {
           name: "Acme",
           invitedBy: { userId: alice.userId, name: "Alice Admin" },
           invitedAt: expect.any(Number),
+          acceptUrl: expect.stringMatching(/^https:\/\//),
         },
       ],
     });
@@ -172,11 +174,16 @@ describe("an invitation", () => {
 
     await invite(alice, workspaceId, unverified.email);
 
+    const [invitation] = clerk.invitationsTo(workspaceId);
     for (const account of [unverified, other]) {
       expect(await json(call("GET", "/v1/invitations", account))).toEqual({ invitations: [] });
-      const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, account);
-      expect(accepted.status).toBe(404);
-      expect(await accepted.json()).toMatchObject({ error: "invitation_not_found" });
+      const opened = await fetch(
+        `https://accounts.clerk.test/accept-invitation?ticket=${invitation?.id}`,
+        {
+          headers: { [ACCEPTING_USER]: account.userId },
+        },
+      );
+      expect(opened.status).toBe(400);
     }
     expect(clerk.organizations[0]?.members.has(unverified.userId)).toBe(false);
   });
@@ -191,51 +198,48 @@ describe("an invitation", () => {
     expect(declined.status).toBe(204);
     expect(clerk.invitationsTo(workspaceId)).toEqual([]);
     expect(await json(call("GET", "/v1/invitations", bob))).toEqual({ invitations: [] });
-    const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, bob);
-    expect(accepted.status).toBe(404);
+    const [revoked] = clerk.invitationsTo(workspaceId, "revoked");
+    const opened = await fetch(
+      `https://accounts.clerk.test/accept-invitation?ticket=${revoked?.id}`,
+      {
+        headers: { [ACCEPTING_USER]: bob.userId },
+      },
+    );
+    expect(opened.status).toBe(400);
     expect(clerk.organizations[0]?.members.has(bob.userId)).toBe(false);
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
     const again = await call("DELETE", `/v1/invitations/${workspaceId}`, bob);
     expect(again.status).toBe(204);
   });
 
-  it("is gone once its sender is no longer an Admin, and adds nobody", async () => {
-    const { alice, workspaceId } = await admin();
-    const bob = await newAccount(clerk, "invitee");
-    await invite(alice, workspaceId, bob.email);
-    clerk.organizations[0]?.members.set(alice.userId, "org:member");
-    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
-
-    const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, bob);
-
-    expect(accepted.status).toBe(404);
-    expect(await accepted.json()).toMatchObject({ error: "invitation_not_found" });
-    expect(clerk.organizations[0]?.members.has(bob.userId)).toBe(false);
-    expect(await json(call("GET", "/v1/invitations", bob))).toEqual({ invitations: [] });
-  });
-
-  it("can't be accepted by an account that hasn't set slashfs up", async () => {
+  it("lets an account that hasn't set slashfs up accept, and waits for its public key", async () => {
     const { alice, workspaceId } = await admin();
     const dave = await newAccount(clerk, "invitee", { setUp: false });
     await invite(alice, workspaceId, dave.email);
 
-    const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, dave);
+    await accept(dave, workspaceId);
 
-    expect(accepted.status).toBe(409);
-    expect(await accepted.json()).toMatchObject({ error: "account_not_set_up" });
-    expect(clerk.organizations[0]?.members.has(dave.userId)).toBe(false);
-    expect(await json(call("GET", "/v1/invitations", dave))).toMatchObject({
-      invitations: [{ workspaceId }],
+    expect(clerk.organizations[0]?.members.get(dave.userId)).toBe("org:member");
+    expect(await json(call("GET", "/v1/workspaces", alice))).toMatchObject({
+      workspaces: [{ newMembers: [] }],
+    });
+    const stored = await call("PUT", "/v1/account/key", {
+      ...dave,
+      body: { publicKey: dave.publicKey },
+    });
+    expect(stored.status).toBe(200);
+    expect(await json(call("GET", "/v1/workspaces", alice))).toMatchObject({
+      workspaces: [{ newMembers: [{ userId: dave.userId }] }],
     });
   });
 });
 
 describe("accepting an invitation", () => {
-  it("makes the account a Member in Clerk, who waits for an Admin to seal the Workspace Key", async () => {
+  it("in Clerk makes the account a Member, who waits for an Admin to seal the Workspace Key", async () => {
     const { alice, workspaceId } = await admin();
     const bob = await newAccount(clerk, "invitee");
     await invite(alice, workspaceId, bob.email);
-    // Bob's answer from Clerk is kept from before he accepted.
+    // Bob's answer from Clerk is kept from before he accepted; Clerk's webhook drops it.
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
 
     await accept(bob, workspaceId);
@@ -345,7 +349,15 @@ describe("an invitation sent from Clerk's dashboard", () => {
     clerk.invite(workspaceId, bob.email);
 
     expect(await json(call("GET", "/v1/invitations", bob))).toEqual({
-      invitations: [{ workspaceId, name: "Acme", invitedBy: null, invitedAt: expect.any(Number) }],
+      invitations: [
+        {
+          workspaceId,
+          name: "Acme",
+          invitedBy: null,
+          invitedAt: expect.any(Number),
+          acceptUrl: expect.any(String),
+        },
+      ],
     });
     await accept(bob, workspaceId);
 
@@ -369,8 +381,33 @@ describe("a Member added in Clerk's dashboard", () => {
   });
 });
 
+describe("Clerk's organizationMembership.created webhook", () => {
+  it("lets a Member who joined reach the Workspace at once, and an Admin seal its key", async () => {
+    const { alice, workspaceId } = await admin();
+    const bob = await newAccount(clerk, "invitee");
+    await invite(alice, workspaceId, bob.email);
+    expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
+    const [invitation] = clerk.invitationsTo(workspaceId);
+    await fetch(`https://accounts.clerk.test/accept-invitation?ticket=${invitation?.id}`, {
+      headers: { [ACCEPTING_USER]: bob.userId },
+    });
+    // Without the webhook, what Clerk said about Bob is kept for 5 minutes.
+    expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
+
+    const told = await sendWebhook(membershipCreated(workspaceId, bob.userId));
+
+    expect(told.status).toBe(204);
+    expect(await json(call("GET", "/v1/workspaces", alice))).toMatchObject({
+      workspaces: [{ newMembers: [{ userId: bob.userId }] }],
+    });
+    expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({
+      workspaces: [{ workspaceId, sealedKey: null }],
+    });
+  });
+});
+
 describe("adding a Member without their consent", () => {
-  it("is gone, with the lookup by email", async () => {
+  it("is gone, with the lookup by email and the Coordinator making Members", async () => {
     const { alice, workspaceId } = await admin();
     const bob = await newAccount(clerk, "invitee");
 
@@ -383,8 +420,12 @@ describe("adding a Member without their consent", () => {
       body: { generation: 1, sealedKey: sealedWorkspaceKey(2) },
     });
 
+    await invite(alice, workspaceId, bob.email);
+    const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, bob);
+
     expect(found.status).toBe(404);
     expect(added.status).toBe(404);
+    expect(accepted.status).toBe(404);
     expect(clerk.organizations[0]?.members.has(bob.userId)).toBe(false);
   });
 });

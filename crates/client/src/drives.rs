@@ -182,10 +182,6 @@ pub trait DriveDirectory: HeadDirectory {
     /// The invitations Clerk matched to the account's email addresses, to Workspaces it
     /// isn't a Member of.
     fn invitations(&self) -> Result<Vec<Invitation>>;
-    /// Accepts the account's invitation to `workspace_id`. Fails with
-    /// [`CoordinatorError::InvitationNotFound`] if there is none, and with
-    /// [`CoordinatorError::AccountNotSetUp`] before the account has a public key.
-    fn accept_invitation(&self, workspace_id: &str) -> Result<()>;
     /// Declines the account's invitation to `workspace_id`, which is then forgotten.
     fn decline_invitation(&self, workspace_id: &str) -> Result<()>;
     /// Keeps the Workspace Key of `workspace_id`, which the account is an Admin of, sealed
@@ -346,12 +342,6 @@ impl DriveDirectory for CoordinatorDirectory {
 
     fn invitations(&self) -> Result<Vec<Invitation>> {
         Ok(self.runtime.block_on(self.client.invitations())?)
-    }
-
-    fn accept_invitation(&self, workspace_id: &str) -> Result<()> {
-        Ok(self
-            .runtime
-            .block_on(self.client.accept_invitation(workspace_id))?)
     }
 
     fn decline_invitation(&self, workspace_id: &str) -> Result<()> {
@@ -1079,12 +1069,13 @@ pub fn recover(
         return Err(DriveError::NothingToRecover.into());
     }
     let can_create_workspaces = listing.can_create_workspaces;
+    let joining = workspaces::waiting_for_key(&listing);
     let unlocked = Unlocked::new(&master, listing);
     if unlocked.personal.is_none() {
         return Err(DriveError::WrongRecoveryKey.into());
     }
     keys.save(&user_id, &master)?;
-    Ok(DriveList::new(unlocked, can_create_workspaces))
+    Ok(DriveList::new(unlocked, can_create_workspaces, joining))
 }
 
 /// The user's Drive called `name`, with its Drive Key and Head.
@@ -1228,16 +1219,20 @@ pub struct DriveList {
     /// The invitations to shared Workspaces waiting for the account, from [`list`]. Empty
     /// from the other calls that list the Drives, and when they can't be read.
     pub invitations: Vec<workspaces::Invitation>,
+    /// The shared Workspaces the account joined that this Mac can't open yet, because no
+    /// Admin's app has sealed the Workspace Key to it. Their Drives list once one has.
+    pub joining: Vec<Workspace>,
 }
 
 impl DriveList {
-    fn new(unlocked: Unlocked, can_create_workspaces: bool) -> Self {
+    fn new(unlocked: Unlocked, can_create_workspaces: bool, joining: Vec<Workspace>) -> Self {
         Self {
             workspaces: unlocked.workspaces(),
             drives: unlocked.drives,
             unopened: unlocked.unopened,
             can_create_workspaces,
             invitations: Vec::new(),
+            joining,
         }
     }
 }
@@ -1283,13 +1278,18 @@ pub(crate) fn list_for_account(
                 workspaces: Vec::new(),
                 can_create_workspaces,
                 invitations: Vec::new(),
+                joining: Vec::new(),
             },
         ));
     };
     let joined = workspaces::joined(&listing);
+    let joining = workspaces::waiting_for_key(&listing);
     let unlocked = Unlocked::new(&master, listing);
     workspaces::seal_for_joined(directory, &unlocked, &joined);
-    Ok((user_id, DriveList::new(unlocked, can_create_workspaces)))
+    Ok((
+        user_id,
+        DriveList::new(unlocked, can_create_workspaces, joining),
+    ))
 }
 
 /// The account's Workspaces and Drives that this Mac's Master Key opens.

@@ -288,13 +288,13 @@ unwrapped keys. It provides:
     addresses, the newest per Workspace, leaving out Workspaces they belong to already:
     each one's `workspaceId`, `name`, `invitedBy` (null for one sent from Clerk's dashboard)
     and `invitedAt`. Nothing else of the Workspace shows.
-    `POST /v1/invitations/:workspaceId/accept` makes the caller an `org:member` in Clerk,
-    revokes the Invitation, drops their cache entry, and records them in the Workspace as
-    waiting for its key. An Invitation counts only while the Admin who sent it is still one;
-    one that doesn't is revoked and answers `invitation_not_found`, as does none at all.
-    `account_not_set_up` answers before the caller has a public key.
-    `DELETE /v1/invitations/:workspaceId` declines it, which revokes it. Accepting through
-    the link in Clerk's email makes the caller a Member too.
+    Each also has `acceptUrl`, the link Clerk's hosted pages accept it at, as in Clerk's
+    email. Accepting is Clerk's own workflow: the person opens the link and Clerk makes them
+    an `org:member`. The Coordinator never makes a Member itself.
+    `DELETE /v1/invitations/:workspaceId` declines it, which revokes it.
+  - Clerk's `organizationMembership.created` webhook, taken like the `deleted` one, drops the
+    new Member's cache entry, so they reach the Workspace at once, and records them as
+    waiting for its key.
   - A Member that Clerk counts but who has no Workspace Key at the Workspace's generation,
     because they accepted or were added in Clerk's dashboard, is recorded as waiting once
     they accept or list their Workspaces. For an Admin, `GET /v1/workspaces` lists those
@@ -638,8 +638,9 @@ so that it can stop a logout, restart or shutdown (§5.7).
   the invitation too.
 - **Invitations.** Each Invitation waiting for the user shows at the top of the menu as
   "Invitation to Acme", from the Admin who sent it, with Accept and Decline. Nothing else of
-  the Workspace shows. After Accept, the menu says it is joining the Workspace until an
-  Admin's app lets this Mac in, and its Drives then list. The app lists the Drives again
+  the Workspace shows. Accept opens Clerk's link in the browser, and the menu lists the Drives
+  every 10 seconds until Clerk says the user joined. It then says they are joining the
+  Workspace until an Admin's app lets this Mac in, and its Drives then list. The app lists the Drives again
   every 5 minutes while signed in, without the menu showing it, so new Invitations show and
   an Admin's app seals the Workspace Key to the Members who joined. If the Invitations can't
   be read, the Drives still list, with none.

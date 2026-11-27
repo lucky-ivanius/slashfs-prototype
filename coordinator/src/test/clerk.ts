@@ -5,8 +5,9 @@
  * answers in Clerk's shapes, so the Coordinator's real `@clerk/backend` client talks to it.
  *
  * Organization invitations (ADR-0022) are kept as Clerk keeps them: a user sees the pending
- * ones sent to their verified email addresses. Creating a membership leaves an invitation
- * pending, so the Coordinator revokes it itself.
+ * ones sent to their verified email addresses. Each has a `url`, the link Clerk's email
+ * carries. A request to it with {@link ACCEPTING_USER} as a header is that user opening the
+ * link and accepting in Clerk's hosted pages.
  *
  * A user the fake hasn't heard of exists, belongs to no Organization and may create them, so
  * tests that never think about Organizations need set nothing up.
@@ -56,6 +57,12 @@ export type FakeUser = {
   /** Whether the user may create Organizations: Clerk's "Allow user-created organizations". */
   createOrganizationEnabled: boolean;
 };
+
+/** Where the fake's invitation links point. */
+const ACCEPT = "https://accounts.clerk.test/accept-invitation";
+
+/** The header naming who opens an invitation link, as their Clerk session would. */
+export const ACCEPTING_USER = "x-fake-clerk-user";
 
 /** Clerk serves API keys without the API version in the path. */
 const API_KEYS = "https://api.clerk.com/api_keys";
@@ -159,6 +166,9 @@ export class FakeClerk {
       const request = new Request(input, init);
       const url = new URL(request.url);
       const base = `${url.origin}${url.pathname}`;
+      if (base === ACCEPT) {
+        return this.#acceptLink(request, url);
+      }
       if ([API_KEYS, USERS, ORGANIZATIONS].some((b) => base === b || base.startsWith(`${b}/`))) {
         if (this.failWith !== null) {
           return clerkError(this.failWith, "unexpected_error", "Clerk is failing on purpose");
@@ -167,6 +177,30 @@ export class FakeClerk {
       }
       return next(request);
     };
+  }
+
+  /**
+   * Accepts the invitation the link names, for the user the request names, as Clerk's hosted
+   * pages do once they sign in: only a pending one to their verified email address.
+   */
+  #acceptLink(request: Request, url: URL): Response {
+    const userId = request.headers.get(ACCEPTING_USER);
+    const invitation = this.invitations.find((i) => i.id === url.searchParams.get("ticket"));
+    const user = userId === null ? undefined : this.users.get(userId);
+    const organization = this.organizations.find((o) => o.id === invitation?.organizationId);
+    if (
+      invitation === undefined ||
+      invitation.status !== "pending" ||
+      user === undefined ||
+      !user.emailVerified ||
+      user.email.toLowerCase() !== invitation.email ||
+      organization === undefined
+    ) {
+      return clerkError(400, "invitation_not_valid", "this invitation can't be accepted");
+    }
+    invitation.status = "accepted";
+    organization.members.set(user.id, "org:member");
+    return new Response("joined", { status: 200 });
   }
 
   async #answer(request: Request, url: URL, base: string): Promise<Response> {
@@ -380,7 +414,7 @@ export class FakeClerk {
       status: invitation.status,
       public_metadata: {},
       private_metadata: invitation.privateMetadata,
-      url: null,
+      url: `${ACCEPT}?ticket=${invitation.id}`,
       public_organization_data:
         organization === undefined
           ? null

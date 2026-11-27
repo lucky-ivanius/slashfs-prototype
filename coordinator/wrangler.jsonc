@@ -19,7 +19,9 @@
 //     its "Invitation" email template on (Customization > Emails).
 //   - A webhook endpoint (Configure > Webhooks) at `<Worker URL>/v1/webhooks/clerk`, sending
 //     `organizationMembership.deleted`, so a Member removed in Clerk loses access at once
-//     (ADR-0017). Its signing secret is CLERK_WEBHOOK_SIGNING_SECRET, a secret.
+//     (ADR-0017), and `organizationMembership.created`, so a Member who accepts an invitation
+//     reaches the Workspace at once (ADR-0022). Its signing secret is
+//     CLERK_WEBHOOK_SIGNING_SECRET, a secret.
 // Production values are placeholders until the production Clerk instance exists.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",

@@ -164,7 +164,7 @@ impl Team {
     /// Workspace Key to him.
     fn add_bob(&self) {
         self.alice.invite(&self.acme.id, "bob@example.com").unwrap();
-        workspaces::accept(self.bob.directory.as_ref(), &self.acme.id).unwrap();
+        self.bob.directory.accept_in_clerk(&self.acme.id).unwrap();
         self.alice.workspaces();
     }
 }
@@ -193,6 +193,7 @@ fn an_invited_account_sees_only_the_workspaces_name_and_who_invited_it_until_it_
     assert_eq!(invitations.len(), 1);
     assert_eq!(invitations[0].workspace_id, team.acme.id);
     assert_eq!(invitations[0].workspace_name, "Acme");
+    assert!(invitations[0].accept_url.is_some());
     assert_eq!(
         team.bob.workspaces().len(),
         1,
@@ -206,9 +207,18 @@ fn an_admin_invites_an_account_which_accepts_and_once_an_admins_app_lists_it_mou
     let team = Team::new();
     team.alice.invite(&team.acme.id, "bob@example.com").unwrap();
 
-    workspaces::accept(team.bob.directory.as_ref(), &team.acme.id).unwrap();
+    team.bob.directory.accept_in_clerk(&team.acme.id).unwrap();
 
-    assert!(team.bob.invitations().is_empty());
+    let waiting = drives::list(team.bob.directory.as_ref(), &team.bob.keys).unwrap();
+    assert!(waiting.invitations.is_empty());
+    assert_eq!(
+        waiting
+            .joining
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<Vec<_>>(),
+        [team.acme.id.as_str()]
+    );
     assert_eq!(
         team.bob.drive_names(),
         ["Bob's"],
@@ -222,6 +232,7 @@ fn an_admin_invites_an_account_which_accepts_and_once_an_admins_app_lists_it_mou
     names.sort_unstable();
     assert_eq!(names, ["Bob's", "Plans"]);
     assert_eq!(bobs.unopened, 0);
+    assert!(bobs.joining.is_empty());
     assert_eq!(
         bobs.workspaces,
         [
@@ -349,14 +360,11 @@ fn a_declined_invitation_is_gone_and_adds_nobody() {
     team.alice.invite(&team.acme.id, "bob@example.com").unwrap();
 
     workspaces::decline(team.bob.directory.as_ref(), &team.acme.id).unwrap();
-    let accepted = workspaces::accept(team.bob.directory.as_ref(), &team.acme.id).unwrap_err();
+    let accepted = team.bob.directory.accept_in_clerk(&team.acme.id);
     team.alice.workspaces();
 
     assert!(team.bob.invitations().is_empty());
-    assert_eq!(
-        workspace_error(&accepted),
-        Some(&WorkspaceError::NoSuchInvitation)
-    );
+    assert!(accepted.is_err(), "the link no longer works");
     assert_eq!(team.bob.workspaces().len(), 1);
     assert_eq!(team.bob.drive_names(), ["Bob's"]);
 }
@@ -374,15 +382,10 @@ fn inviting_an_email_nobody_has_or_that_isnt_set_up_succeeds_the_same_and_adds_n
         team.alice.invite(&team.acme.id, "dave@example.com"),
         team.alice.invite(&team.acme.id, "bob@example.com"),
     ];
-    let accepted = workspaces::accept(&dave, &team.acme.id).unwrap_err();
-
     for result in invited {
         assert!(result.is_ok(), "{:#}", result.unwrap_err());
     }
-    assert_eq!(
-        workspace_error(&accepted),
-        Some(&WorkspaceError::AccountNotSetUp)
-    );
+    assert_eq!(dave.invitations().unwrap().len(), 1);
     assert_eq!(
         team.bob.workspaces().len(),
         1,
@@ -605,7 +608,7 @@ fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_wor
         "Carol's",
     );
     alice.invite(&team.acme.id, "carol@example.com").unwrap();
-    workspaces::accept(carol.directory.as_ref(), &team.acme.id).unwrap();
+    carol.directory.accept_in_clerk(&team.acme.id).unwrap();
     alice.workspaces();
     drives::create(carol.directory.as_ref(), &carol.keys, &team.acme.id, "Data").unwrap();
 

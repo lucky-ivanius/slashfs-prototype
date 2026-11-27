@@ -105,9 +105,9 @@ impl SecretStore for MemorySecrets {
 /// Generation, and Live Sync says so (ADR-0017). [`remove_in_clerk`](Self::remove_in_clerk)
 /// removes a Member as Clerk's webhook does: their Live Sync connections hear they were
 /// removed, and the Workspace and its Drives need a new generation. Members join by
-/// invitation (ADR-0022): an Admin invites an email address, the account with it accepts,
-/// and Admins then list it among the Workspace's new Members until one seals the Workspace
-/// Key to it.
+/// invitation (ADR-0022): an Admin invites an email address, the account with it accepts in
+/// Clerk ([`accept_in_clerk`](Self::accept_in_clerk)), and Admins then list it among the
+/// Workspace's new Members until one seals the Workspace Key to it.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -548,6 +548,27 @@ impl FakeDirectory {
         lock(&self.coordinator.live.connections).clear();
     }
 
+    /// Accepts the account's invitation to `workspace_id` in Clerk's hosted pages, as opening
+    /// its link does, which makes the account a Member with no Workspace Key yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails, as Clerk's pages do, if no invitation to it is waiting for the account.
+    pub fn accept_in_clerk(&self, workspace_id: &str) -> Result<()> {
+        let email = self.email();
+        let mut invitations = lock(&self.coordinator.invitations);
+        let waiting = |(to, i): &(String, Invitation)| {
+            Some(to) == email.as_ref() && i.workspace_id == workspace_id
+        };
+        if !invitations.iter().any(waiting) {
+            bail!("this invitation can't be accepted");
+        }
+        invitations.retain(|i| !waiting(i));
+        drop(invitations);
+        self.add_in_clerk(workspace_id, &self.user_id);
+        Ok(())
+    }
+
     /// The account's email address in lowercase, where its invitations go.
     fn email(&self) -> Option<String> {
         lock(&self.coordinator.accounts)
@@ -828,6 +849,9 @@ impl DriveDirectory for FakeDirectory {
                 invited_by: Some(self.user_id.clone()),
                 invited_by_name,
                 invited_at_ms,
+                accept_url: Some(format!(
+                    "https://accounts.clerk.invalid/accept-invitation?ticket={invited_at_ms}"
+                )),
             },
         ));
         Ok(())
@@ -844,35 +868,6 @@ impl DriveDirectory for FakeDirectory {
             .filter(|(to, i)| Some(to) == email.as_ref() && !reachable.contains(&i.workspace_id))
             .map(|(_, i)| i.clone())
             .collect())
-    }
-
-    fn accept_invitation(&self, workspace_id: &str) -> Result<()> {
-        let email = self.email();
-        let mut invitations = lock(&self.coordinator.invitations);
-        if !invitations
-            .iter()
-            .any(|(to, i)| Some(to) == email.as_ref() && i.workspace_id == workspace_id)
-        {
-            return Err(CoordinatorError::InvitationNotFound("no invitation".into()).into());
-        }
-        if self.account_key().is_none() {
-            return Err(CoordinatorError::AccountNotSetUp("not set up".into()).into());
-        }
-        let mut workspaces = lock(&self.coordinator.workspaces);
-        let workspace = workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
-            .ok_or_else(|| no_workspace(workspace_id))?;
-        if workspace.member(&self.user_id).is_none() {
-            workspace.members.push(FakeMember {
-                user_id: self.user_id.clone(),
-                admin: false,
-                key: None,
-            });
-        }
-        invitations
-            .retain(|(to, i)| !(Some(to) == email.as_ref() && i.workspace_id == workspace_id));
-        Ok(())
     }
 
     fn decline_invitation(&self, workspace_id: &str) -> Result<()> {

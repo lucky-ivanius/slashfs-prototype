@@ -558,10 +558,6 @@ mod tests {
             self.inner.invitations()
         }
 
-        fn accept_invitation(&self, workspace_id: &str) -> anyhow::Result<()> {
-            self.inner.accept_invitation(workspace_id)
-        }
-
         fn decline_invitation(&self, workspace_id: &str) -> anyhow::Result<()> {
             self.inner.decline_invitation(workspace_id)
         }

@@ -8,8 +8,9 @@
 //!   emails it. The Coordinator answers the same whether or not an account has it, so
 //!   nothing is learned about who uses slashfs (ADR-0022).
 //! - [`invitations`] lists the invitations waiting for the account, each with the Workspace's
-//!   name and who sent it, and nothing else of the Workspace. [`accept`] makes the account a
-//!   Member in Clerk, and [`decline`] forgets the invitation.
+//!   name, who sent it and the link to accept it at, and nothing else of the Workspace.
+//!   Accepting is Clerk's own workflow: a front end opens the link, and Clerk's hosted pages
+//!   make the account a Member. [`decline`] ends the invitation.
 //! - Once a Member accepts, the first Admin's app to list the Drives ([`crate::drives::list`])
 //!   seals the Workspace Key to their public key, as apps catch up on a new generation
 //!   (ADR-0017). The new Member can read the Workspace's whole history, past versions
@@ -62,6 +63,9 @@ pub struct Invitation {
     pub invited_by_name: Option<String>,
     /// When it was sent, in milliseconds since the Unix epoch.
     pub invited_at_ms: u64,
+    /// The link Clerk's hosted pages accept it at, for a front end to open, as in Clerk's
+    /// email. `None` if Clerk gives none; the email's link still works then.
+    pub accept_url: Option<String>,
 }
 
 /// Why something about a Workspace failed, for a front end to tell apart. The CLI shows its
@@ -86,12 +90,6 @@ pub enum WorkspaceError {
     /// has sealed its key to the account yet.
     #[error("this Workspace is not one of yours on this Mac")]
     NoSuchWorkspace,
-    /// There is no invitation to this Workspace for the account, or it was declined.
-    #[error("there is no invitation to this Workspace for you")]
-    NoSuchInvitation,
-    /// The account hasn't set slashfs up yet, so no Workspace Key could be sealed to it.
-    #[error("set slashfs up on this Mac before you join a Workspace")]
-    AccountNotSetUp,
 }
 
 /// Checks a name can be a shared Workspace's name: 1 to 64 characters, with no control
@@ -198,25 +196,11 @@ pub fn invitations(directory: &dyn DriveDirectory) -> Result<Vec<Invitation>> {
             workspace_name: i.name,
             invited_by_name: i.invited_by_name,
             invited_at_ms: i.invited_at_ms,
+            accept_url: i.accept_url,
         })
         .collect();
     invitations.sort_by_key(|i| i.invited_at_ms);
     Ok(invitations)
-}
-
-/// Accepts the account's invitation to the shared Workspace `workspace_id`. The account is a
-/// Member from then on, and its Drives open on this Mac once an Admin's app seals the
-/// Workspace Key to it.
-///
-/// # Errors
-///
-/// Returns [`WorkspaceError::NoSuchInvitation`] if there is no such invitation,
-/// [`WorkspaceError::AccountNotSetUp`] before slashfs is set up for the account, or an error
-/// if the Coordinator fails. The account joins nothing then.
-pub fn accept(directory: &dyn DriveDirectory, workspace_id: &str) -> Result<()> {
-    directory
-        .accept_invitation(workspace_id)
-        .map_err(|e| refused(e, "accepting the invitation"))
 }
 
 /// Declines the account's invitation to the shared Workspace `workspace_id`, which is then
@@ -239,6 +223,22 @@ pub(crate) fn joined(listing: &Listing) -> Vec<(String, Vec<WorkspaceMember>)> {
         .iter()
         .filter(|w| !w.personal && w.admin && !w.new_members.is_empty())
         .map(|w| (w.workspace_id.clone(), w.new_members.clone()))
+        .collect()
+}
+
+/// The shared Workspaces in `listing` the account is a Member of but has no Workspace Key
+/// for yet: it joined, and waits for an Admin's app to seal it.
+pub(crate) fn waiting_for_key(listing: &Listing) -> Vec<Workspace> {
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.personal && w.key.is_none())
+        .map(|w| Workspace {
+            id: w.workspace_id.clone(),
+            name: w.name.clone(),
+            personal: false,
+            admin: w.admin,
+        })
         .collect()
 }
 
@@ -288,8 +288,6 @@ fn refused(error: anyhow::Error, doing: &str) -> anyhow::Error {
         Some(CoordinatorError::WorkspacesOff(_)) => Some(WorkspaceError::WorkspacesOff),
         Some(CoordinatorError::NotAdmin(_)) => Some(WorkspaceError::NotAdmin),
         Some(CoordinatorError::WorkspaceNotFound(_)) => Some(WorkspaceError::NoSuchWorkspace),
-        Some(CoordinatorError::InvitationNotFound(_)) => Some(WorkspaceError::NoSuchInvitation),
-        Some(CoordinatorError::AccountNotSetUp(_)) => Some(WorkspaceError::AccountNotSetUp),
         _ => None,
     };
     match known {

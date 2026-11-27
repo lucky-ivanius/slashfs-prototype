@@ -135,29 +135,44 @@ extension MenuModel {
         }
     }
 
-    /// Accepts the invitation to the shared Workspace `workspaceId`, from the menu. The menu
-    /// then says the user is joining it, until an Admin's app lets this Mac open it. Returns
-    /// whether it was accepted.
+    /// Accepts the invitation to the shared Workspace `workspaceId`, from the menu, through
+    /// Clerk's own workflow: opens its link in the browser, where Clerk's pages make the user
+    /// a Member. The menu then lists the Drives again every few seconds until Clerk says they
+    /// joined, and says they are joining until an Admin's app lets this Mac in. Returns
+    /// whether the link opened.
     public func acceptInvitation(_ workspaceId: String) async -> Bool {
-        await answer(workspaceId) { client, name in
-            try await client.acceptInvitation(workspaceId: workspaceId)
-            self.joining[workspaceId] = name
+        guard case .signedIn = signIn,
+            let invitation = invitations.first(where: { $0.workspaceId == workspaceId })
+        else { return false }
+        problem = nil
+        guard let link = invitation.acceptUrl.flatMap(URL.init(string:)), link.scheme == "https"
+        else {
+            problem = .invitationLinkMissing(workspace: invitation.workspaceName)
+            return false
+        }
+        openURL(link)
+        followAccepting(workspaceId)
+        return true
+    }
+
+    /// Lists the Drives again every `acceptCheckInterval`, for up to 10 minutes, until the
+    /// invitation to `workspaceId` is no longer waiting.
+    private func followAccepting(_ workspaceId: String) {
+        followingAccept?.cancel()
+        let interval = acceptCheckInterval
+        followingAccept = Task { [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                await self.refresh()
+                if !self.invitations.contains(where: { $0.workspaceId == workspaceId }) { return }
+            }
         }
     }
 
     /// Declines the invitation to the shared Workspace `workspaceId`, from the menu, which
     /// then goes. Returns whether it was declined.
     public func declineInvitation(_ workspaceId: String) async -> Bool {
-        await answer(workspaceId) { client, _ in
-            try await client.declineInvitation(workspaceId: workspaceId)
-        }
-    }
-
-    /// Answers the invitation to `workspaceId` with `call`, then lists the Drives again.
-    private func answer(
-        _ workspaceId: String,
-        with call: (any SlashfsClient, String) async throws -> Void
-    ) async -> Bool {
         guard let client, case .signedIn = signIn, !answeringInvitations.contains(workspaceId)
         else { return false }
         let name = invitations.first { $0.workspaceId == workspaceId }?.workspaceName ?? workspaceId
@@ -165,28 +180,14 @@ extension MenuModel {
         defer { answeringInvitations.remove(workspaceId) }
         problem = nil
         do {
-            try await call(client, name)
+            try await client.declineInvitation(workspaceId: workspaceId)
         } catch {
-            problem =
-                switch error as? ClientError {
-                case .InvitationNotFound: .invitationGone(workspace: name)
-                case .AccountNotSetUp:
-                    .invitationFailed(
-                        workspace: name, String(localized: "Finish setting up slashfs on this Mac first"))
-                default: .invitationFailed(workspace: name, Self.detail(of: error))
-                }
+            problem = .invitationFailed(workspace: name, Self.detail(of: error))
             await listDrives(quietly: true)
             return false
         }
         await listDrives(quietly: true)
         return true
-    }
-
-    /// Stops saying the user is joining the Workspaces `list` opens.
-    func forgetJoined(openedIn list: DriveList) {
-        for workspace in list.workspaces where joining[workspace.id] != nil {
-            joining[workspace.id] = nil
-        }
     }
 
     /// Forgets why the last "New Workspace…" failed, as when its window opens again.
@@ -217,9 +218,12 @@ extension MenuModel {
                     .button(String(localized: "Decline"), .declineInvitation(id)),
                 ])
         }
-        for name in joining.values.sorted() {
-            entries.append(.label(String(localized: "Joining \(name)…")))
-            entries.append(.label(String(localized: "Its Drives show once an Admin’s slashfs lets you in")))
+        if case .listed(let list) = drives {
+            for workspace in list.joining {
+                entries.append(.label(String(localized: "Joining \(name(of: workspace))…")))
+                entries.append(
+                    .label(String(localized: "Its Drives show once an Admin’s slashfs lets you in")))
+            }
         }
         return entries.isEmpty ? [] : entries + [.divider]
     }
@@ -250,7 +254,8 @@ extension MenuModel {
     /// Forgets the Workspace windows' state, as at Sign Out.
     func forgetWorkspaces() {
         workspaceProblem = nil
-        joining = [:]
+        followingAccept?.cancel()
+        followingAccept = nil
         clearMemberProblem()
     }
 }

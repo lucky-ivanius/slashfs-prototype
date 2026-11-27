@@ -78,9 +78,6 @@ public protocol SlashfsClient: AnyObject, Sendable {
     /// of. It succeeds the same whether or not a slashfs account has the email, and adds
     /// nobody until they accept.
     func inviteMember(workspaceId: String, email: String) async throws
-    /// Accepts the account's invitation to the shared Workspace `workspaceId`. Its Drives
-    /// list once an Admin's app seals the Workspace Key to the account.
-    func acceptInvitation(workspaceId: String) async throws
     /// Declines the account's invitation to the shared Workspace `workspaceId`, which is then
     /// gone.
     func declineInvitation(workspaceId: String) async throws

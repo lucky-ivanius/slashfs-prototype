@@ -17,7 +17,7 @@ extension DriveList {
     init(drives: [DriveInfo], unopened: UInt32) {
         self.init(
             drives: drives, unopened: unopened, workspaces: [FakeClient.personal],
-            canCreateWorkspaces: false, invitations: [])
+            canCreateWorkspaces: false, invitations: [], joining: [])
     }
 }
 
@@ -95,14 +95,14 @@ final class FakeClient: SlashfsClient, Sendable {
         var canCreateWorkspaces = false
         var createWorkspaceFailure: ClientError?
         var inviteFailure: ClientError?
-        var acceptFailure: ClientError?
         var createdWorkspaces: [String] = []
         /// The Workspace each Drive was made in, `nil` for the personal one, in order.
         var createdIn: [String?] = []
         var invitedMembers: [(workspaceId: String, email: String)] = []
         /// The invitations waiting for the account.
         var invitations: [InvitationInfo] = []
-        var acceptedInvitations: [String] = []
+        /// The shared Workspaces the account joined that this Mac can't open yet.
+        var joining: [WorkspaceInfo] = []
         var declinedInvitations: [String] = []
         /// How many times the Drives were listed.
         var driveLists = 0
@@ -111,7 +111,8 @@ final class FakeClient: SlashfsClient, Sendable {
         func listed(_ drives: [DriveInfo], unopened: UInt32 = 0) -> DriveList {
             DriveList(
                 drives: drives, unopened: unopened, workspaces: [FakeClient.personal] + shared,
-                canCreateWorkspaces: canCreateWorkspaces, invitations: invitations)
+                canCreateWorkspaces: canCreateWorkspaces, invitations: invitations,
+                joining: joining)
         }
     }
 
@@ -322,8 +323,13 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.inviteFailure = error }
     }
 
-    func failAcceptingInvitations(with error: ClientError?) {
-        state.withLock { $0.acceptFailure = error }
+    /// The shared Workspaces the account joined in Clerk that this Mac can't open yet, as the
+    /// Drives list them, and the invitations they came from gone.
+    func joinInClerk(_ workspaces: [WorkspaceInfo]) {
+        state.withLock { state in
+            state.joining = workspaces
+            state.invitations.removeAll { i in workspaces.contains { $0.id == i.workspaceId } }
+        }
     }
 
     /// The invitations waiting for the account, as the Drives list them.
@@ -363,7 +369,6 @@ final class FakeClient: SlashfsClient, Sendable {
     var invitedMembers: [(workspaceId: String, email: String)] {
         state.withLock { $0.invitedMembers }
     }
-    var acceptedInvitations: [String] { state.withLock { $0.acceptedInvitations } }
     var declinedInvitations: [String] { state.withLock { $0.declinedInvitations } }
     var driveLists: Int { state.withLock { $0.driveLists } }
 
@@ -616,17 +621,6 @@ final class FakeClient: SlashfsClient, Sendable {
                 throw ClientError.NotAdmin
             }
             state.invitedMembers.append((workspaceId, email))
-        }
-    }
-
-    func acceptInvitation(workspaceId: String) async throws {
-        try state.withLock { state in
-            if let failure = state.acceptFailure { throw failure }
-            guard state.invitations.contains(where: { $0.workspaceId == workspaceId }) else {
-                throw ClientError.InvitationNotFound
-            }
-            state.acceptedInvitations.append(workspaceId)
-            state.invitations.removeAll { $0.workspaceId == workspaceId }
         }
     }
 

@@ -370,16 +370,6 @@ pub enum CoordinatorError {
     #[error("{0}")]
     WorkspacesOff(String),
 
-    /// The account has never set slashfs up, so it has no public key a Workspace Key could
-    /// be sealed to yet.
-    #[error("{0}")]
-    AccountNotSetUp(String),
-
-    /// No invitation to this Workspace is waiting for the account, as when it was declined,
-    /// or its sender is no longer an Admin (ADR-0022).
-    #[error("{0}")]
-    InvitationNotFound(String),
-
     /// Clerk doesn't count the account as a Member of the Workspace, as before it accepts an
     /// invitation, so no Workspace Key is sealed to it.
     #[error("{0}")]
@@ -795,8 +785,6 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "workspace_not_found" => CoordinatorError::WorkspaceNotFound(refusal.message),
         "not_admin" => CoordinatorError::NotAdmin(refusal.message),
         "workspaces_off" => CoordinatorError::WorkspacesOff(refusal.message),
-        "account_not_set_up" => CoordinatorError::AccountNotSetUp(refusal.message),
-        "invitation_not_found" => CoordinatorError::InvitationNotFound(refusal.message),
         "member_not_found" => CoordinatorError::MemberNotFound(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),

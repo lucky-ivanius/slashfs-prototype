@@ -7,8 +7,10 @@
 //!
 //! Members join by invitation (ADR-0022). An Admin invites an email address with
 //! [`CoordinatorClient::invite`], which answers the same whether or not an account has it.
-//! The invited account reads its [`CoordinatorClient::invitations`], and accepts or declines
-//! each. Once it accepts, an Admin's app sees it among the Workspace's
+//! The invited account reads its [`CoordinatorClient::invitations`], each with the link
+//! Clerk's hosted pages accept it at, and declines one with
+//! [`CoordinatorClient::decline_invitation`]. Accepting is Clerk's own workflow, never a call
+//! here. Once it accepts, an Admin's app sees it among the Workspace's
 //! [`new_members`](WorkspaceRecord::new_members) and keeps the Workspace Key sealed to it
 //! with [`CoordinatorClient::seal_for_member`].
 //!
@@ -38,6 +40,8 @@ pub struct Invitation {
     pub invited_by_name: Option<String>,
     /// When it was sent, in milliseconds since the Unix epoch.
     pub invited_at_ms: u64,
+    /// The link Clerk's hosted pages accept it at, as in Clerk's email, if Clerk gives one.
+    pub accept_url: Option<String>,
 }
 
 impl CoordinatorClient {
@@ -127,24 +131,10 @@ impl CoordinatorClient {
                     invited_by,
                     invited_by_name,
                     invited_at_ms: i.invited_at,
+                    accept_url: i.accept_url,
                 }
             })
             .collect())
-    }
-
-    /// Accepts the user's invitation to the shared Workspace `workspace_id`: they become a
-    /// Member, and wait for an Admin's app to seal the Workspace Key to them.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::InvitationNotFound`] if there is no such invitation,
-    /// [`CoordinatorError::AccountNotSetUp`] if the account has no public key yet, or
-    /// another [`CoordinatorError`] if the call fails.
-    pub async fn accept_invitation(&self, workspace_id: &str) -> Result<(), CoordinatorError> {
-        let path = format!("/v1/invitations/{workspace_id}/accept");
-        self.send::<()>(Method::POST, &path, None, DRIVE_TIMEOUT)
-            .await?;
-        Ok(())
     }
 
     /// Declines the user's invitation to the shared Workspace `workspace_id`, which is then
@@ -271,6 +261,8 @@ struct InvitationBody {
     #[serde(default)]
     invited_by: Option<InviterBody>,
     invited_at: u64,
+    #[serde(default)]
+    accept_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -490,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_invited_account_reads_its_invitations_and_accepts_or_declines_them() {
+    async fn an_invited_account_reads_its_invitations_with_their_links_and_declines_one() {
         let mut coordinator = mockito::Server::new_async().await;
         let listed = coordinator
             .mock("GET", "/v1/invitations")
@@ -499,18 +491,14 @@ mod tests {
                 json!({ "invitations": [
                     { "workspaceId": "org_acme", "name": "Acme",
                       "invitedBy": { "userId": "user_alice", "name": "Alice Admin" },
-                      "invitedAt": 1_700_000_000_000_u64 },
+                      "invitedAt": 1_700_000_000_000_u64,
+                      "acceptUrl": "https://accounts.example/accept?ticket=1" },
                     { "workspaceId": "org_beta", "name": "Beta",
                       "invitedBy": null,
                       "invitedAt": 1_700_000_000_001_u64 },
                 ] })
                 .to_string(),
             )
-            .create_async()
-            .await;
-        let accepted = coordinator
-            .mock("POST", "/v1/invitations/org_acme/accept")
-            .with_status(204)
             .create_async()
             .await;
         let declined = coordinator
@@ -521,11 +509,9 @@ mod tests {
         let client = client(&coordinator);
 
         let invitations = client.invitations().await.unwrap();
-        client.accept_invitation("org_acme").await.unwrap();
         client.decline_invitation("org_beta").await.unwrap();
 
         listed.assert_async().await;
-        accepted.assert_async().await;
         declined.assert_async().await;
         assert_eq!(
             invitations,
@@ -536,6 +522,7 @@ mod tests {
                     invited_by: Some("user_alice".into()),
                     invited_by_name: Some("Alice Admin".into()),
                     invited_at_ms: 1_700_000_000_000,
+                    accept_url: Some("https://accounts.example/accept?ticket=1".into()),
                 },
                 Invitation {
                     workspace_id: "org_beta".into(),
@@ -543,6 +530,7 @@ mod tests {
                     invited_by: None,
                     invited_by_name: None,
                     invited_at_ms: 1_700_000_000_001,
+                    accept_url: None,
                 },
             ]
         );
@@ -558,18 +546,6 @@ mod tests {
                 "/v1/workspaces/org_b/invitations",
                 404,
                 "workspace_not_found",
-            ),
-            (
-                "POST",
-                "/v1/invitations/org_d/accept",
-                404,
-                "invitation_not_found",
-            ),
-            (
-                "POST",
-                "/v1/invitations/org_e/accept",
-                409,
-                "account_not_set_up",
             ),
             (
                 "PUT",
@@ -602,8 +578,6 @@ mod tests {
         let errors = [
             client.invite("org_a", "x@y.z").await.unwrap_err(),
             client.invite("org_b", "x@y.z").await.unwrap_err(),
-            client.accept_invitation("org_d").await.unwrap_err(),
-            client.accept_invitation("org_e").await.unwrap_err(),
             client
                 .seal_for_member("org_f", "user_x", 1, &[1])
                 .await
@@ -617,10 +591,8 @@ mod tests {
 
         assert!(matches!(errors[0], CoordinatorError::NotAdmin(_)));
         assert!(matches!(errors[1], CoordinatorError::WorkspaceNotFound(_)));
-        assert!(matches!(errors[2], CoordinatorError::InvitationNotFound(_)));
-        assert!(matches!(errors[3], CoordinatorError::AccountNotSetUp(_)));
-        assert!(matches!(errors[4], CoordinatorError::MemberNotFound(_)));
-        assert!(matches!(errors[5], CoordinatorError::WorkspacesOff(_)));
-        assert!(matches!(errors[6], CoordinatorError::MembersChanged(_)));
+        assert!(matches!(errors[2], CoordinatorError::MemberNotFound(_)));
+        assert!(matches!(errors[3], CoordinatorError::WorkspacesOff(_)));
+        assert!(matches!(errors[4], CoordinatorError::MembersChanged(_)));
     }
 }

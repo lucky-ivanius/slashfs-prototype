@@ -157,7 +157,7 @@ impl Team {
         drives::create(alice.directory.as_ref(), &alice.keys, &acme.id, "Plans").unwrap();
         for (mac, email) in [(&bob, "bob@example.com"), (&carol, "carol@example.com")] {
             workspaces::invite(alice.directory.as_ref(), &alice.keys, &acme.id, email).unwrap();
-            workspaces::accept(mac.directory.as_ref(), &acme.id).unwrap();
+            mac.directory.accept_in_clerk(&acme.id).unwrap();
         }
         // Alice's app lists the Drives, which seals the Workspace Key to both.
         drives::list(alice.directory.as_ref(), &alice.keys).unwrap();

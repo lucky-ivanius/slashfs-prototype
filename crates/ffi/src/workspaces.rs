@@ -5,8 +5,9 @@
 //! Admin is the account, and [`Client::invite_member`] invites an email address, for an
 //! Admin, with the same answer whether or not an account has it (ADR-0022). The invited
 //! account sees it in [`DriveList::invitations`](crate::DriveList::invitations), with the
-//! Workspace's name and who sent it, and calls [`Client::accept_invitation`] or
-//! [`Client::decline_invitation`]. Once it accepts, the first Admin's app to list the Drives
+//! Workspace's name, who sent it and the link to accept it at. Accepting is Clerk's own
+//! workflow: the app opens the link, and Clerk's hosted pages make the account a Member.
+//! [`Client::decline_invitation`] ends one. Once it accepts, the first Admin's app to list the Drives
 //! seals the Workspace Key to it. A new Member reads and writes every Drive of the
 //! Workspace, past versions included, which the app says before they accept.
 
@@ -53,6 +54,8 @@ pub struct InvitationInfo {
     pub invited_by_name: Option<String>,
     /// When it was sent.
     pub invited_at: SystemTime,
+    /// The link Clerk's hosted pages accept it at, for the app to open, if Clerk gives one.
+    pub accept_url: Option<String>,
 }
 
 impl From<Invitation> for InvitationInfo {
@@ -62,6 +65,7 @@ impl From<Invitation> for InvitationInfo {
             workspace_name: invitation.workspace_name,
             invited_by_name: invitation.invited_by_name,
             invited_at: UNIX_EPOCH + Duration::from_millis(invitation.invited_at_ms),
+            accept_url: invitation.accept_url,
         }
     }
 }
@@ -105,22 +109,6 @@ impl Client {
             state.with_directory(|directory, keys| {
                 workspaces::invite(directory, keys, &workspace_id, &email)
             })
-        })
-        .await??)
-    }
-
-    /// Accepts the account's invitation to the shared Workspace `workspace_id`. Its Drives
-    /// show once an Admin's app seals the Workspace Key to the account.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::InvitationNotFound`] if there is no such invitation any more,
-    /// [`ClientError::AccountNotSetUp`] before slashfs is set up for the account, and
-    /// [`ClientError::Failed`] if nobody is signed in or the Coordinator fails.
-    pub async fn accept_invitation(&self, workspace_id: String) -> Result<(), ClientError> {
-        let state = Arc::clone(&self.drives);
-        Ok(on_thread(move || {
-            state.with_directory(|directory, _| workspaces::accept(directory, &workspace_id))
         })
         .await??)
     }

@@ -2,11 +2,12 @@
  * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
  *
  * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
- * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
- * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member who
- * accepted an invitation. Clerk keeps the invitations (ADR-0022): {@link inviteToOrganization}
- * sends one, which Clerk also emails, {@link pendingInvitations} reads those waiting for an
- * account, and {@link revokeInvitation} ends one.
+ * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to and
+ * {@link createOrganization} makes one. Members join through Clerk's own invitation workflow
+ * (ADR-0022): {@link inviteToOrganization} sends an invitation, which Clerk emails,
+ * {@link pendingInvitations} reads those waiting for an account, each with the link Clerk
+ * accepts it at, and {@link revokeInvitation} ends one. The Coordinator never makes a Member
+ * itself.
  *
  * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
  * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
@@ -30,7 +31,7 @@ const WORKSPACE_CLAIM = "slashfs_workspace_id";
 /** The role of an Organization's Admins: Clerk's default admin role. */
 const ADMIN_ROLE = "org:admin";
 
-/** The role a Member the Coordinator adds gets: Clerk's default member role. */
+/** The role an invited Member gets: Clerk's default member role. */
 const MEMBER_ROLE = "org:member";
 
 /** An Agent's API key, as Clerk verified it. */
@@ -168,32 +169,6 @@ export async function createOrganization(
   }
 }
 
-/**
- * Makes `userId` a Member, not an Admin, of the Organization `organizationId`, once they
- * accepted its invitation. One who is a member already stays as they are.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
-export async function addOrganizationMember(
-  env: CloudflareBindings,
-  options: { organizationId: string; userId: string },
-): Promise<void> {
-  try {
-    await clerk(env).organizations.createOrganizationMembership({
-      ...options,
-      role: MEMBER_ROLE,
-    });
-  } catch (error) {
-    if (
-      isClerkAPIResponseError(error) &&
-      error.errors.some((e) => e.code === "already_a_member_in_organization")
-    ) {
-      return;
-    }
-    throw clerkFailed("adding the Member", error);
-  }
-}
-
 /** What the Coordinator keeps on each invitation it sends, which only its Backend API reads. */
 const INVITED_BY = "slashfs_invited_by";
 const INVITED_BY_NAME = "slashfs_invited_by_name";
@@ -219,6 +194,8 @@ export type PendingInvitation = {
   invitedBy: { userId: string; name: string | null } | null;
   /** When it was sent, in milliseconds since the Unix epoch. */
   invitedAt: number;
+  /** The link Clerk's hosted pages accept it at, as in Clerk's email, if Clerk gives one. */
+  acceptUrl: string | null;
 };
 
 /**
@@ -283,6 +260,7 @@ export async function pendingInvitations(
             ? { userId: sender, name: typeof senderName === "string" ? senderName : null }
             : null,
         invitedAt: invitation.createdAt,
+        acceptUrl: invitation.url,
       };
     });
   } catch (error) {

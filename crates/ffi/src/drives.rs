@@ -108,6 +108,9 @@ pub struct DriveList {
     /// The invitations to shared Workspaces waiting for the user, oldest first. Nothing of
     /// a Workspace but its name shows before the user accepts.
     pub invitations: Vec<InvitationInfo>,
+    /// The shared Workspaces the account joined whose Drives this Mac can't open until an
+    /// Admin's slashfs lets it in.
+    pub joining: Vec<WorkspaceInfo>,
 }
 
 /// The Recovery Key: the Master Key as 24 words and as a code, which both stand for the
@@ -151,6 +154,7 @@ impl From<drives::DriveList> for DriveList {
                 .into_iter()
                 .map(InvitationInfo::from)
                 .collect(),
+            joining: list.joining.into_iter().map(WorkspaceInfo::from).collect(),
         }
     }
 }

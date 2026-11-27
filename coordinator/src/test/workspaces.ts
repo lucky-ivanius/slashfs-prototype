@@ -6,9 +6,10 @@
 import type { Hex } from "viem";
 import { expect } from "vite-plus/test";
 
-import type { FakeClerk } from "./clerk.ts";
+import { ACCEPTING_USER, type FakeClerk } from "./clerk.ts";
 import { call, driveId, publicKey, wrappedKey } from "./drives.ts";
 import { bearer } from "./sign-in.ts";
+import { membershipCreated, sendWebhook } from "./webhooks.ts";
 
 export type Account = { userId: string; email: string; authorization: string };
 
@@ -77,10 +78,20 @@ export async function invite(admin: Account, workspaceId: string, email: string)
   expect(invited.status).toBe(204);
 }
 
-/** Accepts `member`'s invitation to the shared Workspace `workspaceId`. */
+/**
+ * Accepts `member`'s invitation to the shared Workspace `workspaceId` as they would: opens the
+ * link the app lists, which Clerk's hosted pages accept, and Clerk then sends its webhook.
+ */
 export async function accept(member: Account, workspaceId: string): Promise<void> {
-  const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, member);
-  expect(accepted.status).toBe(204);
+  const listed = (await (await call("GET", "/v1/invitations", member)).json()) as {
+    invitations: { workspaceId: string; acceptUrl: string | null }[];
+  };
+  const link = listed.invitations.find((i) => i.workspaceId === workspaceId)?.acceptUrl;
+  expect(link).toEqual(expect.any(String));
+  const opened = await fetch(link ?? "", { headers: { [ACCEPTING_USER]: member.userId } });
+  expect(opened.status).toBe(200);
+  const told = await sendWebhook(membershipCreated(workspaceId, member.userId));
+  expect(told.status).toBe(204);
 }
 
 /** Seals the Workspace Key to the Member `member`, as the Admin `admin`'s app does. */

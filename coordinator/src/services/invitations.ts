@@ -5,23 +5,22 @@
  * Clerk keeps the invitations, as its own Organization invitations, and emails each one. An
  * Admin invites an email address with {@link invite}, which answers the same whether or not
  * an account has it. An account sees the invitations Clerk matched to its email addresses
- * with {@link listInvitations}: the Workspace's name and who invited them, nothing more.
- * {@link acceptInvitation} makes it a Member in Clerk, ends the invitation, and the Workspace
- * records it as waiting for its Workspace Key, which the first Admin's app to list the
- * Workspace seals to it (`services/workspaces.ts`). {@link declineInvitation} ends it.
+ * with {@link listInvitations}: the Workspace's name, who invited them and the link to
+ * accept it at, nothing more. {@link declineInvitation} ends it.
  *
- * Accepting through the link in Clerk's email makes the account a Member too, and it then
- * waits for the Workspace Key the same way, once its app lists its Workspaces.
+ * Accepting is Clerk's own workflow: the person opens the link, from the app or Clerk's
+ * email, and Clerk's hosted pages make them a Member. The Coordinator never adds a Member
+ * itself. Clerk's `organizationMembership.created` webhook (`routes/webhooks.ts`) then lets
+ * them reach the Workspace at once, and records them as waiting for the Workspace Key, which
+ * the first Admin's app to list the Workspace seals to them (`services/workspaces.ts`).
  */
 
 import {
   type PendingInvitation,
-  addOrganizationMember,
   inviteToOrganization,
   pendingInvitations,
   revokeInvitation,
 } from "../lib/clerk.ts";
-import { CoordinatorError } from "../lib/errors.ts";
 import {
   forgetMemberships,
   membershipOf,
@@ -86,52 +85,22 @@ export async function listInvitations(
 }
 
 /**
- * Accepts `userId`'s invitation to the shared Workspace `workspaceId`: makes them a Member in
- * Clerk, ends the invitation, and records them as waiting for the Workspace Key.
+ * Lets `userId`, whom Clerk says just joined `workspaceId` through an invitation or its
+ * dashboard, reach it at once, and records them as waiting for its Workspace Key. Doing it
+ * again changes nothing more. Clerk is asked first: one it no longer counts, as when they left
+ * again before a late webhook arrived, is not recorded.
  *
- * An invitation an Admin sent through the Coordinator counts only while that Admin is still
- * one; otherwise it is ended. Nothing changes before Clerk makes them a Member, so if Clerk
- * fails, the invitation stays.
- *
- * @throws {CoordinatorError} 404 `invitation_not_found` if none is waiting for them from
- *   someone who is still an Admin; 409 `account_not_set_up` if they have no public key yet,
- *   so no Workspace Key could be sealed to them; 502 `clerk_failed` if Clerk fails.
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk can't be asked.
  */
-export async function acceptInvitation(
+export async function memberJoined(
   env: CloudflareBindings,
-  userId: string,
   workspaceId: string,
+  userId: string,
 ): Promise<void> {
-  const found = (await pendingInvitations(env, userId)).filter(
-    (i) => i.workspaceId === workspaceId,
-  );
-  const counted = await Promise.all(
-    found.map(async (invitation) =>
-      invitation.invitedBy === null
-        ? true
-        : ((await membershipOf(env, invitation.invitedBy.userId, workspaceId))?.admin ?? false),
-    ),
-  );
-  if (!counted.some(Boolean)) {
-    // Sent by someone who is no longer an Admin, so they no longer count.
-    await revokeAll(env, userId, found);
-    throw new CoordinatorError(
-      404,
-      "invitation_not_found",
-      `you have no invitation to the Workspace with ID ${workspaceId}`,
-    );
-  }
-  if ((await env.ACCOUNT_STATE.getByName(userId).publicKey()) === null) {
-    throw new CoordinatorError(
-      409,
-      "account_not_set_up",
-      "set slashfs up before you join a Workspace; nothing was changed",
-    );
-  }
-  await addOrganizationMember(env, { organizationId: workspaceId, userId });
   await forgetMemberships(env, userId);
-  await env.WORKSPACE_STATE.getByName(workspaceId).markJoined(userId);
-  await revokeAll(env, userId, found);
+  if ((await membershipOf(env, userId, workspaceId)) !== null) {
+    await env.WORKSPACE_STATE.getByName(workspaceId).markJoined(userId);
+  }
 }
 
 /**

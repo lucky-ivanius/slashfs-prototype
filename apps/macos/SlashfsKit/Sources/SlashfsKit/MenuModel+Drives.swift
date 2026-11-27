@@ -137,7 +137,6 @@ extension MenuModel {
             let list = try await client.drives()
             guard case .signedIn = signIn else { return }
             drives = .listed(list)
-            forgetJoined(openedIn: list)
             await tellLostChanges(in: list, with: client)
             await refreshRecoveryKeyReminder(with: client)
             for drive in list.drives where toggledOn.contains(drive.id) {
