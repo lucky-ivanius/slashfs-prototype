@@ -15,3 +15,6 @@ The Coordinator keeps each Invitation in a Durable Object per lowercase email ad
 - A Member added in Clerk's dashboard also waits for the Workspace Key, and gets it once they list their Workspaces and an Admin's app lists the Drives.
 - Until an Admin's app runs, a Member who accepted reaches nothing: the Coordinator gives them no Workspace Key to open the Drives.
 - Each address keeps at most 100 Invitations, so an Admin can't fill a Durable Object without limit.
+- An Invitation counts only while its sender is still an Admin, so removing an Admin also ends the Invitations they sent.
+- While a removal waits for a new Workspace Key, no Workspace Key is sealed to a Member who joined. They get the new one, which the removed Member never had.
+- An Invitation names its sender by their email address when Clerk has no name for them. Only the person invited can read it.

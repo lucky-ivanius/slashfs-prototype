@@ -17,7 +17,7 @@
 //!   the 24 words or the code ([`crate::recovery`]), which is how a Mac without iCloud
 //!   Keychain gets the user's Drives (SPEC §5.6).
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
-//!   Drive on the account, with the invitations to shared Workspaces waiting for the user.
+//!   Drive on the account, with the invitations to shared Workspaces waiting for it.
 //!   Listing as an Admin also seals the Workspace Key to each Member who joined since
 //!   ([`crate::workspaces`], ADR-0022). When two of the account's Drives share a name, the one in the
 //!   personal Workspace has it, and [`open_in`] names the Workspace to look in.
@@ -1225,8 +1225,8 @@ pub struct DriveList {
     pub workspaces: Vec<Workspace>,
     /// Whether Clerk lets the account make shared Workspaces. The alpha turns this off.
     pub can_create_workspaces: bool,
-    /// The invitations to shared Workspaces waiting for the user, from [`list`]. Empty from
-    /// the other calls that list the Drives.
+    /// The invitations to shared Workspaces waiting for the account, from [`list`]. Empty
+    /// from the other calls that list the Drives, and when they can't be read.
     pub invitations: Vec<workspaces::Invitation>,
 }
 
@@ -1243,8 +1243,9 @@ impl DriveList {
 }
 
 /// Every Drive on the account, unwrapped with this Mac's Master Key where it can be, and the
-/// invitations waiting for the user. Unlike [`open`], a Mac with no Master Key is not an
-/// error: it opens none of them.
+/// invitations waiting for the account. Unlike [`open`], a Mac with no Master Key is not an
+/// error: it opens none of them. Neither is failing to read the invitations, which then are
+/// none, so the Drives still list and mount.
 ///
 /// For each shared Workspace the account is an Admin of, it first seals the Workspace Key to
 /// every Member who joined and waits for it (ADR-0022).
@@ -1254,7 +1255,13 @@ impl DriveList {
 /// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
     let mut list = list_for_account(directory, keys)?.1;
-    list.invitations = workspaces::invitations(directory)?;
+    list.invitations = workspaces::invitations(directory).unwrap_or_else(|error| {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not read the invitations waiting; listing the Drives without them"
+        );
+        Vec::new()
+    });
     Ok(list)
 }
 

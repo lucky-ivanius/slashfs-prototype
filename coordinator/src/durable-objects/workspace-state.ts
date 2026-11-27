@@ -148,7 +148,8 @@ export type CreateWorkspaceResult =
  *   or one an Admin's app sealed first.
  * - `not_found`: the Workspace isn't set up, or is a personal one, which has no Members to
  *   seal to.
- * - `old_generation`: the key was sealed for another generation than the Workspace's.
+ * - `old_generation`: the key was sealed for another generation than the Workspace's, or the
+ *   Workspace needs a new one, which a removed Member's key would open. Nothing changed.
  */
 export type SealForMemberResult = { outcome: "sealed" | "not_found" | "old_generation" };
 
@@ -381,7 +382,7 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
     if (stored === null || stored.personal) {
       return { outcome: "not_found" };
     }
-    if (generation !== stored.generation) {
+    if (generation !== stored.generation || stored.needsGeneration === true) {
       return { outcome: "old_generation" };
     }
     if (this.#memberKey(userId)?.generation !== generation) {

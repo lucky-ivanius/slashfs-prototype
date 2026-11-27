@@ -173,10 +173,12 @@ extension MenuModel {
             try await call(client, name)
         } catch {
             problem =
-                if case .InvitationNotFound = error as? ClientError {
-                    .invitationGone(workspace: name)
-                } else {
-                    .invitationFailed(workspace: name, Self.detail(of: error))
+                switch error as? ClientError {
+                case .InvitationNotFound: .invitationGone(workspace: name)
+                case .AccountNotSetUp:
+                    .invitationFailed(
+                        workspace: name, String(localized: "Finish setting up slashfs on this Mac first"))
+                default: .invitationFailed(workspace: name, Self.detail(of: error))
                 }
             await listDrives(quietly: true)
             return false
@@ -211,7 +213,7 @@ extension MenuModel {
         var entries: [MenuEntry] = invitations.map { invitation in
             let id = invitation.workspaceId
             let from =
-                invitation.invitedBy.map { String(localized: "From \($0)") }
+                invitation.invitedByName.map { String(localized: "From \($0)") }
                 ?? String(localized: "Waiting for you to accept")
             return .submenu(
                 String(localized: "Invitation to \(invitation.workspaceName)"), subtitle: from,

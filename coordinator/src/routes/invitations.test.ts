@@ -30,6 +30,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -173,6 +174,21 @@ describe("an invitation", () => {
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
     const again = await call("DELETE", `/v1/invitations/${workspaceId}`, bob);
     expect(again.status).toBe(204);
+  });
+
+  it("is gone once its sender is no longer an Admin, and adds nobody", async () => {
+    const { alice, workspaceId } = await admin();
+    const bob = await newAccount(clerk, "invitee");
+    await invite(alice, workspaceId, bob.email);
+    clerk.organizations[0]?.members.set(alice.userId, "org:member");
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
+
+    const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, bob);
+
+    expect(accepted.status).toBe(404);
+    expect(await accepted.json()).toMatchObject({ error: "invitation_not_found" });
+    expect(clerk.organizations[0]?.members.has(bob.userId)).toBe(false);
+    expect(await json(call("GET", "/v1/invitations", bob))).toEqual({ invitations: [] });
   });
 
   it("can't be accepted by an account that hasn't set slashfs up", async () => {

@@ -8,10 +8,13 @@ import { withClerkJwks } from "../test/sign-in.ts";
 import { foreignSecret, membershipDeleted, messageId, sendWebhook } from "../test/webhooks.ts";
 import {
   type Account,
+  accept,
   addMember,
+  invite,
   newAccount,
   newDrive,
   previousWorkspaceKey,
+  sealTo,
   sealedWorkspaceKey,
   sharedWorkspace,
 } from "../test/workspaces.ts";
@@ -117,7 +120,13 @@ describe("POST /v1/webhooks/clerk", () => {
     // Bob is added back after the removal; the removal sent again must not take him out.
     const removed = await sendWebhook(membershipDeleted(workspaceId, bob.userId), { id });
     expect(removed.status).toBe(204);
-    await addMember(alice, workspaceId, bob);
+    // Alice's app makes the new Workspace Key, then lets Bob back in under it.
+    const made = await call("POST", `/v1/workspaces/${workspaceId}/generations`, {
+      ...alice,
+      body: nextWorkspaceKey(2, [alice]),
+    });
+    expect(made.status).toBe(200);
+    await addMember(alice, workspaceId, bob, 2);
     expect((await call("GET", `/v1/drives/${drive}`, bob)).status).toBe(200);
 
     const replayed = await sendWebhook(membershipDeleted(workspaceId, bob.userId), { id });
@@ -263,6 +272,50 @@ describe("removing a Member", () => {
     await removeInClerk(workspaceId, dave);
 
     expect(await workspaceOf(alice, workspaceId)).toMatchObject({ needsGeneration: false });
+  });
+});
+
+describe("a Member who joins around a removal", () => {
+  it("waits while the Workspace needs a new Workspace Key, and is sealed to at the new one", async () => {
+    const { alice, bob, workspaceId } = await team();
+    const dave = await newAccount(clerk, "removal");
+    await removeInClerk(workspaceId, bob);
+    await invite(alice, workspaceId, dave.email);
+    await accept(dave, workspaceId);
+
+    expect(await workspaceOf(alice, workspaceId)).toMatchObject({ newMembers: [] });
+    const early = await sealTo(alice, workspaceId, dave, 1);
+    expect(early.status).toBe(409);
+    expect(await early.json()).toMatchObject({ error: "old_generation" });
+
+    const made = await call("POST", `/v1/workspaces/${workspaceId}/generations`, {
+      ...alice,
+      body: nextWorkspaceKey(2, [alice]),
+    });
+    expect(made.status).toBe(200);
+    expect(await workspaceOf(alice, workspaceId)).toMatchObject({
+      generation: 2,
+      newMembers: [{ userId: dave.userId }],
+    });
+    expect((await sealTo(alice, workspaceId, dave, 2)).status).toBe(204);
+    expect(await workspaceOf(dave, workspaceId)).toMatchObject({
+      generation: 2,
+      sealedKey: sealedWorkspaceKey(2),
+    });
+  });
+
+  it("is no longer waiting once removed before any key was sealed to them", async () => {
+    const { alice, workspaceId } = await team();
+    const dave = await newAccount(clerk, "removal");
+    await invite(alice, workspaceId, dave.email);
+    await accept(dave, workspaceId);
+
+    await removeInClerk(workspaceId, dave);
+
+    expect(await workspaceOf(alice, workspaceId)).toMatchObject({
+      needsGeneration: false,
+      newMembers: [],
+    });
   });
 });
 

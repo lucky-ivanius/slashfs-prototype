@@ -14,8 +14,13 @@
 import type { Invitation } from "../durable-objects/invitation-box.ts";
 import { addOrganizationMember } from "../lib/clerk.ts";
 import { CoordinatorError } from "../lib/errors.ts";
-import { forgetMemberships, memberships, workspaceNotFound } from "./membership.ts";
-import { requireSharedAdmin } from "./workspaces.ts";
+import {
+  forgetMemberships,
+  membershipOf,
+  memberships,
+  requireSharedAdmin,
+  workspaceNotFound,
+} from "./membership.ts";
 
 /**
  * Invites `email` to the shared Workspace `workspaceId`, for its Admin `userId`. It answers
@@ -24,7 +29,8 @@ import { requireSharedAdmin } from "./workspaces.ts";
  *
  * @throws {CoordinatorError} 404 `workspace_not_found` or 403 `not_admin` as for
  *   `requireAdmin`, also for a personal Workspace or one that isn't set up; 409
- *   `too_many_invitations` if the address has as many invitations as it may keep.
+ *   `too_many_invitations` if the address has as many invitations as it may keep; 502
+ *   `clerk_failed` if Clerk must be asked and can't be.
  */
 export async function invite(
   env: CloudflareBindings,
@@ -81,11 +87,13 @@ export async function listInvitations(
  * Accepts `userId`'s invitation to the shared Workspace `workspaceId`: makes them a Member in
  * Clerk, forgets the invitation, and records them as waiting for the Workspace Key.
  *
- * Clerk is asked first, so if it fails, nothing changed and the invitation stays.
+ * An invitation counts only while the Admin who sent it is still one; otherwise it is
+ * forgotten. Clerk is asked before anything changes, so if it fails, the invitation stays.
  *
  * @throws {CoordinatorError} 404 `invitation_not_found` if none was sent to any of their
- *   verified email addresses; 409 `account_not_set_up` if they have no public key yet, so no
- *   Workspace Key could be sealed to them; 502 `clerk_failed` if Clerk fails.
+ *   verified email addresses by someone who is still an Admin; 409 `account_not_set_up` if
+ *   they have no public key yet, so no Workspace Key could be sealed to them; 502
+ *   `clerk_failed` if Clerk fails.
  */
 export async function acceptInvitation(
   env: CloudflareBindings,
@@ -96,7 +104,18 @@ export async function acceptInvitation(
   const found = await Promise.all(
     emails.map((email) => env.INVITATION_BOX.getByName(email).get(workspaceId)),
   );
-  if (found.every((invitation) => invitation === null)) {
+  const senders = await Promise.all(
+    found.map(async (invitation) =>
+      invitation === null
+        ? false
+        : ((await membershipOf(env, invitation.invitedBy.userId, workspaceId))?.admin ?? false),
+    ),
+  );
+  if (!senders.some(Boolean)) {
+    if (found.some((invitation) => invitation !== null)) {
+      // Sent by someone who is no longer an Admin, so it no longer counts.
+      await removeInvitations(env, emails, workspaceId);
+    }
     throw invitationNotFound(workspaceId);
   }
   if ((await env.ACCOUNT_STATE.getByName(userId).publicKey()) === null) {

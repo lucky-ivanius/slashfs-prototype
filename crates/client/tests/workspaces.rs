@@ -330,6 +330,20 @@ fn an_account_that_isnt_a_member_gets_the_workspaces_drives_refused() {
 }
 
 #[test]
+fn the_drives_list_while_the_invitations_cant_be_read() {
+    let team = Team::new();
+    team.alice.invite(&team.acme.id, "bob@example.com").unwrap();
+    team.bob.directory.fail_invitations(true);
+
+    let bobs = drives::list(team.bob.directory.as_ref(), &team.bob.keys).unwrap();
+
+    assert_eq!(bobs.drives.len(), 1);
+    assert!(bobs.invitations.is_empty());
+    team.bob.directory.fail_invitations(false);
+    assert_eq!(team.bob.invitations().len(), 1);
+}
+
+#[test]
 fn a_declined_invitation_is_gone_and_adds_nobody() {
     let team = Team::new();
     team.alice.invite(&team.acme.id, "bob@example.com").unwrap();

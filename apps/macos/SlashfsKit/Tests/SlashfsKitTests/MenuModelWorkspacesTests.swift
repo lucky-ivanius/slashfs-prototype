@@ -221,7 +221,7 @@ struct MenuModelWorkspacesTests {
     // MARK: Invitations
 
     static let invitation = InvitationInfo(
-        workspaceId: "org_acme", workspaceName: "Acme", invitedBy: "Alice Admin",
+        workspaceId: "org_acme", workspaceName: "Acme", invitedByName: "Alice Admin",
         invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
 
     @Test func anInvitationShowsTheWorkspacesNameAndWhoSentItWithAcceptAndDecline() async {
@@ -244,7 +244,7 @@ struct MenuModelWorkspacesTests {
         client.have([Self.notes])
         client.invite([
             InvitationInfo(
-                workspaceId: "org_acme", workspaceName: "Acme", invitedBy: nil,
+                workspaceId: "org_acme", workspaceName: "Acme", invitedByName: nil,
                 invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
         ])
         let model = await started()
@@ -307,6 +307,12 @@ struct MenuModelWorkspacesTests {
         #expect(model.problem == .invitationGone(workspace: "Acme"))
         #expect(titles(model).contains("The invitation to Acme is gone"))
         #expect(!titles(model).contains("Joining Acme…"))
+
+        client.failAcceptingInvitations(with: .AccountNotSetUp)
+        _ = await model.acceptInvitation("org_acme")
+        #expect(
+            model.problem
+                == .invitationFailed(workspace: "Acme", "Finish setting up slashfs on this Mac first"))
     }
 
     @Test func theMenuListsTheDrivesAgainEveryFewMinutesSoNewInvitationsShow() async throws {

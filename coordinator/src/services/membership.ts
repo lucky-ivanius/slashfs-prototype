@@ -122,6 +122,24 @@ export async function requireAdmin(
   return membership;
 }
 
+/**
+ * Lets the call through only for an Admin of a shared Workspace.
+ *
+ * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for
+ *   the caller's personal Workspace, which has no other Members.
+ */
+export async function requireSharedAdmin(
+  env: CloudflareBindings,
+  userId: string,
+  workspaceId: string,
+): Promise<Membership> {
+  const membership = await requireAdmin(env, userId, workspaceId);
+  if (membership.personal) {
+    throw workspaceNotFound(workspaceId);
+  }
+  return membership;
+}
+
 /** Forgets what Clerk said about `userId`, so their next call asks again. */
 export async function forgetMemberships(env: CloudflareBindings, userId: string): Promise<void> {
   await env.MEMBERSHIP_CACHE.getByName(userId).forget();

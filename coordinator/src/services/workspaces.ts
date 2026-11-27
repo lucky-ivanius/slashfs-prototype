@@ -20,12 +20,13 @@ import type {
 import { createOrganization } from "../lib/clerk.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import {
-  type Membership,
   forgetMemberships,
+  type Membership,
   membershipOf,
   memberships,
   personalWorkspaceId,
   requireAdmin,
+  requireSharedAdmin,
   workspaceNotFound,
 } from "./membership.ts";
 
@@ -287,7 +288,8 @@ async function countedMembers(
  * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for a
  *   personal Workspace or one that isn't set up; 404 `member_not_found` if Clerk doesn't
  *   count `memberId` as a Member, as before they accept an invitation; 409 `old_generation`
- *   if it was sealed for another generation than the Workspace's.
+ *   if it was sealed for another generation than the Workspace's, or the Workspace waits for
+ *   a new one after a removal.
  */
 export async function sealForMember(
   env: CloudflareBindings,
@@ -317,30 +319,12 @@ export async function sealForMember(
       throw new CoordinatorError(
         409,
         "old_generation",
-        "the Workspace Key was sealed for another generation than the Workspace's; read the " +
-          "Workspace again; nothing was changed",
+        "the Workspace Key was sealed for another generation than the Workspace's, or the " +
+          "Workspace waits for a new one; read the Workspace again; nothing was changed",
       );
     default: {
       const _exhaustive: never = sealed.outcome;
       return _exhaustive;
     }
   }
-}
-
-/**
- * Lets the call through only for an Admin of a shared Workspace.
- *
- * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for
- *   the caller's personal Workspace, which has no other Members.
- */
-export async function requireSharedAdmin(
-  env: CloudflareBindings,
-  userId: string,
-  workspaceId: string,
-): Promise<Membership> {
-  const membership = await requireAdmin(env, userId, workspaceId);
-  if (membership.personal) {
-    throw workspaceNotFound(workspaceId);
-  }
-  return membership;
 }

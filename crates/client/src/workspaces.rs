@@ -59,7 +59,7 @@ pub struct Invitation {
     pub workspace_name: String,
     /// The name of the Admin who sent it, or their email address when Clerk has no name for
     /// them. `None` if Clerk has neither.
-    pub invited_by: Option<String>,
+    pub invited_by_name: Option<String>,
     /// When it was sent, in milliseconds since the Unix epoch.
     pub invited_at_ms: u64,
 }
@@ -200,7 +200,7 @@ pub fn invitations(directory: &dyn DriveDirectory) -> Result<Vec<Invitation>> {
         .map(|i| Invitation {
             workspace_id: i.workspace_id,
             workspace_name: i.name,
-            invited_by: i.invited_by_name,
+            invited_by_name: i.invited_by_name,
             invited_at_ms: i.invited_at_ms,
         })
         .collect();

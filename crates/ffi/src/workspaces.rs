@@ -50,7 +50,7 @@ pub struct InvitationInfo {
     /// The Workspace's name.
     pub workspace_name: String,
     /// The name of the Admin who sent it, or their email address when they have no name.
-    pub invited_by: Option<String>,
+    pub invited_by_name: Option<String>,
     /// When it was sent.
     pub invited_at: SystemTime,
 }
@@ -60,7 +60,7 @@ impl From<Invitation> for InvitationInfo {
         Self {
             workspace_id: invitation.workspace_id,
             workspace_name: invitation.workspace_name,
-            invited_by: invitation.invited_by,
+            invited_by_name: invitation.invited_by_name,
             invited_at: UNIX_EPOCH + Duration::from_millis(invitation.invited_at_ms),
         }
     }

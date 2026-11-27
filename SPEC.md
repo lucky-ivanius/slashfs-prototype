@@ -288,15 +288,17 @@ unwrapped keys. It provides:
     Workspaces they belong to already. Nothing else of the Workspace shows.
     `POST /v1/invitations/:workspaceId/accept` makes the caller an `org:member` in Clerk,
     drops their cache entry and the Invitation, and records them in the Workspace as waiting
-    for its key (`invitation_not_found` without one, `account_not_set_up` before the caller
-    has a public key). `DELETE /v1/invitations/:workspaceId` declines it, which forgets it.
+    for its key. An Invitation counts only while the Admin who sent it is still one; one that
+    doesn't is forgotten and answers `invitation_not_found`, as does none at all.
+    `account_not_set_up` answers before the caller has a public key. `DELETE /v1/invitations/:workspaceId` declines it, which forgets it.
   - A Member that Clerk counts but who has no Workspace Key at the Workspace's generation,
     because they accepted or were added in Clerk's dashboard, is recorded as waiting once
     they accept or list their Workspaces. For an Admin, `GET /v1/workspaces` lists those
     Clerk still counts as `newMembers`, each with its `userId` and `publicKey`, and an empty
     list while the Workspace needs a new generation. The first Admin's app to see them seals
     the Workspace Key to each and sends it with `PUT …/members/:userId/key`. It is kept only
-    at the Workspace's generation (`old_generation` otherwise), only for an account Clerk
+    at the Workspace's generation and while it needs no new one (`old_generation`
+    otherwise), only for an account Clerk
     counts as a Member (`member_not_found` otherwise), and only if no Admin sealed it first.
   - A Member who isn't an Admin is refused with `not_admin` where only Admins may act:
     setting a Workspace up, inviting Members, sealing the Workspace Key to them, and listing,
@@ -634,7 +636,8 @@ so that it can stop a logout, restart or shutdown (§5.7).
   the Workspace shows. After Accept, the menu says it is joining the Workspace until an
   Admin's app lets this Mac in, and its Drives then list. The app lists the Drives again
   every 5 minutes while signed in, without the menu showing it, so new Invitations show and
-  an Admin's app seals the Workspace Key to the Members who joined.
+  an Admin's app seals the Workspace Key to the Members who joined. If the Invitations can't
+  be read, the Drives still list, with none.
 - **Notices.** When the account is removed from a Workspace, a notification names the
   Workspace and says each of its Drives was unmounted from this Mac, and how much of what
   wasn't uploaded is lost. The Drive's toggle goes off, and the Drives are listed again, so

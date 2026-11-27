@@ -119,6 +119,8 @@ pub struct FakeDirectory {
     planted: Mutex<Vec<DriveRecord>>,
     /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
+    /// Whether reading the account's invitations fails as if the Coordinator were down.
+    failing_invitations: AtomicBool,
 }
 
 /// What the Coordinator keeps, shared by every account signed in to it.
@@ -328,6 +330,7 @@ impl FakeDirectory {
             recovery_key_copied: AtomicBool::new(false),
             planted: Mutex::default(),
             failing_creates: Mutex::new(0),
+            failing_invitations: AtomicBool::new(false),
         }
     }
 
@@ -341,6 +344,12 @@ impl FakeDirectory {
             .or_default()
             .email = Some(email.to_string());
         other
+    }
+
+    /// Makes reading the account's invitations fail as if the Coordinator were down, or work
+    /// again.
+    pub fn fail_invitations(&self, fail: bool) {
+        self.failing_invitations.store(fail, Ordering::SeqCst);
     }
 
     /// Makes Clerk let nobody make shared Workspaces, as in the alpha, or let them again.
@@ -825,6 +834,9 @@ impl DriveDirectory for FakeDirectory {
     }
 
     fn invitations(&self) -> Result<Vec<Invitation>> {
+        if self.failing_invitations.load(Ordering::SeqCst) {
+            bail!("the Coordinator is down");
+        }
         let email = self.email();
         let reachable = self.reachable();
         Ok(lock(&self.coordinator.invitations)
@@ -883,7 +895,7 @@ impl DriveDirectory for FakeDirectory {
             .iter_mut()
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| no_workspace(workspace_id))?;
-        if generation != workspace.generation {
+        if generation != workspace.generation || workspace.needs_generation {
             return Err(CoordinatorError::OldGeneration("another generation".into()).into());
         }
         let member = workspace
