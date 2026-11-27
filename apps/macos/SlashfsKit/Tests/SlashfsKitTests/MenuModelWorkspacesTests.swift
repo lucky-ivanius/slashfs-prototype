@@ -201,7 +201,6 @@ struct MenuModelWorkspacesTests {
         for (error, problem, title) in [
             (ClientError.NotAdmin, WorkspaceProblem.notAdmin,
              "Only the Workspace’s Admins can invite Members"),
-            (.TooManyInvitations, .tooManyInvitations, "That email has too many invitations waiting"),
         ] {
             client.failInvitingMembers(with: error)
             let invited = await model.inviteMember(email: "bob@example.com", to: Self.acme.id)

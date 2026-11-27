@@ -9,8 +9,6 @@ public enum WorkspaceProblem: Equatable, Sendable {
     case notAdmin
     /// No email address was given.
     case emailMissing
-    /// The email address has as many invitations waiting as it may have.
-    case tooManyInvitations
     /// Anything else. It holds the Client's detail.
     case failed(String)
 
@@ -20,7 +18,6 @@ public enum WorkspaceProblem: Equatable, Sendable {
             case .WorkspaceNameInvalid(let problem): .nameInvalid(problem)
             case .WorkspacesOff: .workspacesOff
             case .NotAdmin: .notAdmin
-            case .TooManyInvitations: .tooManyInvitations
             default: .failed(MenuModel.detail(of: error))
             }
     }
@@ -39,8 +36,6 @@ public enum WorkspaceProblem: Equatable, Sendable {
         case .workspacesOff: String(localized: "Shared Workspaces aren’t open yet")
         case .notAdmin: String(localized: "Only the Workspace’s Admins can invite Members")
         case .emailMissing: String(localized: "Enter the email they sign in to slashfs with")
-        case .tooManyInvitations:
-            String(localized: "That email has too many invitations waiting")
         case .failed: String(localized: "That didn’t work")
         }
     }
@@ -49,7 +44,7 @@ public enum WorkspaceProblem: Equatable, Sendable {
     public var detail: String? {
         switch self {
         case .failed(let detail): detail
-        case .nameInvalid, .workspacesOff, .notAdmin, .emailMissing, .tooManyInvitations: nil
+        case .nameInvalid, .workspacesOff, .notAdmin, .emailMissing: nil
         }
     }
 }

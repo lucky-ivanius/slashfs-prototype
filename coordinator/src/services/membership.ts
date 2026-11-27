@@ -29,13 +29,12 @@ export type Membership = {
 };
 
 /**
- * An account's Workspaces, its personal one first, whether it may make more, and, from Clerk,
- * its verified email addresses and its name.
+ * An account's Workspaces, its personal one first, whether it may make more, and its name in
+ * Clerk.
  */
 export type Memberships = {
   workspaces: Membership[];
   canCreateWorkspaces: boolean;
-  emails: string[];
   accountName: string | null;
 };
 
@@ -60,7 +59,6 @@ export async function memberships(env: CloudflareBindings, userId: string): Prom
   return {
     workspaces: [personal, ...clerk.organizations.map((o) => ({ ...o, personal: false }))],
     canCreateWorkspaces: clerk.canCreateWorkspaces,
-    emails: clerk.emails,
     accountName: clerk.accountName,
   };
 }

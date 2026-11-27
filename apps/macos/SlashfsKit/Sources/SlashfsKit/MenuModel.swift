@@ -349,7 +349,7 @@ public final class MenuModel {
         case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryKey, .NothingToRecover,
             .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives,
             .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid, .WorkspacesOff, .NotAdmin,
-            .TooManyInvitations, .InvitationNotFound, .AccountNotSetUp, nil:
+            .InvitationNotFound, .AccountNotSetUp, nil:
             .signInFailed(String(describing: error))
         }
     }

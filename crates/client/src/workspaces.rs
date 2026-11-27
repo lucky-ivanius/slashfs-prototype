@@ -4,9 +4,9 @@
 //! - [`create`] makes one: the Clerk Organization, whose first Admin is the account, then a
 //!   new Workspace Key sealed with HPKE to the account's own public key, for the
 //!   Organization's ID at the first Drive Key Generation.
-//! - [`invite`] invites an email address, for an Admin. The Coordinator answers the same
-//!   whether or not an account has it, so nothing is learned about who uses slashfs
-//!   (ADR-0022).
+//! - [`invite`] invites an email address, for an Admin. Clerk keeps the invitation and
+//!   emails it. The Coordinator answers the same whether or not an account has it, so
+//!   nothing is learned about who uses slashfs (ADR-0022).
 //! - [`invitations`] lists the invitations waiting for the account, each with the Workspace's
 //!   name and who sent it, and nothing else of the Workspace. [`accept`] makes the account a
 //!   Member in Clerk, and [`decline`] forgets the invitation.
@@ -86,9 +86,6 @@ pub enum WorkspaceError {
     /// has sealed its key to the account yet.
     #[error("this Workspace is not one of yours on this Mac")]
     NoSuchWorkspace,
-    /// The email address has as many invitations waiting as it may keep.
-    #[error("this email address has too many invitations waiting")]
-    TooManyInvitations,
     /// There is no invitation to this Workspace for the account, or it was declined.
     #[error("there is no invitation to this Workspace for you")]
     NoSuchInvitation,
@@ -164,9 +161,8 @@ pub fn create(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> 
 /// # Errors
 ///
 /// Returns [`WorkspaceError::NoSuchWorkspace`] if this Mac opens no shared Workspace with that
-/// ID, [`WorkspaceError::NotAdmin`] if the account is no Admin of it,
-/// [`WorkspaceError::TooManyInvitations`], or an error if the Coordinator or the secret store
-/// fails.
+/// ID, [`WorkspaceError::NotAdmin`] if the account is no Admin of it, or an error if the
+/// Coordinator or the secret store fails.
 pub fn invite(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -292,7 +288,6 @@ fn refused(error: anyhow::Error, doing: &str) -> anyhow::Error {
         Some(CoordinatorError::WorkspacesOff(_)) => Some(WorkspaceError::WorkspacesOff),
         Some(CoordinatorError::NotAdmin(_)) => Some(WorkspaceError::NotAdmin),
         Some(CoordinatorError::WorkspaceNotFound(_)) => Some(WorkspaceError::NoSuchWorkspace),
-        Some(CoordinatorError::TooManyInvitations(_)) => Some(WorkspaceError::TooManyInvitations),
         Some(CoordinatorError::InvitationNotFound(_)) => Some(WorkspaceError::NoSuchInvitation),
         Some(CoordinatorError::AccountNotSetUp(_)) => Some(WorkspaceError::AccountNotSetUp),
         _ => None,

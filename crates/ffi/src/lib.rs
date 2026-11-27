@@ -159,9 +159,6 @@ pub enum ClientError {
     /// The account is no Admin of the Workspace, so it can't invite Members or make Agents.
     #[error("only the Workspace's Admins can do this")]
     NotAdmin,
-    /// The email address has as many invitations waiting as it may keep.
-    #[error("this email address has too many invitations waiting")]
-    TooManyInvitations,
     /// There is no such invitation for the account any more, as when it was declined on
     /// another Mac.
     #[error("there is no invitation to this Workspace for you")]
@@ -294,7 +291,6 @@ impl From<anyhow::Error> for ClientError {
             }
             Some(WorkspaceError::WorkspacesOff) => return Self::WorkspacesOff,
             Some(WorkspaceError::NotAdmin) => return Self::NotAdmin,
-            Some(WorkspaceError::TooManyInvitations) => return Self::TooManyInvitations,
             Some(WorkspaceError::NoSuchInvitation) => return Self::InvitationNotFound,
             Some(WorkspaceError::AccountNotSetUp) => return Self::AccountNotSetUp,
             Some(WorkspaceError::NoSuchWorkspace) | None => {}

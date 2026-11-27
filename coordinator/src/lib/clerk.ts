@@ -2,9 +2,11 @@
  * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
  *
  * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
- * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to, with its
- * verified email addresses, where its invitations go (ADR-0022). {@link createOrganization}
- * makes one and {@link addOrganizationMember} adds a Member who accepted an invitation.
+ * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
+ * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member who
+ * accepted an invitation. Clerk keeps the invitations (ADR-0022): {@link inviteToOrganization}
+ * sends one, which Clerk also emails, {@link pendingInvitations} reads those waiting for an
+ * account, and {@link revokeInvitation} ends one.
  *
  * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
  * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
@@ -121,7 +123,7 @@ const MAX_ORGANIZATIONS = 100;
 
 /**
  * What Clerk says about `userId`: the Organizations they belong to, with their role in each,
- * whether they may create Organizations, their verified email addresses and their name.
+ * whether they may create Organizations, and their name.
  *
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
  */
@@ -142,9 +144,6 @@ export async function memberships(
         admin: membership.role === ADMIN_ROLE,
       })),
       canCreateWorkspaces: user.createOrganizationEnabled,
-      emails: user.emailAddresses
-        .filter((address) => address.verification?.status === "verified")
-        .map((address) => address.emailAddress.toLowerCase()),
       accountName: user.fullName ?? user.primaryEmailAddress?.emailAddress ?? null,
     };
   } catch (error) {
@@ -192,6 +191,123 @@ export async function addOrganizationMember(
       return;
     }
     throw clerkFailed("adding the Member", error);
+  }
+}
+
+/** What the Coordinator keeps on each invitation it sends, which only its Backend API reads. */
+const INVITED_BY = "slashfs_invited_by";
+const INVITED_BY_NAME = "slashfs_invited_by_name";
+
+/** Clerk's refusals of an invitation that change nothing for the person invited. */
+const NOTHING_TO_SEND = new Set(["already_a_member_in_organization", "duplicate_record"]);
+
+/** The most pending invitations one account's are read for. */
+const MAX_INVITATIONS = 100;
+
+/** An Organization invitation waiting for an account. */
+export type PendingInvitation = {
+  /** Clerk's ID for it. */
+  id: string;
+  /** The Organization's ID, which is the Workspace's. */
+  workspaceId: string;
+  /** The Organization's name. */
+  name: string;
+  /**
+   * The Admin who sent it through the Coordinator, with what to call them, or null for one
+   * sent from Clerk's dashboard.
+   */
+  invitedBy: { userId: string; name: string | null } | null;
+  /** When it was sent, in milliseconds since the Unix epoch. */
+  invitedAt: number;
+};
+
+/**
+ * Invites `email` to the Organization `organizationId` as a Member, for its Admin
+ * `invitedBy`. Clerk emails the invitation. An address invited already, or that is a Member
+ * already, changes nothing, and answers the same.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
+ *   reached.
+ */
+export async function inviteToOrganization(
+  env: CloudflareBindings,
+  options: {
+    organizationId: string;
+    email: string;
+    invitedBy: { userId: string; name: string | null };
+  },
+): Promise<void> {
+  const { organizationId, email, invitedBy } = options;
+  try {
+    await clerk(env).organizations.createOrganizationInvitation({
+      organizationId,
+      emailAddress: email,
+      role: MEMBER_ROLE,
+      inviterUserId: invitedBy.userId,
+      privateMetadata: { [INVITED_BY]: invitedBy.userId, [INVITED_BY_NAME]: invitedBy.name },
+    });
+  } catch (error) {
+    if (isClerkAPIResponseError(error) && error.errors.some((e) => NOTHING_TO_SEND.has(e.code))) {
+      return;
+    }
+    throw clerkFailed("sending the invitation", error);
+  }
+}
+
+/**
+ * The Organization invitations waiting for `userId`, which Clerk matches to their email
+ * addresses, newest first.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function pendingInvitations(
+  env: CloudflareBindings,
+  userId: string,
+): Promise<PendingInvitation[]> {
+  try {
+    const list = await clerk(env).users.getOrganizationInvitationList({
+      userId,
+      status: "pending",
+      limit: MAX_INVITATIONS,
+    });
+    return list.data.map((invitation) => {
+      const metadata: Record<string, unknown> = invitation.privateMetadata ?? {};
+      const sender = metadata[INVITED_BY];
+      const senderName = metadata[INVITED_BY_NAME];
+      return {
+        id: invitation.id,
+        workspaceId: invitation.organizationId,
+        name: invitation.publicOrganizationData?.name ?? invitation.organizationId,
+        invitedBy:
+          typeof sender === "string"
+            ? { userId: sender, name: typeof senderName === "string" ? senderName : null }
+            : null,
+        invitedAt: invitation.createdAt,
+      };
+    });
+  } catch (error) {
+    throw clerkFailed("reading your invitations", error);
+  }
+}
+
+/**
+ * Ends the invitation `invitationId` to `organizationId`, for `requestingUserId`. One that is
+ * gone or no longer pending counts as ended.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
+ *   reached.
+ */
+export async function revokeInvitation(
+  env: CloudflareBindings,
+  options: { organizationId: string; invitationId: string; requestingUserId: string },
+): Promise<void> {
+  try {
+    await clerk(env).organizations.revokeOrganizationInvitation(options);
+  } catch (error) {
+    if (isClerkAPIResponseError(error) && error.status >= 400 && error.status < 500) {
+      return;
+    }
+    throw clerkFailed("ending the invitation", error);
   }
 }
 

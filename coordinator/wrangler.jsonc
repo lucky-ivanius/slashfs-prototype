@@ -15,6 +15,8 @@
 //   - Organizations must be on (Configure > Organizations): shared Workspaces are Clerk
 //     Organizations (ADR-0016). "Allow user-created organizations" decides whether accounts
 //     may make one: on for the dev instance, off for the alpha (#14).
+//   - Members join by Clerk's Organization invitations (ADR-0022), which Clerk emails: keep
+//     its "Invitation" email template on (Customization > Emails).
 //   - A webhook endpoint (Configure > Webhooks) at `<Worker URL>/v1/webhooks/clerk`, sending
 //     `organizationMembership.deleted`, so a Member removed in Clerk loses access at once
 //     (ADR-0017). Its signing secret is CLERK_WEBHOOK_SIGNING_SECRET, a secret.
@@ -61,9 +63,6 @@
       // One instance per Clerk user: the shared Workspaces Clerk says they belong to, kept
       // for 5 minutes.
       { "name": "MEMBERSHIP_CACHE", "class_name": "MembershipCache" },
-      // One instance per email address, in lowercase: the invitations to shared Workspaces
-      // sent to it.
-      { "name": "INVITATION_BOX", "class_name": "InvitationBox" },
     ],
   },
   // The Durable Object classes, declared by state rather than as a list of migrations.
@@ -76,7 +75,6 @@
     "AccountState": { "type": "durable-object", "storage": "sqlite" },
     "AgentKey": { "type": "durable-object", "storage": "sqlite" },
     "MembershipCache": { "type": "durable-object", "storage": "sqlite" },
-    "InvitationBox": { "type": "durable-object", "storage": "sqlite" },
   },
   "env": {
     "production": {
@@ -104,7 +102,6 @@
           { "name": "ACCOUNT_STATE", "class_name": "AccountState" },
           { "name": "AGENT_KEY", "class_name": "AgentKey" },
           { "name": "MEMBERSHIP_CACHE", "class_name": "MembershipCache" },
-          { "name": "INVITATION_BOX", "class_name": "InvitationBox" },
         ],
       },
     },

@@ -276,21 +276,23 @@ unwrapped keys. It provides:
     public key, which needs the Organization's ID first. A retry with the same key changes
     nothing; another key is refused with `workspace_exists`.
   - Members join by Invitation, never without consent
-    ([ADR-0022](docs/adr/0022-invitations-kept-by-the-coordinator.md)). An Admin invites an
-    email address with `POST /v1/workspaces/:workspaceId/invitations`, which answers 204
-    whether or not an account has it, and whether or not that account is set up. The
-    Invitation is kept in an `InvitationBox` Durable Object per lowercase email address (at
-    most 100 per address, `too_many_invitations` past that), with the Workspace's name, the
-    Admin's user ID and name (their email when Clerk has no name), and when it was sent.
-    Inviting again replaces it. Nothing is emailed.
-  - `GET /v1/invitations` lists the Invitations sent to the caller's verified email
-    addresses, which Clerk gives with the memberships and the cache keeps, leaving out
-    Workspaces they belong to already. Nothing else of the Workspace shows.
+    ([ADR-0022](docs/adr/0022-members-join-by-accepting-a-clerk-organization-invitation.md)).
+    Clerk keeps the Invitations as its Organization invitations, and emails each one. An
+    Admin invites an email address with `POST /v1/workspaces/:workspaceId/invitations`, which
+    answers 204 whether or not an account has it, whether or not that account is set up, and
+    whether it was invited already or is a Member already. The Admin's user ID and name
+    (their email when Clerk has no name) go in the invitation's private metadata.
+  - `GET /v1/invitations` lists the pending Invitations Clerk matched to the caller's email
+    addresses, the newest per Workspace, leaving out Workspaces they belong to already:
+    each one's `workspaceId`, `name`, `invitedBy` (null for one sent from Clerk's dashboard)
+    and `invitedAt`. Nothing else of the Workspace shows.
     `POST /v1/invitations/:workspaceId/accept` makes the caller an `org:member` in Clerk,
-    drops their cache entry and the Invitation, and records them in the Workspace as waiting
-    for its key. An Invitation counts only while the Admin who sent it is still one; one that
-    doesn't is forgotten and answers `invitation_not_found`, as does none at all.
-    `account_not_set_up` answers before the caller has a public key. `DELETE /v1/invitations/:workspaceId` declines it, which forgets it.
+    revokes the Invitation, drops their cache entry, and records them in the Workspace as
+    waiting for its key. An Invitation counts only while the Admin who sent it is still one;
+    one that doesn't is revoked and answers `invitation_not_found`, as does none at all.
+    `account_not_set_up` answers before the caller has a public key.
+    `DELETE /v1/invitations/:workspaceId` declines it, which revokes it. Accepting through
+    the link in Clerk's email makes the caller a Member too.
   - A Member that Clerk counts but who has no Workspace Key at the Workspace's generation,
     because they accepted or were added in Clerk's dashboard, is recorded as waiting once
     they accept or list their Workspaces. For an Admin, `GET /v1/workspaces` lists those
@@ -630,7 +632,8 @@ so that it can stop a logout, restart or shutdown (§5.7).
 - **Invite Member…** asks for an email address, and the Workspace when the user is an Admin
   of several. It says first that if they accept, they will read and change every Drive in the
   Workspace, and see its past versions too, files deleted before they joined included. It
-  says "Invitation sent" whether or not anyone uses slashfs with that email.
+  says "Invitation sent" whether or not anyone uses slashfs with that email. Clerk emails
+  the invitation too.
 - **Invitations.** Each Invitation waiting for the user shows at the top of the menu as
   "Invitation to Acme", from the Admin who sent it, with Accept and Decline. Nothing else of
   the Workspace shows. After Accept, the menu says it is joining the Workspace until an

@@ -68,8 +68,30 @@ describe("inviting an email address", () => {
       { status: 204, body: "" },
       { status: 204, body: "" },
     ]);
-    // Nobody joins without accepting.
+    // Clerk holds each one, and nobody joins without accepting.
+    expect(clerk.invitationsTo(workspaceId).map((i) => i.email)).toEqual([
+      "nobody@example.com",
+      notSetUp.email,
+      setUp.email,
+    ]);
     expect([...(clerk.organizations[0]?.members.keys() ?? [])]).toEqual([alice.userId]);
+  });
+
+  it("answers the same again for an email invited already, or one that is a Member", async () => {
+    const { alice, workspaceId } = await admin();
+    const bob = await newAccount(clerk, "invitee");
+    const carol = await newAccount(clerk, "invitee");
+    await addMember(alice, workspaceId, carol);
+    await invite(alice, workspaceId, bob.email);
+
+    for (const email of [bob.email, carol.email]) {
+      const again = await call("POST", `/v1/workspaces/${workspaceId}/invitations`, {
+        ...alice,
+        body: { email },
+      });
+      expect(again.status).toBe(204);
+    }
+    expect(clerk.invitationsTo(workspaceId).map((i) => i.email)).toEqual([bob.email]);
   });
 
   it("is refused to a Member who isn't an Admin, to anyone outside, and for a personal Workspace", async () => {
@@ -167,6 +189,7 @@ describe("an invitation", () => {
     const declined = await call("DELETE", `/v1/invitations/${workspaceId}`, bob);
 
     expect(declined.status).toBe(204);
+    expect(clerk.invitationsTo(workspaceId)).toEqual([]);
     expect(await json(call("GET", "/v1/invitations", bob))).toEqual({ invitations: [] });
     const accepted = await call("POST", `/v1/invitations/${workspaceId}/accept`, bob);
     expect(accepted.status).toBe(404);
@@ -218,6 +241,7 @@ describe("accepting an invitation", () => {
     await accept(bob, workspaceId);
 
     expect(clerk.organizations[0]?.members.get(bob.userId)).toBe("org:member");
+    expect(clerk.invitationsTo(workspaceId)).toEqual([]);
     expect(await json(call("GET", "/v1/invitations", bob))).toEqual({ invitations: [] });
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({
       workspaces: [{ workspaceId, admin: false, sealedKey: null }],
@@ -311,6 +335,21 @@ describe("accepting an invitation", () => {
 
     expect(sealed.status).toBe(403);
     expect(await sealed.json()).toMatchObject({ error: "not_admin" });
+  });
+});
+
+describe("an invitation sent from Clerk's dashboard", () => {
+  it("shows with the Workspace's name and nobody as its sender, and can be accepted", async () => {
+    const { workspaceId } = await admin();
+    const bob = await newAccount(clerk, "invitee");
+    clerk.invite(workspaceId, bob.email);
+
+    expect(await json(call("GET", "/v1/invitations", bob))).toEqual({
+      invitations: [{ workspaceId, name: "Acme", invitedBy: null, invitedAt: expect.any(Number) }],
+    });
+    await accept(bob, workspaceId);
+
+    expect(clerk.organizations[0]?.members.get(bob.userId)).toBe("org:member");
   });
 });
 

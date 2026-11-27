@@ -4,6 +4,10 @@
  * their memberships, which say who is a Member of each shared Workspace (ADR-0016). It
  * answers in Clerk's shapes, so the Coordinator's real `@clerk/backend` client talks to it.
  *
+ * Organization invitations (ADR-0022) are kept as Clerk keeps them: a user sees the pending
+ * ones sent to their verified email addresses. Creating a membership leaves an invitation
+ * pending, so the Coordinator revokes it itself.
+ *
  * A user the fake hasn't heard of exists, belongs to no Organization and may create them, so
  * tests that never think about Organizations need set nothing up.
  */
@@ -31,6 +35,16 @@ export type FakeOrganization = {
   members: Map<string, FakeRole>;
 };
 
+/** One Organization invitation, as the fake keeps it. */
+export type FakeInvitation = {
+  id: string;
+  organizationId: string;
+  email: string;
+  status: "pending" | "accepted" | "revoked";
+  privateMetadata: Record<string, unknown>;
+  createdAt: number;
+};
+
 /** One user, as the fake keeps it. */
 export type FakeUser = {
   id: string;
@@ -53,6 +67,7 @@ export class FakeClerk {
   readonly keys: FakeKey[] = [];
   readonly organizations: FakeOrganization[] = [];
   readonly users = new Map<string, FakeUser>();
+  readonly invitations: FakeInvitation[] = [];
   /** How many times the Coordinator asked to verify a key. */
   verifications = 0;
   /** How many times the Coordinator asked for a user's Organization memberships. */
@@ -65,6 +80,7 @@ export class FakeClerk {
     this.keys.length = 0;
     this.organizations.length = 0;
     this.users.clear();
+    this.invitations.length = 0;
     this.verifications = 0;
     this.membershipLookups = 0;
     this.failWith = null;
@@ -115,6 +131,21 @@ export class FakeClerk {
       organization.members.set(id, "org:member");
     }
     return organization;
+  }
+
+  /**
+   * Invites `email` to the Organization `organizationId` outside the Coordinator, as Clerk's
+   * dashboard can, with none of the Coordinator's metadata.
+   */
+  invite(organizationId: string, email: string): FakeInvitation {
+    return this.#invite(organizationId, email, {});
+  }
+
+  /** The invitations to `organizationId` with `status`. */
+  invitationsTo(organizationId: string, status: FakeInvitation["status"] = "pending") {
+    return this.invitations.filter(
+      (i) => i.organizationId === organizationId && i.status === status,
+    );
   }
 
   /** Takes `userId` out of the Organization `organizationId`, as Clerk's dashboard can. */
@@ -194,6 +225,17 @@ export class FakeClerk {
     if (path === "/count") {
       return json(200, { object: "total_count", total_count: matching().length });
     }
+    const invitations = /^\/([^/]+)\/organization_invitations$/.exec(path);
+    if (invitations?.[1] !== undefined) {
+      const user = this.#user(invitations[1]);
+      const status = query.get("status");
+      const data = this.invitations
+        .filter((i) => user.emailVerified && i.email === user.email.toLowerCase())
+        .filter((i) => status === null || i.status === status)
+        .toSorted((a, b) => b.createdAt - a.createdAt)
+        .map((i) => this.#invitationJson(i));
+      return json(200, { data, total_count: data.length });
+    }
     const memberships = /^\/([^/]+)\/organization_memberships$/.exec(path);
     if (memberships?.[1] !== undefined) {
       this.membershipLookups += 1;
@@ -220,6 +262,43 @@ export class FakeClerk {
         organization.members.set(createdBy, "org:admin");
       }
       return json(200, organizationJson(organization));
+    }
+    const invited = /^\/([^/]+)\/invitations$/.exec(path);
+    if (method === "POST" && invited?.[1] !== undefined) {
+      const organization = this.organizations.find((o) => o.id === invited[1]);
+      if (organization === undefined) {
+        return clerkError(404, "resource_not_found", "no such Organization");
+      }
+      const email = String(body.email_address).toLowerCase();
+      const member = [...organization.members.keys()].some(
+        (id) => this.#user(id).email.toLowerCase() === email,
+      );
+      if (member) {
+        return clerkError(
+          400,
+          "already_a_member_in_organization",
+          "the user is already a member of the Organization",
+        );
+      }
+      if (this.invitationsTo(organization.id).some((i) => i.email === email)) {
+        return clerkError(422, "duplicate_record", "there is a pending invitation already");
+      }
+      const metadata = (body.private_metadata as Record<string, unknown> | undefined) ?? {};
+      return json(200, this.#invitationJson(this.#invite(organization.id, email, metadata)));
+    }
+    const revoked = /^\/([^/]+)\/invitations\/([^/]+)\/revoke$/.exec(path);
+    if (method === "POST" && revoked !== null) {
+      const invitation = this.invitations.find(
+        (i) => i.organizationId === revoked[1] && i.id === revoked[2],
+      );
+      if (invitation === undefined) {
+        return clerkError(404, "resource_not_found", "no such invitation");
+      }
+      if (invitation.status !== "pending") {
+        return clerkError(400, "organization_invitation_not_pending", "it isn't pending");
+      }
+      invitation.status = "revoked";
+      return json(200, this.#invitationJson(invitation));
     }
     const memberships = /^\/([^/]+)\/memberships$/.exec(path);
     if (method === "POST" && memberships !== null) {
@@ -269,6 +348,53 @@ export class FakeClerk {
     };
     this.organizations.push(organization);
     return organization;
+  }
+
+  #invite(
+    organizationId: string,
+    email: string,
+    privateMetadata: Record<string, unknown>,
+  ): FakeInvitation {
+    const invitation: FakeInvitation = {
+      id: `orginv_${this.invitations.length + 1}`,
+      organizationId,
+      email: email.toLowerCase(),
+      status: "pending",
+      privateMetadata,
+      // Strictly increasing, so the newest is always last.
+      createdAt: Date.now() + this.invitations.length,
+    };
+    this.invitations.push(invitation);
+    return invitation;
+  }
+
+  #invitationJson(invitation: FakeInvitation): Record<string, unknown> {
+    const organization = this.organizations.find((o) => o.id === invitation.organizationId);
+    return {
+      object: "organization_invitation",
+      id: invitation.id,
+      email_address: invitation.email,
+      role: "org:member",
+      role_name: "Member",
+      organization_id: invitation.organizationId,
+      status: invitation.status,
+      public_metadata: {},
+      private_metadata: invitation.privateMetadata,
+      url: null,
+      public_organization_data:
+        organization === undefined
+          ? null
+          : {
+              id: organization.id,
+              name: organization.name,
+              slug: organization.id,
+              image_url: "",
+              has_image: false,
+            },
+      created_at: invitation.createdAt,
+      updated_at: invitation.createdAt,
+      expires_at: invitation.createdAt + 30 * 24 * 60 * 60 * 1000,
+    };
   }
 
   #add(fields: Omit<FakeKey, "id" | "secret" | "revoked">): FakeKey {

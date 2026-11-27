@@ -92,9 +92,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::NotAdmin`] if the account is no Admin of the Workspace,
-    /// [`ClientError::TooManyInvitations`], and [`ClientError::Failed`] if this Mac opens no
-    /// such Workspace, nobody is signed in, or the Coordinator or the Keychain fails.
+    /// Returns [`ClientError::NotAdmin`] if the account is no Admin of the Workspace, and
+    /// [`ClientError::Failed`] if this Mac opens no such Workspace, nobody is signed in, or
+    /// the Coordinator or the Keychain fails.
     pub async fn invite_member(
         &self,
         workspace_id: String,

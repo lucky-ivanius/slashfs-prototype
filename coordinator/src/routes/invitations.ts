@@ -4,18 +4,19 @@
  * token; an Agent can't call them. An Admin sends one with `POST
  * /v1/workspaces/:workspaceId/invitations` (`routes/workspaces.ts`).
  *
- * - `GET /v1/invitations`: `{ "invitations": [...] }`, those sent to the caller's verified
+ * - `GET /v1/invitations`: `{ "invitations": [...] }`, those Clerk matched to the caller's
  *   email addresses, to Workspaces they aren't a Member of, in Workspace ID order.
  * - `POST /v1/invitations/:workspaceId/accept`: makes the caller a Member, who then waits for
  *   an Admin's app to seal the Workspace Key to them. 204. 404 `invitation_not_found`, 409
  *   `account_not_set_up` before the caller has a public key.
- * - `DELETE /v1/invitations/:workspaceId`: declines it, which forgets it. 204, also when there
- *   was none.
+ * - `DELETE /v1/invitations/:workspaceId`: declines it, which ends it in Clerk. 204, also
+ *   when there was none.
  *
  * An invitation is `{ "workspaceId": "org_…", "name": "Acme", "invitedBy": { "userId":
  * "user_…", "name": "Alice Admin" }, "invitedAt": 1700000000000 }`, with `invitedAt` in
  * milliseconds since the Unix epoch. `invitedBy.name` is the Admin's email address when
- * Clerk has no name for them. Nothing else of the Workspace shows before the caller accepts.
+ * Clerk has no name for them, and `invitedBy` is null for an invitation sent from Clerk's
+ * dashboard. Nothing else of the Workspace shows before the caller accepts.
  */
 
 import { Hono } from "hono";

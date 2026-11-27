@@ -179,7 +179,7 @@ pub trait DriveDirectory: HeadDirectory {
     /// Invites `email` to `workspace_id`, which the account is an Admin of. The Coordinator
     /// answers the same whether or not an account has `email` (ADR-0022).
     fn invite(&self, workspace_id: &str, email: &str) -> Result<()>;
-    /// The invitations sent to the account's verified email addresses, to Workspaces it
+    /// The invitations Clerk matched to the account's email addresses, to Workspaces it
     /// isn't a Member of.
     fn invitations(&self) -> Result<Vec<Invitation>>;
     /// Accepts the account's invitation to `workspace_id`. Fails with

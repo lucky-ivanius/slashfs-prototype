@@ -825,7 +825,7 @@ impl DriveDirectory for FakeDirectory {
             Invitation {
                 workspace_id: workspace_id.to_string(),
                 name,
-                invited_by: self.user_id.clone(),
+                invited_by: Some(self.user_id.clone()),
                 invited_by_name,
                 invited_at_ms,
             },

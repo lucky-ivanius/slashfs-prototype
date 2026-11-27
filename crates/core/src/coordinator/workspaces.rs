@@ -31,8 +31,9 @@ pub struct Invitation {
     pub workspace_id: String,
     /// The Workspace's name when the invitation was sent.
     pub name: String,
-    /// The Clerk user ID of the Admin who sent it.
-    pub invited_by: String,
+    /// The Clerk user ID of the Admin who sent it, or `None` for one sent from Clerk's
+    /// dashboard.
+    pub invited_by: Option<String>,
     /// The Admin's name, or their email address when Clerk has no name for them.
     pub invited_by_name: Option<String>,
     /// When it was sent, in milliseconds since the Unix epoch.
@@ -89,9 +90,8 @@ impl CoordinatorClient {
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinatorError::NotAdmin`] if the user isn't one of its Admins,
-    /// [`CoordinatorError::TooManyInvitations`] if the address has too many waiting, or
-    /// another [`CoordinatorError`] if the call fails.
+    /// Returns [`CoordinatorError::NotAdmin`] if the user isn't one of its Admins, or another
+    /// [`CoordinatorError`] if the call fails.
     pub async fn invite(&self, workspace_id: &str, email: &str) -> Result<(), CoordinatorError> {
         let path = format!("/v1/workspaces/{workspace_id}/invitations");
         self.send(
@@ -104,7 +104,7 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// The invitations sent to the user's verified email addresses, to Workspaces they
+    /// The invitations Clerk matched to the user's email addresses, to Workspaces they
     /// aren't a Member of.
     ///
     /// # Errors
@@ -117,12 +117,17 @@ impl CoordinatorClient {
         Ok(listed
             .invitations
             .into_iter()
-            .map(|i| Invitation {
-                workspace_id: i.workspace_id,
-                name: i.name,
-                invited_by: i.invited_by.user_id,
-                invited_by_name: i.invited_by.name,
-                invited_at_ms: i.invited_at,
+            .map(|i| {
+                let (invited_by, invited_by_name) = i
+                    .invited_by
+                    .map_or((None, None), |by| (Some(by.user_id), by.name));
+                Invitation {
+                    workspace_id: i.workspace_id,
+                    name: i.name,
+                    invited_by,
+                    invited_by_name,
+                    invited_at_ms: i.invited_at,
+                }
             })
             .collect())
     }
@@ -263,7 +268,8 @@ struct InvitationList {
 struct InvitationBody {
     workspace_id: String,
     name: String,
-    invited_by: InviterBody,
+    #[serde(default)]
+    invited_by: Option<InviterBody>,
     invited_at: u64,
 }
 
@@ -495,7 +501,7 @@ mod tests {
                       "invitedBy": { "userId": "user_alice", "name": "Alice Admin" },
                       "invitedAt": 1_700_000_000_000_u64 },
                     { "workspaceId": "org_beta", "name": "Beta",
-                      "invitedBy": { "userId": "user_carol", "name": null },
+                      "invitedBy": null,
                       "invitedAt": 1_700_000_000_001_u64 },
                 ] })
                 .to_string(),
@@ -527,14 +533,14 @@ mod tests {
                 Invitation {
                     workspace_id: "org_acme".into(),
                     name: "Acme".into(),
-                    invited_by: "user_alice".into(),
+                    invited_by: Some("user_alice".into()),
                     invited_by_name: Some("Alice Admin".into()),
                     invited_at_ms: 1_700_000_000_000,
                 },
                 Invitation {
                     workspace_id: "org_beta".into(),
                     name: "Beta".into(),
-                    invited_by: "user_carol".into(),
+                    invited_by: None,
                     invited_by_name: None,
                     invited_at_ms: 1_700_000_000_001,
                 },
@@ -552,12 +558,6 @@ mod tests {
                 "/v1/workspaces/org_b/invitations",
                 404,
                 "workspace_not_found",
-            ),
-            (
-                "POST",
-                "/v1/workspaces/org_c/invitations",
-                409,
-                "too_many_invitations",
             ),
             (
                 "POST",
@@ -602,7 +602,6 @@ mod tests {
         let errors = [
             client.invite("org_a", "x@y.z").await.unwrap_err(),
             client.invite("org_b", "x@y.z").await.unwrap_err(),
-            client.invite("org_c", "x@y.z").await.unwrap_err(),
             client.accept_invitation("org_d").await.unwrap_err(),
             client.accept_invitation("org_e").await.unwrap_err(),
             client
@@ -618,11 +617,10 @@ mod tests {
 
         assert!(matches!(errors[0], CoordinatorError::NotAdmin(_)));
         assert!(matches!(errors[1], CoordinatorError::WorkspaceNotFound(_)));
-        assert!(matches!(errors[2], CoordinatorError::TooManyInvitations(_)));
-        assert!(matches!(errors[3], CoordinatorError::InvitationNotFound(_)));
-        assert!(matches!(errors[4], CoordinatorError::AccountNotSetUp(_)));
-        assert!(matches!(errors[5], CoordinatorError::MemberNotFound(_)));
-        assert!(matches!(errors[6], CoordinatorError::WorkspacesOff(_)));
-        assert!(matches!(errors[7], CoordinatorError::MembersChanged(_)));
+        assert!(matches!(errors[2], CoordinatorError::InvitationNotFound(_)));
+        assert!(matches!(errors[3], CoordinatorError::AccountNotSetUp(_)));
+        assert!(matches!(errors[4], CoordinatorError::MemberNotFound(_)));
+        assert!(matches!(errors[5], CoordinatorError::WorkspacesOff(_)));
+        assert!(matches!(errors[6], CoordinatorError::MembersChanged(_)));
     }
 }

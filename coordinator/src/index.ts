@@ -20,8 +20,8 @@
  *   Members, seal the Workspace Key to those who joined, and make, list and remove its
  *   Agents. Once a Member is removed, a remaining
  *   Member's app stores the Workspace Key's next generation there.
- * - `/v1/invitations`: the invitations to shared Workspaces sent to the caller's verified
- *   email addresses, which they accept or decline (ADR-0022).
+ * - `/v1/invitations`: the invitations to shared Workspaces waiting for the caller, which
+ *   Clerk keeps, and which they accept or decline (ADR-0022).
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
  *
@@ -50,7 +50,6 @@ import type { AppEnv } from "./types.ts";
 export { AccountState } from "./durable-objects/account-state.ts";
 export { AgentKey } from "./durable-objects/agent-key.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
-export { InvitationBox } from "./durable-objects/invitation-box.ts";
 export { MembershipCache } from "./durable-objects/membership-cache.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
 export { UserUsage } from "./durable-objects/user-usage.ts";

@@ -33,8 +33,6 @@ export type ClerkMemberships = {
   organizations: OrganizationMembership[];
   /** Whether Clerk lets it create Organizations, which the alpha turns off. */
   canCreateWorkspaces: boolean;
-  /** Its email addresses Clerk has verified, in lowercase: where its invitations go. */
-  emails: string[];
   /**
    * What to call it in an invitation it sends: its full name in Clerk, or its primary email
    * address when it has none.
@@ -59,8 +57,12 @@ export class MembershipCache extends DurableObject<CloudflareBindings> {
   /** Clerk's answer, if it is still good at `now`. */
   recall(now: number): Recalled {
     const stored = this.ctx.storage.kv.get<Stored>(ENTRY);
-    // An entry kept before Clerk's answer had emails counts as none.
-    if (stored === undefined || stored.until <= now || stored.memberships.emails === undefined) {
+    // An entry kept before Clerk's answer had the account's name counts as none.
+    if (
+      stored === undefined ||
+      stored.until <= now ||
+      stored.memberships.accountName === undefined
+    ) {
       return { outcome: "miss", version: this.#version() };
     }
     return { outcome: "hit", memberships: stored.memberships };
