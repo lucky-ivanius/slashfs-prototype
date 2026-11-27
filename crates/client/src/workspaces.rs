@@ -4,10 +4,16 @@
 //! - [`create`] makes one: the Clerk Organization, whose first Admin is the account, then a
 //!   new Workspace Key sealed with HPKE to the account's own public key, for the
 //!   Organization's ID at the first Drive Key Generation.
-//! - [`add_member`] adds an account by the email of its slashfs account, for an Admin: it
-//!   looks the account's public key up, seals the Workspace Key to it, and the Coordinator
-//!   makes the account a Member in Clerk. The new Member can read the Workspace's whole
-//!   history, past versions included (ADR-0017).
+//! - [`invite`] invites an email address, for an Admin. The Coordinator answers the same
+//!   whether or not an account has it, so nothing is learned about who uses slashfs
+//!   (ADR-0022).
+//! - [`invitations`] lists the invitations waiting for the account, each with the Workspace's
+//!   name and who sent it, and nothing else of the Workspace. [`accept`] makes the account a
+//!   Member in Clerk, and [`decline`] forgets the invitation.
+//! - Once a Member accepts, the first Admin's app to list the Drives ([`crate::drives::list`])
+//!   seals the Workspace Key to their public key, as apps catch up on a new generation
+//!   (ADR-0017). The new Member can read the Workspace's whole history, past versions
+//!   included.
 //!
 //! Each Member's Mac opens the Workspace Key sealed to it with the account key pair its
 //! Master Key gives, and then the Drive Keys wrapped under it, as for the personal
@@ -18,11 +24,11 @@
 //! [`anyhow::Error`].
 
 use anyhow::{Context, Result};
-use slashfs_core::coordinator::CoordinatorError;
+use slashfs_core::coordinator::{CoordinatorError, WorkspaceMember};
 use slashfs_core::crypto::WorkspaceKey;
 use slashfs_core::crypto::member::seal_workspace_key;
 
-use crate::drives::{self, DriveDirectory, FIRST_GENERATION, NameProblem};
+use crate::drives::{self, DriveDirectory, FIRST_GENERATION, Listing, NameProblem, Unlocked};
 use crate::keys::MasterKeys;
 
 /// The longest Workspace name, in characters.
@@ -41,6 +47,21 @@ pub struct Workspace {
     pub personal: bool,
     /// Whether the account is one of its Admins, who add Members and Agents.
     pub admin: bool,
+}
+
+/// An invitation to a shared Workspace, as the invited account sees it before it accepts:
+/// nothing of the Workspace but its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    /// The Workspace's ID, which [`accept`] and [`decline`] take.
+    pub workspace_id: String,
+    /// The Workspace's name when the invitation was sent.
+    pub workspace_name: String,
+    /// The name of the Admin who sent it, or their email address when Clerk has no name for
+    /// them. `None` if Clerk has neither.
+    pub invited_by: Option<String>,
+    /// When it was sent, in milliseconds since the Unix epoch.
+    pub invited_at_ms: u64,
 }
 
 /// Why something about a Workspace failed, for a front end to tell apart. The CLI shows its
@@ -65,11 +86,14 @@ pub enum WorkspaceError {
     /// has sealed its key to the account yet.
     #[error("this Workspace is not one of yours on this Mac")]
     NoSuchWorkspace,
-    /// No slashfs account has this email address.
-    #[error("no slashfs account has this email address")]
-    AccountNotFound,
-    /// The account with this email has never set slashfs up, so it has no public key yet.
-    #[error("this account hasn't set slashfs up yet; they need to sign in to slashfs first")]
+    /// The email address has as many invitations waiting as it may keep.
+    #[error("this email address has too many invitations waiting")]
+    TooManyInvitations,
+    /// There is no invitation to this Workspace for the account, or it was declined.
+    #[error("there is no invitation to this Workspace for you")]
+    NoSuchInvitation,
+    /// The account hasn't set slashfs up yet, so no Workspace Key could be sealed to it.
+    #[error("set slashfs up on this Mac before you join a Workspace")]
     AccountNotSetUp,
 }
 
@@ -133,18 +157,17 @@ pub fn create(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> 
     })
 }
 
-/// Adds the slashfs account whose email address is `email` as a Member of the shared
-/// Workspace `workspace_id`, which the account is an Admin of: seals the Workspace Key to the
-/// account's public key, and the Coordinator makes it a Member in Clerk. The new Member reads
-/// and writes every Drive of the Workspace, past versions included.
+/// Invites `email` to the shared Workspace `workspace_id`, which the account is an Admin
+/// of. It succeeds the same whether or not a slashfs account has `email`, and adds nobody:
+/// the person must accept it in their app.
 ///
 /// # Errors
 ///
 /// Returns [`WorkspaceError::NoSuchWorkspace`] if this Mac opens no shared Workspace with that
 /// ID, [`WorkspaceError::NotAdmin`] if the account is no Admin of it,
-/// [`WorkspaceError::AccountNotFound`] or [`WorkspaceError::AccountNotSetUp`] for the account
-/// to add, or an error if the Coordinator or the secret store fails. Nobody is added then.
-pub fn add_member(
+/// [`WorkspaceError::TooManyInvitations`], or an error if the Coordinator or the secret store
+/// fails.
+pub fn invite(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
     workspace_id: &str,
@@ -159,24 +182,107 @@ pub fn add_member(
     if !workspace.admin {
         return Err(WorkspaceError::NotAdmin.into());
     }
-    let account = directory
-        .find_account(workspace_id, email.trim())
-        .map_err(|e| refused(e, "looking the account up"))?;
-    let sealed = seal_workspace_key(
-        &account.public_key,
-        workspace_id,
-        workspace.generation,
-        workspace.key(),
-    )
-    .context("sealing the Workspace Key")?;
     directory
-        .add_member(
-            workspace_id,
-            &account.user_id,
-            workspace.generation,
-            &sealed,
-        )
-        .map_err(|e| refused(e, "adding the Member"))
+        .invite(workspace_id, email.trim())
+        .map_err(|e| refused(e, "sending the invitation"))
+}
+
+/// The invitations to shared Workspaces waiting for the account, oldest first.
+///
+/// # Errors
+///
+/// Returns an error if the Coordinator fails.
+pub fn invitations(directory: &dyn DriveDirectory) -> Result<Vec<Invitation>> {
+    let mut invitations: Vec<Invitation> = directory
+        .invitations()
+        .context("reading your invitations")?
+        .into_iter()
+        .map(|i| Invitation {
+            workspace_id: i.workspace_id,
+            workspace_name: i.name,
+            invited_by: i.invited_by_name,
+            invited_at_ms: i.invited_at_ms,
+        })
+        .collect();
+    invitations.sort_by_key(|i| i.invited_at_ms);
+    Ok(invitations)
+}
+
+/// Accepts the account's invitation to the shared Workspace `workspace_id`. The account is a
+/// Member from then on, and its Drives open on this Mac once an Admin's app seals the
+/// Workspace Key to it.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::NoSuchInvitation`] if there is no such invitation,
+/// [`WorkspaceError::AccountNotSetUp`] before slashfs is set up for the account, or an error
+/// if the Coordinator fails. The account joins nothing then.
+pub fn accept(directory: &dyn DriveDirectory, workspace_id: &str) -> Result<()> {
+    directory
+        .accept_invitation(workspace_id)
+        .map_err(|e| refused(e, "accepting the invitation"))
+}
+
+/// Declines the account's invitation to the shared Workspace `workspace_id`, which is then
+/// forgotten. Declining one that isn't there changes nothing.
+///
+/// # Errors
+///
+/// Returns an error if the Coordinator fails.
+pub fn decline(directory: &dyn DriveDirectory, workspace_id: &str) -> Result<()> {
+    directory
+        .decline_invitation(workspace_id)
+        .map_err(|e| refused(e, "declining the invitation"))
+}
+
+/// The Members waiting for the Workspace Key of each shared Workspace in `listing` the
+/// account is an Admin of, by Workspace ID.
+pub(crate) fn joined(listing: &Listing) -> Vec<(String, Vec<WorkspaceMember>)> {
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.personal && w.admin && !w.new_members.is_empty())
+        .map(|w| (w.workspace_id.clone(), w.new_members.clone()))
+        .collect()
+}
+
+/// Seals the Workspace Key of each shared Workspace in `joined` that `unlocked` opens to each
+/// of its Members who joined, at its generation, and keeps it at the Coordinator, which keeps
+/// the first Admin's seal. A seal that fails is left for the next listing, and only logged.
+pub(crate) fn seal_for_joined(
+    directory: &dyn DriveDirectory,
+    unlocked: &Unlocked,
+    joined: &[(String, Vec<WorkspaceMember>)],
+) {
+    for (workspace_id, members) in joined {
+        let Some(workspace) = unlocked.shared.iter().find(|w| &w.id == workspace_id) else {
+            continue;
+        };
+        for member in members {
+            let sealed = seal_workspace_key(
+                &member.public_key,
+                workspace_id,
+                workspace.generation,
+                workspace.key(),
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|sealed| {
+                directory.seal_for_member(
+                    workspace_id,
+                    &member.user_id,
+                    workspace.generation,
+                    &sealed,
+                )
+            });
+            match sealed {
+                Ok(()) => tracing::info!("sealed the Workspace Key to a Member who joined"),
+                Err(error) => tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not seal the Workspace Key to a Member who joined yet"
+                ),
+            }
+        }
+    }
 }
 
 /// `error`, with the [`WorkspaceError`] a Coordinator refusal stands for, and what was being
@@ -186,7 +292,8 @@ fn refused(error: anyhow::Error, doing: &str) -> anyhow::Error {
         Some(CoordinatorError::WorkspacesOff(_)) => Some(WorkspaceError::WorkspacesOff),
         Some(CoordinatorError::NotAdmin(_)) => Some(WorkspaceError::NotAdmin),
         Some(CoordinatorError::WorkspaceNotFound(_)) => Some(WorkspaceError::NoSuchWorkspace),
-        Some(CoordinatorError::AccountNotFound(_)) => Some(WorkspaceError::AccountNotFound),
+        Some(CoordinatorError::TooManyInvitations(_)) => Some(WorkspaceError::TooManyInvitations),
+        Some(CoordinatorError::InvitationNotFound(_)) => Some(WorkspaceError::NoSuchInvitation),
         Some(CoordinatorError::AccountNotSetUp(_)) => Some(WorkspaceError::AccountNotSetUp),
         _ => None,
     };

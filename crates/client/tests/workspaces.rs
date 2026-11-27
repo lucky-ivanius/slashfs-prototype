@@ -1,6 +1,7 @@
-//! Shared Workspaces through `slashfs-client`'s public API (SPEC §4.2, §5.1, ADR-0016): an
-//! Admin makes one, adds another account by its email, and that account mounts and writes
-//! the Workspace's Drives. It runs against the in-memory Coordinator, which several accounts
+//! Shared Workspaces through `slashfs-client`'s public API (SPEC §4.2, §5.1, ADR-0016,
+//! ADR-0022): an Admin makes one and invites another account by its email, that account
+//! accepts, an Admin's app seals the Workspace Key to it, and it mounts and writes the
+//! Workspace's Drives. It runs against the in-memory Coordinator, which several accounts
 //! sign in to, the fake mount adapter and an in-RAM 0G.
 
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use slashfs_client::drives::{self, DriveDirectory, DriveError, HeadDirectory, Na
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{self, MountEnv, MountHandle, MountOptions, MountState, Timings};
 use slashfs_client::testing::{FakeDirectory, FakeMemoryPressure, FakeMounts, MemorySecrets};
-use slashfs_client::workspaces::{self, Workspace, WorkspaceError};
+use slashfs_client::workspaces::{self, Invitation, Workspace, WorkspaceError};
 use slashfs_core::CommitConfig;
 use slashfs_core::coordinator::{CoordinatorError, DriveAccess};
 use slashfs_core::storage::fake::FakeStorage;
@@ -106,6 +107,29 @@ impl Mac {
             .unwrap()
             .workspaces
     }
+
+    /// The names of the Drives this Mac opens, in order.
+    fn drive_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = drives::list(self.directory.as_ref(), &self.keys)
+            .unwrap()
+            .drives
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn invitations(&self) -> Vec<Invitation> {
+        drives::list(self.directory.as_ref(), &self.keys)
+            .unwrap()
+            .invitations
+    }
+
+    /// Invites `email` to the Workspace `workspace_id`, as this Mac's Admin does.
+    fn invite(&self, workspace_id: &str, email: &str) -> anyhow::Result<()> {
+        workspaces::invite(self.directory.as_ref(), &self.keys, workspace_id, email)
+    }
 }
 
 /// Alice, who makes the shared Workspace "Acme" with a Drive "Plans", and Bob, who has his
@@ -136,14 +160,12 @@ impl Team {
         }
     }
 
+    /// Alice invites Bob, Bob accepts, and Alice's app lists the Drives, which seals the
+    /// Workspace Key to him.
     fn add_bob(&self) {
-        workspaces::add_member(
-            self.alice.directory.as_ref(),
-            &self.alice.keys,
-            &self.acme.id,
-            "bob@example.com",
-        )
-        .unwrap();
+        self.alice.invite(&self.acme.id, "bob@example.com").unwrap();
+        workspaces::accept(self.bob.directory.as_ref(), &self.acme.id).unwrap();
+        self.alice.workspaces();
     }
 }
 
@@ -160,10 +182,40 @@ fn workspace_error(err: &anyhow::Error) -> Option<&WorkspaceError> {
 }
 
 #[test]
-fn an_admin_makes_a_workspace_adds_an_account_and_that_account_mounts_and_writes_its_drives() {
+fn an_invited_account_sees_only_the_workspaces_name_and_who_invited_it_until_it_accepts() {
     let team = Team::new();
 
-    team.add_bob();
+    team.alice
+        .invite(&team.acme.id, " Bob@Example.com ")
+        .unwrap();
+
+    let invitations = team.bob.invitations();
+    assert_eq!(invitations.len(), 1);
+    assert_eq!(invitations[0].workspace_id, team.acme.id);
+    assert_eq!(invitations[0].workspace_name, "Acme");
+    assert_eq!(
+        team.bob.workspaces().len(),
+        1,
+        "only his personal Workspace"
+    );
+    assert_eq!(team.bob.drive_names(), ["Bob's"]);
+}
+
+#[test]
+fn an_admin_invites_an_account_which_accepts_and_once_an_admins_app_lists_it_mounts_and_writes() {
+    let team = Team::new();
+    team.alice.invite(&team.acme.id, "bob@example.com").unwrap();
+
+    workspaces::accept(team.bob.directory.as_ref(), &team.acme.id).unwrap();
+
+    assert!(team.bob.invitations().is_empty());
+    assert_eq!(
+        team.bob.drive_names(),
+        ["Bob's"],
+        "Bob waits until an Admin's app seals the Workspace Key to him"
+    );
+    // Alice's app lists the Drives, as the menu does.
+    team.alice.workspaces();
 
     let bobs = drives::list(team.bob.directory.as_ref(), &team.bob.keys).unwrap();
     let mut names: Vec<_> = bobs.drives.iter().map(|d| d.name.as_str()).collect();
@@ -278,7 +330,54 @@ fn an_account_that_isnt_a_member_gets_the_workspaces_drives_refused() {
 }
 
 #[test]
-fn a_member_who_isnt_an_admin_cant_add_members_or_agents() {
+fn a_declined_invitation_is_gone_and_adds_nobody() {
+    let team = Team::new();
+    team.alice.invite(&team.acme.id, "bob@example.com").unwrap();
+
+    workspaces::decline(team.bob.directory.as_ref(), &team.acme.id).unwrap();
+    let accepted = workspaces::accept(team.bob.directory.as_ref(), &team.acme.id).unwrap_err();
+    team.alice.workspaces();
+
+    assert!(team.bob.invitations().is_empty());
+    assert_eq!(
+        workspace_error(&accepted),
+        Some(&WorkspaceError::NoSuchInvitation)
+    );
+    assert_eq!(team.bob.workspaces().len(), 1);
+    assert_eq!(team.bob.drive_names(), ["Bob's"]);
+}
+
+#[test]
+fn inviting_an_email_nobody_has_or_that_isnt_set_up_succeeds_the_same_and_adds_nobody() {
+    let team = Team::new();
+    let dave = team
+        .alice
+        .directory
+        .another_account("user_dave", "dave@example.com");
+
+    let invited = [
+        team.alice.invite(&team.acme.id, "nobody@example.com"),
+        team.alice.invite(&team.acme.id, "dave@example.com"),
+        team.alice.invite(&team.acme.id, "bob@example.com"),
+    ];
+    let accepted = workspaces::accept(&dave, &team.acme.id).unwrap_err();
+
+    for result in invited {
+        assert!(result.is_ok(), "{:#}", result.unwrap_err());
+    }
+    assert_eq!(
+        workspace_error(&accepted),
+        Some(&WorkspaceError::AccountNotSetUp)
+    );
+    assert_eq!(
+        team.bob.workspaces().len(),
+        1,
+        "Bob joins only by accepting"
+    );
+}
+
+#[test]
+fn a_member_who_isnt_an_admin_cant_invite_members_or_make_agents() {
     let team = Team::new();
     team.add_bob();
     let carol = Mac::set_up(
@@ -289,13 +388,10 @@ fn a_member_who_isnt_an_admin_cant_add_members_or_agents() {
     );
     let plans = team.bob.open("Plans");
 
-    let added = workspaces::add_member(
-        team.bob.directory.as_ref(),
-        &team.bob.keys,
-        &team.acme.id,
-        "carol@example.com",
-    )
-    .unwrap_err();
+    let added = team
+        .bob
+        .invite(&team.acme.id, "carol@example.com")
+        .unwrap_err();
     let agent = agents::create(
         team.bob.directory.as_ref(),
         &team.bob.keys,
@@ -306,7 +402,7 @@ fn a_member_who_isnt_an_admin_cant_add_members_or_agents() {
 
     assert_eq!(workspace_error(&added), Some(&WorkspaceError::NotAdmin));
     assert_eq!(workspace_error(&agent), Some(&WorkspaceError::NotAdmin));
-    assert_eq!(carol.workspaces().len(), 1, "Carol was not added");
+    assert!(carol.invitations().is_empty(), "Carol was not invited");
     assert!(
         agents::list(team.bob.directory.as_ref(), &team.bob.keys)
             .unwrap()
@@ -369,40 +465,6 @@ fn an_admin_makes_an_agent_of_the_workspace_and_lists_it_with_the_personal_ones(
 }
 
 #[test]
-fn adding_an_account_by_an_email_nobody_has_or_that_isnt_set_up_says_so_and_adds_nobody() {
-    let team = Team::new();
-    let dave = team
-        .alice
-        .directory
-        .another_account("user_dave", "dave@example.com");
-
-    let nobody = workspaces::add_member(
-        team.alice.directory.as_ref(),
-        &team.alice.keys,
-        &team.acme.id,
-        "nobody@example.com",
-    )
-    .unwrap_err();
-    let not_set_up = workspaces::add_member(
-        team.alice.directory.as_ref(),
-        &team.alice.keys,
-        &team.acme.id,
-        "dave@example.com",
-    )
-    .unwrap_err();
-
-    assert_eq!(
-        workspace_error(&nobody),
-        Some(&WorkspaceError::AccountNotFound)
-    );
-    assert_eq!(
-        workspace_error(&not_set_up),
-        Some(&WorkspaceError::AccountNotSetUp)
-    );
-    assert!(dave.workspaces().is_empty());
-}
-
-#[test]
 fn no_workspace_is_made_while_clerk_lets_nobody_make_one() {
     let alice = Mac::set_up(FakeDirectory::for_user("user_alice"), "Alice's");
     alice.directory.set_workspaces_off(true);
@@ -429,7 +491,7 @@ fn a_workspace_name_is_checked_before_anything_is_made() {
 }
 
 #[test]
-fn a_member_added_in_clerks_dashboard_waits_for_the_key_and_is_not_asked_for_a_recovery_key() {
+fn a_member_added_in_clerks_dashboard_waits_for_the_key_until_an_admins_app_lists_the_drives() {
     let team = Team::new();
     team.alice.directory.add_in_clerk(&team.acme.id, "user_bob");
 
@@ -446,7 +508,7 @@ fn a_member_added_in_clerks_dashboard_waits_for_the_key_and_is_not_asked_for_a_r
     assert_eq!(bobs.unopened, 0);
     assert!(made.is_ok(), "{:#}", made.unwrap_err());
 
-    team.add_bob();
+    team.alice.workspaces();
     assert!(
         drives::list(team.bob.directory.as_ref(), &team.bob.keys)
             .unwrap()
@@ -528,13 +590,9 @@ fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_wor
             .another_account("user_carol", "carol@example.com"),
         "Carol's",
     );
-    workspaces::add_member(
-        alice.directory.as_ref(),
-        &alice.keys,
-        &team.acme.id,
-        "carol@example.com",
-    )
-    .unwrap();
+    alice.invite(&team.acme.id, "carol@example.com").unwrap();
+    workspaces::accept(carol.directory.as_ref(), &team.acme.id).unwrap();
+    alice.workspaces();
     drives::create(carol.directory.as_ref(), &carol.keys, &team.acme.id, "Data").unwrap();
 
     let err = drives::open(alice.directory.as_ref(), &alice.keys, "Data").unwrap_err();

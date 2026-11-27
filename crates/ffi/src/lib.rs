@@ -41,7 +41,7 @@ mod workspaces;
 
 pub use agents::{AgentAccess, AgentDriveChoice, AgentDriveInfo, AgentInfo, CreatedAgent};
 pub use drives::{DriveInfo, DriveList, MountListener, MountReport, MountState, RecoveryKey};
-pub use workspaces::WorkspaceInfo;
+pub use workspaces::{InvitationInfo, WorkspaceInfo};
 
 uniffi::setup_scaffolding!();
 
@@ -156,14 +156,18 @@ pub enum ClientError {
     /// The account may not make shared Workspaces yet, as in the alpha.
     #[error("shared Workspaces are not open yet")]
     WorkspacesOff,
-    /// The account is no Admin of the Workspace, so it can't add Members or Agents.
+    /// The account is no Admin of the Workspace, so it can't invite Members or make Agents.
     #[error("only the Workspace's Admins can do this")]
     NotAdmin,
-    /// No slashfs account has this email address.
-    #[error("no slashfs account has this email address")]
-    AccountNotFound,
-    /// The account with this email has never set slashfs up, so it can't be added yet.
-    #[error("this account hasn't set slashfs up yet")]
+    /// The email address has as many invitations waiting as it may keep.
+    #[error("this email address has too many invitations waiting")]
+    TooManyInvitations,
+    /// There is no such invitation for the account any more, as when it was declined on
+    /// another Mac.
+    #[error("there is no invitation to this Workspace for you")]
+    InvitationNotFound,
+    /// The account hasn't set slashfs up yet, so it can't join a Workspace.
+    #[error("slashfs isn't set up for this account yet")]
     AccountNotSetUp,
     /// Anything else, such as the network or the Keychain failing.
     #[error("{detail}")]
@@ -290,7 +294,8 @@ impl From<anyhow::Error> for ClientError {
             }
             Some(WorkspaceError::WorkspacesOff) => return Self::WorkspacesOff,
             Some(WorkspaceError::NotAdmin) => return Self::NotAdmin,
-            Some(WorkspaceError::AccountNotFound) => return Self::AccountNotFound,
+            Some(WorkspaceError::TooManyInvitations) => return Self::TooManyInvitations,
+            Some(WorkspaceError::NoSuchInvitation) => return Self::InvitationNotFound,
             Some(WorkspaceError::AccountNotSetUp) => return Self::AccountNotSetUp,
             Some(WorkspaceError::NoSuchWorkspace) | None => {}
         }

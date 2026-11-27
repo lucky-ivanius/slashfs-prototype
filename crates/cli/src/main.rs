@@ -550,15 +550,23 @@ mod tests {
             self.inner.set_up_shared_workspace(workspace_id, sealed_key)
         }
 
-        fn find_account(
-            &self,
-            workspace_id: &str,
-            email: &str,
-        ) -> anyhow::Result<slashfs_core::coordinator::FoundAccount> {
-            self.inner.find_account(workspace_id, email)
+        fn invite(&self, workspace_id: &str, email: &str) -> anyhow::Result<()> {
+            self.inner.invite(workspace_id, email)
         }
 
-        fn add_member(
+        fn invitations(&self) -> anyhow::Result<Vec<slashfs_core::coordinator::Invitation>> {
+            self.inner.invitations()
+        }
+
+        fn accept_invitation(&self, workspace_id: &str) -> anyhow::Result<()> {
+            self.inner.accept_invitation(workspace_id)
+        }
+
+        fn decline_invitation(&self, workspace_id: &str) -> anyhow::Result<()> {
+            self.inner.decline_invitation(workspace_id)
+        }
+
+        fn seal_for_member(
             &self,
             workspace_id: &str,
             user_id: &str,
@@ -566,7 +574,7 @@ mod tests {
             sealed_key: &[u8],
         ) -> anyhow::Result<()> {
             self.inner
-                .add_member(workspace_id, user_id, generation, sealed_key)
+                .seal_for_member(workspace_id, user_id, generation, sealed_key)
         }
     }
 

@@ -17,7 +17,9 @@
 //!   the 24 words or the code ([`crate::recovery`]), which is how a Mac without iCloud
 //!   Keychain gets the user's Drives (SPEC §5.6).
 //! - [`open`] finds a Drive by name, with its Drive Key and Head, and [`list`] gives every
-//!   Drive on the account. When two of the account's Drives share a name, the one in the
+//!   Drive on the account, with the invitations to shared Workspaces waiting for the user.
+//!   Listing as an Admin also seals the Workspace Key to each Member who joined since
+//!   ([`crate::workspaces`], ADR-0022). When two of the account's Drives share a name, the one in the
 //!   personal Workspace has it, and [`open_in`] names the Workspace to look in.
 //! - [`DriveHeads`] reads and moves one Drive's Head for a mount. Several writers may move
 //!   it at once; a Commit whose compare-and-swap loses is merged and tried again (SPEC §5.6).
@@ -37,7 +39,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentRecord, CoordinatorClient, CoordinatorError, CreatedAgent, DriveAccess,
-    DriveRecord, FoundAccount, LiveSync, NewAgent, NewDrive, NewGeneration, NewWorkspaceGeneration,
+    DriveRecord, Invitation, LiveSync, NewAgent, NewDrive, NewGeneration, NewWorkspaceGeneration,
     WorkspaceRecord,
 };
 use slashfs_core::crypto::member::WorkspaceKeys;
@@ -52,7 +54,7 @@ use crate::network::{Network, Services};
 use crate::recovery::RecoveryKey;
 use crate::secrets::SecretStore;
 use crate::sign_in;
-use crate::workspaces::{Workspace, WorkspaceError};
+use crate::workspaces::{self, Workspace, WorkspaceError};
 
 /// The name `slashfs init` gives a Drive when the user names none.
 pub const DEFAULT_DRIVE_NAME: &str = "Drive";
@@ -174,13 +176,22 @@ pub trait DriveDirectory: HeadDirectory {
     /// Sets up a shared Workspace the account is an Admin of, at the first Drive Key
     /// Generation, with its Workspace Key sealed to the account's own public key.
     fn set_up_shared_workspace(&self, workspace_id: &str, sealed_key: &[u8]) -> Result<()>;
-    /// The account whose email address is `email`, with its public key, for an Admin of
-    /// `workspace_id` to add. Fails with [`CoordinatorError::AccountNotFound`] or
-    /// [`CoordinatorError::AccountNotSetUp`].
-    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount>;
-    /// Makes `user_id` a Member of `workspace_id`, which the account is an Admin of, with
-    /// the Workspace Key sealed to them at `generation`.
-    fn add_member(
+    /// Invites `email` to `workspace_id`, which the account is an Admin of. The Coordinator
+    /// answers the same whether or not an account has `email` (ADR-0022).
+    fn invite(&self, workspace_id: &str, email: &str) -> Result<()>;
+    /// The invitations sent to the account's verified email addresses, to Workspaces it
+    /// isn't a Member of.
+    fn invitations(&self) -> Result<Vec<Invitation>>;
+    /// Accepts the account's invitation to `workspace_id`. Fails with
+    /// [`CoordinatorError::InvitationNotFound`] if there is none, and with
+    /// [`CoordinatorError::AccountNotSetUp`] before the account has a public key.
+    fn accept_invitation(&self, workspace_id: &str) -> Result<()>;
+    /// Declines the account's invitation to `workspace_id`, which is then forgotten.
+    fn decline_invitation(&self, workspace_id: &str) -> Result<()>;
+    /// Keeps the Workspace Key of `workspace_id`, which the account is an Admin of, sealed
+    /// to the Member `user_id` who joined, at `generation`. One an Admin's app sealed to
+    /// them first stays.
+    fn seal_for_member(
         &self,
         workspace_id: &str,
         user_id: &str,
@@ -327,20 +338,36 @@ impl DriveDirectory for CoordinatorDirectory {
         Ok(())
     }
 
-    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount> {
+    fn invite(&self, workspace_id: &str, email: &str) -> Result<()> {
         Ok(self
             .runtime
-            .block_on(self.client.find_account(workspace_id, email))?)
+            .block_on(self.client.invite(workspace_id, email))?)
     }
 
-    fn add_member(
+    fn invitations(&self) -> Result<Vec<Invitation>> {
+        Ok(self.runtime.block_on(self.client.invitations())?)
+    }
+
+    fn accept_invitation(&self, workspace_id: &str) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.accept_invitation(workspace_id))?)
+    }
+
+    fn decline_invitation(&self, workspace_id: &str) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.client.decline_invitation(workspace_id))?)
+    }
+
+    fn seal_for_member(
         &self,
         workspace_id: &str,
         user_id: &str,
         generation: u32,
         sealed_key: &[u8],
     ) -> Result<()> {
-        Ok(self.runtime.block_on(self.client.add_member(
+        Ok(self.runtime.block_on(self.client.seal_for_member(
             workspace_id,
             user_id,
             generation,
@@ -1198,6 +1225,9 @@ pub struct DriveList {
     pub workspaces: Vec<Workspace>,
     /// Whether Clerk lets the account make shared Workspaces. The alpha turns this off.
     pub can_create_workspaces: bool,
+    /// The invitations to shared Workspaces waiting for the user, from [`list`]. Empty from
+    /// the other calls that list the Drives.
+    pub invitations: Vec<workspaces::Invitation>,
 }
 
 impl DriveList {
@@ -1207,18 +1237,25 @@ impl DriveList {
             drives: unlocked.drives,
             unopened: unlocked.unopened,
             can_create_workspaces,
+            invitations: Vec::new(),
         }
     }
 }
 
-/// Every Drive on the account, unwrapped with this Mac's Master Key where it can be. Unlike
-/// [`open`], a Mac with no Master Key is not an error: it opens none of them.
+/// Every Drive on the account, unwrapped with this Mac's Master Key where it can be, and the
+/// invitations waiting for the user. Unlike [`open`], a Mac with no Master Key is not an
+/// error: it opens none of them.
+///
+/// For each shared Workspace the account is an Admin of, it first seals the Workspace Key to
+/// every Member who joined and waits for it (ADR-0022).
 ///
 /// # Errors
 ///
 /// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
-    Ok(list_for_account(directory, keys)?.1)
+    let mut list = list_for_account(directory, keys)?.1;
+    list.invitations = workspaces::invitations(directory)?;
+    Ok(list)
 }
 
 /// [`list`], with the Clerk user ID of the account the Drives were listed for.
@@ -1238,10 +1275,13 @@ pub(crate) fn list_for_account(
                 unopened,
                 workspaces: Vec::new(),
                 can_create_workspaces,
+                invitations: Vec::new(),
             },
         ));
     };
+    let joined = workspaces::joined(&listing);
     let unlocked = Unlocked::new(&master, listing);
+    workspaces::seal_for_joined(directory, &unlocked, &joined);
     Ok((user_id, DriveList::new(unlocked, can_create_workspaces)))
 }
 

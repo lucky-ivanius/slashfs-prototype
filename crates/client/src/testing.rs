@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentDriveListing, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError,
-    CreatedAgent, DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive,
+    CreatedAgent, DriveAccess, DriveAgent, DriveRecord, Invitation, NewAgent, NewDrive,
     NewGeneration, NewWorkspaceGeneration, WorkspaceMember, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
@@ -104,7 +104,10 @@ impl SecretStore for MemorySecrets {
 /// one of its Agents. Removing an Agent marks its Drives as needing a new Drive Key
 /// Generation, and Live Sync says so (ADR-0017). [`remove_in_clerk`](Self::remove_in_clerk)
 /// removes a Member as Clerk's webhook does: their Live Sync connections hear they were
-/// removed, and the Workspace and its Drives need a new generation.
+/// removed, and the Workspace and its Drives need a new generation. Members join by
+/// invitation (ADR-0022): an Admin invites an email address, the account with it accepts,
+/// and Admins then list it among the Workspace's new Members until one seals the Workspace
+/// Key to it.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -134,6 +137,8 @@ struct FakeCoordinator {
     workspaces_off: AtomicBool,
     /// How many Organizations have been made, for their IDs.
     organizations: AtomicU64,
+    /// The invitations waiting, by email address in lowercase.
+    invitations: Mutex<Vec<(String, Invitation)>>,
 }
 
 /// One account, as Clerk and the Coordinator keep it.
@@ -199,6 +204,21 @@ impl FakeWorkspace {
         } else {
             Vec::new()
         };
+        // Those who joined and wait for the Workspace Key, for an Admin to seal it to.
+        let new_members = if member.admin && !self.personal && !self.needs_generation {
+            self.members
+                .iter()
+                .filter(|m| m.key.is_none())
+                .filter_map(|m| {
+                    Some(WorkspaceMember {
+                        user_id: m.user_id.clone(),
+                        public_key: accounts.get(&m.user_id)?.public_key?,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.set_up.then(|| WorkspaceRecord {
             workspace_id: self.workspace_id.clone(),
             personal: self.personal,
@@ -209,6 +229,7 @@ impl FakeWorkspace {
             previous_keys: self.previous_keys.clone(),
             needs_generation: self.needs_generation,
             members,
+            new_members,
         })
     }
 }
@@ -518,6 +539,13 @@ impl FakeDirectory {
         lock(&self.coordinator.live.connections).clear();
     }
 
+    /// The account's email address in lowercase, where its invitations go.
+    fn email(&self) -> Option<String> {
+        lock(&self.coordinator.accounts)
+            .get(&self.user_id)
+            .and_then(|a| a.email.as_deref().map(str::to_lowercase))
+    }
+
     /// Lets Live Sync connect again.
     pub fn restore_live_sync(&self) {
         self.coordinator.live.cut.store(false, Ordering::SeqCst);
@@ -769,27 +797,80 @@ impl DriveDirectory for FakeDirectory {
         Ok(())
     }
 
-    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount> {
+    fn invite(&self, workspace_id: &str, email: &str) -> Result<()> {
         self.require_shared_admin(workspace_id)?;
-        let accounts = lock(&self.coordinator.accounts);
-        let (user_id, account) = accounts
+        let name = lock(&self.coordinator.workspaces)
             .iter()
-            .find(|(_, a)| {
-                a.email
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(email))
-            })
-            .ok_or_else(|| CoordinatorError::AccountNotFound("nobody has it".into()))?;
-        let public_key = account
-            .public_key
-            .ok_or_else(|| CoordinatorError::AccountNotSetUp("not set up".into()))?;
-        Ok(FoundAccount {
-            user_id: user_id.clone(),
-            public_key,
-        })
+            .find(|w| w.workspace_id == workspace_id)
+            .and_then(|w| w.name.clone())
+            .unwrap_or_else(|| workspace_id.to_string());
+        let invited_by_name = lock(&self.coordinator.accounts)
+            .get(&self.user_id)
+            .and_then(|a| a.email.clone());
+        let email = email.trim().to_lowercase();
+        let mut invitations = lock(&self.coordinator.invitations);
+        invitations.retain(|(to, i)| !(to == &email && i.workspace_id == workspace_id));
+        let invited_at_ms = u64::try_from(invitations.len()).unwrap_or(u64::MAX);
+        invitations.push((
+            email,
+            Invitation {
+                workspace_id: workspace_id.to_string(),
+                name,
+                invited_by: self.user_id.clone(),
+                invited_by_name,
+                invited_at_ms,
+            },
+        ));
+        Ok(())
     }
 
-    fn add_member(
+    fn invitations(&self) -> Result<Vec<Invitation>> {
+        let email = self.email();
+        let reachable = self.reachable();
+        Ok(lock(&self.coordinator.invitations)
+            .iter()
+            .filter(|(to, i)| Some(to) == email.as_ref() && !reachable.contains(&i.workspace_id))
+            .map(|(_, i)| i.clone())
+            .collect())
+    }
+
+    fn accept_invitation(&self, workspace_id: &str) -> Result<()> {
+        let email = self.email();
+        let mut invitations = lock(&self.coordinator.invitations);
+        if !invitations
+            .iter()
+            .any(|(to, i)| Some(to) == email.as_ref() && i.workspace_id == workspace_id)
+        {
+            return Err(CoordinatorError::InvitationNotFound("no invitation".into()).into());
+        }
+        if self.account_key().is_none() {
+            return Err(CoordinatorError::AccountNotSetUp("not set up".into()).into());
+        }
+        let mut workspaces = lock(&self.coordinator.workspaces);
+        let workspace = workspaces
+            .iter_mut()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| no_workspace(workspace_id))?;
+        if workspace.member(&self.user_id).is_none() {
+            workspace.members.push(FakeMember {
+                user_id: self.user_id.clone(),
+                admin: false,
+                key: None,
+            });
+        }
+        invitations
+            .retain(|(to, i)| !(Some(to) == email.as_ref() && i.workspace_id == workspace_id));
+        Ok(())
+    }
+
+    fn decline_invitation(&self, workspace_id: &str) -> Result<()> {
+        let email = self.email();
+        lock(&self.coordinator.invitations)
+            .retain(|(to, i)| !(Some(to) == email.as_ref() && i.workspace_id == workspace_id));
+        Ok(())
+    }
+
+    fn seal_for_member(
         &self,
         workspace_id: &str,
         user_id: &str,
@@ -797,13 +878,6 @@ impl DriveDirectory for FakeDirectory {
         sealed_key: &[u8],
     ) -> Result<()> {
         self.require_shared_admin(workspace_id)?;
-        if lock(&self.coordinator.accounts)
-            .get(user_id)
-            .and_then(|a| a.public_key)
-            .is_none()
-        {
-            return Err(CoordinatorError::AccountNotFound("no such account".into()).into());
-        }
         let mut workspaces = lock(&self.coordinator.workspaces);
         let workspace = workspaces
             .iter_mut()
@@ -812,13 +886,14 @@ impl DriveDirectory for FakeDirectory {
         if generation != workspace.generation {
             return Err(CoordinatorError::OldGeneration("another generation".into()).into());
         }
-        match workspace.members.iter_mut().find(|m| m.user_id == user_id) {
-            Some(member) => member.key = Some(sealed_key.to_vec()),
-            None => workspace.members.push(FakeMember {
-                user_id: user_id.to_string(),
-                admin: false,
-                key: Some(sealed_key.to_vec()),
-            }),
+        let member = workspace
+            .members
+            .iter_mut()
+            .find(|m| m.user_id == user_id)
+            .ok_or_else(|| CoordinatorError::MemberNotFound("not a Member".into()))?;
+        // The first Admin's seal stays.
+        if member.key.is_none() {
+            member.key = Some(sealed_key.to_vec());
         }
         Ok(())
     }

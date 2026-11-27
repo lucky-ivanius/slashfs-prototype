@@ -56,7 +56,7 @@ pub use agents::{
     NewAgent,
 };
 pub use live::LiveSync;
-pub use workspaces::FoundAccount;
+pub use workspaces::Invitation;
 
 use crate::engine::Head;
 use crate::manifest::Location;
@@ -217,6 +217,9 @@ pub struct WorkspaceRecord {
     pub needs_generation: bool,
     /// The Members the next generation must be sealed to, while `needs_generation`.
     pub members: Vec<WorkspaceMember>,
+    /// For an Admin of a shared Workspace, the Members who joined and wait for an Admin's
+    /// app to seal the Workspace Key to them (ADR-0022). Empty while `needs_generation`.
+    pub new_members: Vec<WorkspaceMember>,
 }
 
 /// A Member of a shared Workspace, which a new Workspace Key is sealed to.
@@ -367,13 +370,24 @@ pub enum CoordinatorError {
     #[error("{0}")]
     WorkspacesOff(String),
 
-    /// No slashfs account has this email address.
-    #[error("{0}")]
-    AccountNotFound(String),
-
-    /// The account has never set slashfs up, so it has no public key to seal to yet.
+    /// The account has never set slashfs up, so it has no public key a Workspace Key could
+    /// be sealed to yet.
     #[error("{0}")]
     AccountNotSetUp(String),
+
+    /// No invitation to this Workspace was sent to any of the account's verified email
+    /// addresses, or it was declined (ADR-0022).
+    #[error("{0}")]
+    InvitationNotFound(String),
+
+    /// The email address has as many invitations waiting as it may keep.
+    #[error("{0}")]
+    TooManyInvitations(String),
+
+    /// Clerk doesn't count the account as a Member of the Workspace, as before it accepts an
+    /// invitation, so no Workspace Key is sealed to it.
+    #[error("{0}")]
+    MemberNotFound(String),
 
     /// The Live Sync connection could not open, or it was lost (SPEC §5.6).
     #[error("the Live Sync connection to the Coordinator failed: {0}")]
@@ -785,8 +799,10 @@ fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
         "workspace_not_found" => CoordinatorError::WorkspaceNotFound(refusal.message),
         "not_admin" => CoordinatorError::NotAdmin(refusal.message),
         "workspaces_off" => CoordinatorError::WorkspacesOff(refusal.message),
-        "account_not_found" => CoordinatorError::AccountNotFound(refusal.message),
         "account_not_set_up" => CoordinatorError::AccountNotSetUp(refusal.message),
+        "invitation_not_found" => CoordinatorError::InvitationNotFound(refusal.message),
+        "too_many_invitations" => CoordinatorError::TooManyInvitations(refusal.message),
+        "member_not_found" => CoordinatorError::MemberNotFound(refusal.message),
         "head_moved" => CoordinatorError::HeadMoved {
             current: refusal.head.map(Head::from),
         },
@@ -914,6 +930,8 @@ struct WorkspaceBody {
     needs_generation: bool,
     #[serde(default)]
     members: Vec<MemberBody>,
+    #[serde(default)]
+    new_members: Vec<MemberBody>,
 }
 
 #[derive(Deserialize)]
@@ -950,18 +968,22 @@ impl WorkspaceBody {
             key,
             previous_keys: parse_previous_keys(&self.previous_keys)?,
             needs_generation: self.needs_generation,
-            members: self
-                .members
-                .into_iter()
-                .map(|m| {
-                    Ok(WorkspaceMember {
-                        public_key: fixed(&m.public_key, "a public key")?,
-                        user_id: m.user_id,
-                    })
-                })
-                .collect::<Result<_, CoordinatorError>>()?,
+            members: parse_members(self.members)?,
+            new_members: parse_members(self.new_members)?,
         })
     }
+}
+
+fn parse_members(members: Vec<MemberBody>) -> Result<Vec<WorkspaceMember>, CoordinatorError> {
+    members
+        .into_iter()
+        .map(|m| {
+            Ok(WorkspaceMember {
+                public_key: fixed(&m.public_key, "a public key")?,
+                user_id: m.user_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1412,6 +1434,7 @@ mod tests {
                 previous_keys: Vec::new(),
                 needs_generation: false,
                 members: Vec::new(),
+                new_members: Vec::new(),
             }]
         );
         assert!(!listed.can_create_workspaces);
