@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { FakeClerk } from "../test/clerk.ts";
 import { call, driveId, head, personalWorkspace, publicKey, wrappedKey } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
+import { addMember } from "../test/workspaces.ts";
 
 // One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
@@ -68,20 +69,6 @@ async function sharedWorkspace(admin: Account, name = "Acme"): Promise<string> {
   return workspaceId;
 }
 
-/** Adds `member` to the shared Workspace `workspaceId`, as its Admin `admin` does. */
-async function addMember(admin: Account, workspaceId: string, member: Account): Promise<void> {
-  const found = await call("POST", `/v1/workspaces/${workspaceId}/members/lookup`, {
-    ...admin,
-    body: { email: member.email },
-  });
-  expect(found.status).toBe(200);
-  const added = await call("PUT", `/v1/workspaces/${workspaceId}/members/${member.userId}`, {
-    ...admin,
-    body: { generation: 1, sealedKey: sealedKey(2) },
-  });
-  expect(added.status).toBe(204);
-}
-
 let drives = 0;
 /** Creates a Drive in `workspaceId`, as `account` does, and returns its ID. */
 async function newDrive(account: Account, workspaceId: string): Promise<Hex> {
@@ -134,7 +121,7 @@ describe("making a shared Workspace", () => {
     expect(await json(call("GET", "/v1/workspaces", alice))).toEqual({
       userId: alice.userId,
       canCreateWorkspaces: true,
-      workspaces: [workspace],
+      workspaces: [{ ...workspace, newMembers: [] }],
     });
   });
 
@@ -202,130 +189,6 @@ describe("making a shared Workspace", () => {
       expect(made.status).toBe(400);
     }
     expect(clerk.organizations).toEqual([]);
-  });
-});
-
-describe("adding a Member", () => {
-  it("finds the account by its email, and lists the Workspace for it with its sealed key", async () => {
-    const alice = await newAccount();
-    const bob = await newAccount();
-    const workspaceId = await sharedWorkspace(alice);
-    // Bob's answer from Clerk is kept from before he was added.
-    expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
-
-    const found = await call("POST", `/v1/workspaces/${workspaceId}/members/lookup`, {
-      ...alice,
-      body: { email: ` ${bob.email.toUpperCase()} ` },
-    });
-
-    expect(found.status).toBe(200);
-    const { publicKey: bobsKey } = (await found.json()) as { publicKey: Hex };
-    expect(await json(call("GET", "/v1/account", bob))).toMatchObject({ publicKey: bobsKey });
-
-    const added = await call("PUT", `/v1/workspaces/${workspaceId}/members/${bob.userId}`, {
-      ...alice,
-      body: { generation: 1, sealedKey: sealedKey(2) },
-    });
-
-    expect(added.status).toBe(204);
-    expect(clerk.organizations[0]?.members.get(bob.userId)).toBe("org:member");
-    expect(await json(call("GET", "/v1/workspaces", bob))).toEqual({
-      userId: bob.userId,
-      canCreateWorkspaces: true,
-      workspaces: [
-        {
-          workspaceId,
-          personal: false,
-          name: "Acme",
-          admin: false,
-          generation: 1,
-          sealedKey: sealedKey(2),
-          previousKeys: [],
-          needsGeneration: false,
-        },
-      ],
-    });
-  });
-
-  it("says when no account has the email, or the account hasn't set slashfs up", async () => {
-    const alice = await newAccount();
-    const dave = await newAccount({ setUp: false });
-    const workspaceId = await sharedWorkspace(alice);
-
-    const nobody = await call("POST", `/v1/workspaces/${workspaceId}/members/lookup`, {
-      ...alice,
-      body: { email: "nobody@example.com" },
-    });
-    const notSetUp = await call("POST", `/v1/workspaces/${workspaceId}/members/lookup`, {
-      ...alice,
-      body: { email: dave.email },
-    });
-    const addedAnyway = await call("PUT", `/v1/workspaces/${workspaceId}/members/${dave.userId}`, {
-      ...alice,
-      body: { generation: 1, sealedKey: sealedKey(2) },
-    });
-
-    expect(nobody.status).toBe(404);
-    expect(await nobody.json()).toMatchObject({ error: "account_not_found" });
-    expect(notSetUp.status).toBe(409);
-    expect(await notSetUp.json()).toMatchObject({ error: "account_not_set_up" });
-    expect(addedAnyway.status).toBe(404);
-    expect(clerk.organizations[0]?.members.has(dave.userId)).toBe(false);
-  });
-
-  it("is refused to a Member who isn't an Admin, and to anyone outside the Workspace", async () => {
-    const alice = await newAccount();
-    const bob = await newAccount();
-    const carol = await newAccount();
-    const workspaceId = await sharedWorkspace(alice);
-    await addMember(alice, workspaceId, bob);
-
-    for (const [caller, status, error] of [
-      [bob, 403, "not_admin"],
-      [carol, 404, "workspace_not_found"],
-    ] as const) {
-      const found = await call("POST", `/v1/workspaces/${workspaceId}/members/lookup`, {
-        ...caller,
-        body: { email: alice.email },
-      });
-      const added = await call("PUT", `/v1/workspaces/${workspaceId}/members/${carol.userId}`, {
-        ...caller,
-        body: { generation: 1, sealedKey: sealedKey(3) },
-      });
-      expect(found.status).toBe(status);
-      expect(await found.json()).toMatchObject({ error });
-      expect(added.status).toBe(status);
-      expect(await added.json()).toMatchObject({ error });
-    }
-    expect(clerk.organizations[0]?.members.has(carol.userId)).toBe(false);
-  });
-
-  it("refuses a key sealed for another generation, and adds nobody", async () => {
-    const alice = await newAccount();
-    const bob = await newAccount();
-    const workspaceId = await sharedWorkspace(alice);
-
-    const added = await call("PUT", `/v1/workspaces/${workspaceId}/members/${bob.userId}`, {
-      ...alice,
-      body: { generation: 2, sealedKey: sealedKey(2) },
-    });
-
-    expect(added.status).toBe(409);
-    expect(await added.json()).toMatchObject({ error: "old_generation" });
-    expect(clerk.organizations[0]?.members.has(bob.userId)).toBe(false);
-  });
-
-  it("is refused for the caller's personal Workspace, which has no other Members", async () => {
-    const alice = await newAccount();
-    const bob = await newAccount();
-
-    const found = await call("POST", `/v1/workspaces/${alice.userId}/members/lookup`, {
-      ...alice,
-      body: { email: bob.email },
-    });
-
-    expect(found.status).toBe(404);
-    expect(await found.json()).toMatchObject({ error: "workspace_not_found" });
   });
 });
 

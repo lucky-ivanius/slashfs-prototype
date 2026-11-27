@@ -32,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -326,8 +327,10 @@ describe("POST /v1/workspaces/:workspaceId/generations", () => {
 
   it("is sealed only to the Members Clerk still counts, though a webhook was missed", async () => {
     const { alice, bob, carol, workspaceId } = await team3();
-    // Carol leaves in Clerk, and her webhook never arrives.
+    // Carol leaves in Clerk, and her webhook never arrives. What Clerk said about her when
+    // she joined runs out.
     clerk.removeMember(workspaceId, carol.userId);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
     await removeInClerk(workspaceId, bob);
 
     const workspace = await workspaceOf(alice, workspaceId);

@@ -35,6 +35,10 @@ export type FakeOrganization = {
 export type FakeUser = {
   id: string;
   email: string;
+  /** Whether Clerk verified `email`. Restricted sign-up verifies it at sign-up. */
+  emailVerified: boolean;
+  firstName: string | null;
+  lastName: string | null;
   /** Whether the user may create Organizations: Clerk's "Allow user-created organizations". */
   createOrganizationEnabled: boolean;
 };
@@ -75,10 +79,22 @@ export class FakeClerk {
   }
 
   /** Signs `id` up with `email`, as Clerk would at their first sign-in. */
-  addUser(id: string, email: string, options: { createOrganizationEnabled?: boolean } = {}): void {
+  addUser(
+    id: string,
+    email: string,
+    options: {
+      createOrganizationEnabled?: boolean;
+      emailVerified?: boolean;
+      firstName?: string;
+      lastName?: string;
+    } = {},
+  ): void {
     this.users.set(id, {
       id,
       email,
+      emailVerified: options.emailVerified ?? true,
+      firstName: options.firstName ?? null,
+      lastName: options.lastName ?? null,
       createOrganizationEnabled: options.createOrganizationEnabled ?? true,
     });
   }
@@ -232,7 +248,14 @@ export class FakeClerk {
     if (known !== undefined) {
       return known;
     }
-    const user = { id, email: `${id}@example.test`, createOrganizationEnabled: true };
+    const user: FakeUser = {
+      id,
+      email: `${id}@example.test`,
+      emailVerified: true,
+      firstName: null,
+      lastName: null,
+      createOrganizationEnabled: true,
+    };
     this.users.set(id, user);
     return user;
   }
@@ -290,12 +313,19 @@ function userJson(user: FakeUser): Record<string, unknown> {
     object: "user",
     id: user.id,
     primary_email_address_id: emailId,
+    first_name: user.firstName,
+    last_name: user.lastName,
     email_addresses: [
       {
         object: "email_address",
         id: emailId,
         email_address: user.email,
-        verification: null,
+        verification: {
+          status: user.emailVerified ? "verified" : "unverified",
+          strategy: "email_code",
+          attempts: null,
+          expire_at: null,
+        },
         linked_to: [],
       },
     ],

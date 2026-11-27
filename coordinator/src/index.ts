@@ -16,9 +16,12 @@
  * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in, the devices
  *   that have opened their Drives, and whether they copied their Recovery Key.
  * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, makes
- *   shared ones, which are Clerk Organizations, and lets a Workspace's Admins add its
- *   Members and make, list and remove its Agents. Once a Member is removed, a remaining
+ *   shared ones, which are Clerk Organizations, and lets a Workspace's Admins invite
+ *   Members, seal the Workspace Key to those who joined, and make, list and remove its
+ *   Agents. Once a Member is removed, a remaining
  *   Member's app stores the Workspace Key's next generation there.
+ * - `/v1/invitations`: the invitations to shared Workspaces sent to the caller's verified
+ *   email addresses, which they accept or decline (ADR-0022).
  * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
  *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
  *
@@ -39,6 +42,7 @@ import { account } from "./routes/account.ts";
 import { commits } from "./routes/commits.ts";
 import { drives } from "./routes/drives.ts";
 import { health } from "./routes/health.ts";
+import { invitations } from "./routes/invitations.ts";
 import { webhooks } from "./routes/webhooks.ts";
 import { workspaces } from "./routes/workspaces.ts";
 import type { AppEnv } from "./types.ts";
@@ -46,6 +50,7 @@ import type { AppEnv } from "./types.ts";
 export { AccountState } from "./durable-objects/account-state.ts";
 export { AgentKey } from "./durable-objects/agent-key.ts";
 export { DriveState } from "./durable-objects/drive-state.ts";
+export { InvitationBox } from "./durable-objects/invitation-box.ts";
 export { MembershipCache } from "./durable-objects/membership-cache.ts";
 export { SponsorWallet } from "./durable-objects/sponsor-wallet.ts";
 export { UserUsage } from "./durable-objects/user-usage.ts";
@@ -59,6 +64,7 @@ app.route("/", health);
 app.route("/", commits);
 app.route("/", account);
 app.route("/", workspaces);
+app.route("/", invitations);
 app.route("/", drives);
 app.route("/", webhooks);
 

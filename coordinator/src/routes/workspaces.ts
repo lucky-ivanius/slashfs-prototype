@@ -15,10 +15,11 @@
  * - `PUT /v1/workspaces/:workspaceId`: sets up a shared Workspace, for its Admin, with the
  *   Workspace Key sealed to their own public key. 201 when new, 200 when a retry found it
  *   set up.
- * - `POST /v1/workspaces/:workspaceId/members/lookup`: the account with this email, `{
- *   "userId": "user_…", "publicKey": "0x…" }`, for an Admin to seal the Workspace Key to.
- * - `PUT /v1/workspaces/:workspaceId/members/:userId`: adds that account as a Member, for
- *   an Admin, with the Workspace Key sealed to it. 204.
+ * - `POST /v1/workspaces/:workspaceId/invitations`: invites an email address, for an Admin
+ *   (ADR-0022). 204 whether or not an account has it. See `routes/invitations.ts`.
+ * - `PUT /v1/workspaces/:workspaceId/members/:userId/key`: keeps the Workspace Key sealed to a
+ *   Member who joined, for an Admin, unless an Admin's app sealed it to them first. 204. 404
+ *   `member_not_found` for an account Clerk doesn't count as a Member.
  * - `POST /v1/workspaces/:workspaceId/generations`: keeps the next generation of a shared
  *   Workspace's Workspace Key, for any of its Members, once a Member was removed
  *   (ADR-0017). Answers with the Workspace. 409 `old_generation` if another app made it
@@ -30,7 +31,9 @@
  * "0x…" }`, whose `sealedKey` is null until an Admin seals the Workspace Key to the caller.
  * Both also have `previousKeys`, each earlier Workspace Key encrypted under the one after it,
  * and `needsGeneration`. While that is true, a shared one lists `members`, the `userId` and
- * `publicKey` of each Member the next Workspace Key is to be sealed to.
+ * `publicKey` of each Member the next Workspace Key is to be sealed to. A shared one listed for
+ * an Admin has `newMembers`, the same for each Member waiting for the Workspace Key, empty
+ * while it needs a new generation.
  * Who is a Member, and who is an Admin, comes from Clerk (ADR-0016). A Member who isn't an
  * Admin is refused with 403 `not_admin` where only Admins may act.
  *
@@ -57,24 +60,24 @@ import { Hono } from "hono";
 import { parseAgentId, parseCreateAgent } from "../lib/agent-request.ts";
 import { readJson } from "../lib/validate.ts";
 import {
-  parseAddMember,
   parseCreatePersonalWorkspace,
   parseCreateSharedWorkspace,
-  parseFindAccount,
+  parseInvite,
   parseNewWorkspaceGeneration,
+  parseSealForMember,
   parseSetUpSharedWorkspace,
   parseUserId,
   parseWorkspaceId,
 } from "../lib/workspace-request.ts";
 import { requireSignIn } from "../middleware/auth.ts";
 import { createAgent, listAgents, removeAgent } from "../services/agents.ts";
+import { invite } from "../services/invitations.ts";
 import {
-  addMember,
   addWorkspaceGeneration,
   createPersonalWorkspace,
   createSharedWorkspace,
-  findAccount,
   listWorkspaces,
+  sealForMember,
   setUpSharedWorkspace,
 } from "../services/workspaces.ts";
 import type { AppEnv } from "../types.ts";
@@ -106,16 +109,17 @@ export const workspaces = new Hono<AppEnv>()
     );
     return c.json(workspace, created ? 201 : 200);
   })
-  .post("/v1/workspaces/:workspaceId/members/lookup", async (c) => {
+  .post("/v1/workspaces/:workspaceId/invitations", async (c) => {
     const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
-    const { email } = parseFindAccount(await readJson(c.req));
-    return c.json(await findAccount(c.env, c.var.userId, workspaceId, email));
+    const { email } = parseInvite(await readJson(c.req));
+    await invite(c.env, c.var.userId, workspaceId, email);
+    return c.body(null, 204);
   })
-  .put("/v1/workspaces/:workspaceId/members/:userId", async (c) => {
+  .put("/v1/workspaces/:workspaceId/members/:userId/key", async (c) => {
     const workspaceId = parseWorkspaceId(c.req.param("workspaceId"));
     const memberId = parseUserId(c.req.param("userId"));
-    const request = parseAddMember(await readJson(c.req));
-    await addMember(c.env, c.var.userId, workspaceId, { memberId, ...request });
+    const request = parseSealForMember(await readJson(c.req));
+    await sealForMember(c.env, c.var.userId, workspaceId, { memberId, ...request });
     return c.body(null, 204);
   })
   .post("/v1/workspaces/:workspaceId/generations", async (c) => {

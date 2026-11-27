@@ -25,9 +25,9 @@
  * { "sealedKey": "0x<80 to 512 bytes>" }
  * ```
  *
- * An Admin looks up the account to add by its email address, then adds it with the
- * Workspace Key sealed to that account's public key, for the Workspace's Drive Key
- * Generation:
+ * An Admin invites an email address to a shared Workspace (ADR-0022). Once its account
+ * accepts, an Admin's app seals the Workspace Key to that account's public key, for the
+ * Workspace Key's generation:
  *
  * ```json
  * { "email": "bob@example.com" }
@@ -72,9 +72,9 @@ export type CreateSharedWorkspaceRequest = { name: string };
 
 export type SetUpSharedWorkspaceRequest = { sealedKey: Hex };
 
-export type FindAccountRequest = { email: string };
+export type InviteRequest = { email: string };
 
-export type AddMemberRequest = { generation: number; sealedKey: Hex };
+export type SealForMemberRequest = { generation: number; sealedKey: Hex };
 
 /** The longest Workspace name, in characters. */
 export const MAX_WORKSPACE_NAME_CHARS = 64;
@@ -151,12 +151,11 @@ export function parseSetUpSharedWorkspace(body: unknown): SetUpSharedWorkspaceRe
 }
 
 /**
- * Reads the email address an Admin looks an account up by, trimmed and in lowercase, as
- * Clerk keeps them.
+ * Reads the email address an Admin invites, trimmed and in lowercase, as Clerk keeps them.
  *
  * @throws {CoordinatorError} 400 if it can't be an email address.
  */
-export function parseFindAccount(body: unknown): FindAccountRequest {
+export function parseInvite(body: unknown): InviteRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
   }
@@ -176,13 +175,13 @@ export function parseFindAccount(body: unknown): FindAccountRequest {
 }
 
 /** @throws {CoordinatorError} 400 naming the first problem found. */
-export function parseAddMember(body: unknown): AddMemberRequest {
+export function parseSealForMember(body: unknown): SealForMemberRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
   }
   const { generation } = body;
   if (!Number.isSafeInteger(generation) || (generation as number) < 1) {
-    throw badRequest("generation must be the Workspace's Drive Key Generation, from 1");
+    throw badRequest("generation must be the generation of the Workspace's Workspace Key, from 1");
   }
   return { generation: generation as number, sealedKey: parseSealedKey(body.sealedKey) };
 }

@@ -28,8 +28,16 @@ export type Membership = {
   admin: boolean;
 };
 
-/** An account's Workspaces, its personal one first, and whether it may make more. */
-export type Memberships = { workspaces: Membership[]; canCreateWorkspaces: boolean };
+/**
+ * An account's Workspaces, its personal one first, whether it may make more, and, from Clerk,
+ * its verified email addresses and its name.
+ */
+export type Memberships = {
+  workspaces: Membership[];
+  canCreateWorkspaces: boolean;
+  emails: string[];
+  accountName: string | null;
+};
 
 /** The ID of `userId`'s personal Workspace. */
 export function personalWorkspaceId(userId: string): string {
@@ -52,6 +60,8 @@ export async function memberships(env: CloudflareBindings, userId: string): Prom
   return {
     workspaces: [personal, ...clerk.organizations.map((o) => ({ ...o, personal: false }))],
     canCreateWorkspaces: clerk.canCreateWorkspaces,
+    emails: clerk.emails,
+    accountName: clerk.accountName,
   };
 }
 

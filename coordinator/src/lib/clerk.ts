@@ -2,9 +2,9 @@
  * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
  *
  * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
- * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
- * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member.
- * {@link findUserByEmail} finds the account an Admin adds by its email address.
+ * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to, with its
+ * verified email addresses, where its invitations go (ADR-0022). {@link createOrganization}
+ * makes one and {@link addOrganizationMember} adds a Member who accepted an invitation.
  *
  * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
  * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
@@ -121,7 +121,7 @@ const MAX_ORGANIZATIONS = 100;
 
 /**
  * What Clerk says about `userId`: the Organizations they belong to, with their role in each,
- * and whether they may create Organizations.
+ * whether they may create Organizations, their verified email addresses and their name.
  *
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
  */
@@ -142,6 +142,10 @@ export async function memberships(
         admin: membership.role === ADMIN_ROLE,
       })),
       canCreateWorkspaces: user.createOrganizationEnabled,
+      emails: user.emailAddresses
+        .filter((address) => address.verification?.status === "verified")
+        .map((address) => address.emailAddress.toLowerCase()),
+      accountName: user.fullName ?? user.primaryEmailAddress?.emailAddress ?? null,
     };
   } catch (error) {
     throw clerkFailed("reading your Workspaces", error);
@@ -166,8 +170,8 @@ export async function createOrganization(
 }
 
 /**
- * Makes `userId` a Member, not an Admin, of the Organization `organizationId`. One who is a
- * member already stays as they are.
+ * Makes `userId` a Member, not an Admin, of the Organization `organizationId`, once they
+ * accepted its invitation. One who is a member already stays as they are.
  *
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
  */
@@ -188,23 +192,6 @@ export async function addOrganizationMember(
       return;
     }
     throw clerkFailed("adding the Member", error);
-  }
-}
-
-/**
- * The Clerk user ID of the account whose email address is `email`, or null if none has it.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
-export async function findUserByEmail(
-  env: CloudflareBindings,
-  email: string,
-): Promise<string | null> {
-  try {
-    const users = await clerk(env).users.getUserList({ emailAddress: [email], limit: 1 });
-    return users.data[0]?.id ?? null;
-  } catch (error) {
-    throw clerkFailed("looking the account up", error);
   }
 }
 
