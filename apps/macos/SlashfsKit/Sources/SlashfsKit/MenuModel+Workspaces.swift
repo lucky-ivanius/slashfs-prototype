@@ -1,6 +1,6 @@
 import Foundation
 
-/// Why "New Workspace…" or "Add Member…" didn't go on.
+/// Why "New Workspace…" or "Invite Member…" didn't go on.
 public enum WorkspaceProblem: Equatable, Sendable {
     case nameInvalid(DriveNameProblem)
     /// The account may make no shared Workspaces yet, as in the alpha.
@@ -9,10 +9,8 @@ public enum WorkspaceProblem: Equatable, Sendable {
     case notAdmin
     /// No email address was given.
     case emailMissing
-    /// No slashfs account has the email address.
-    case accountNotFound
-    /// The account with the email address hasn't set slashfs up yet.
-    case accountNotSetUp
+    /// The email address has as many invitations waiting as it may have.
+    case tooManyInvitations
     /// Anything else. It holds the Client's detail.
     case failed(String)
 
@@ -22,8 +20,7 @@ public enum WorkspaceProblem: Equatable, Sendable {
             case .WorkspaceNameInvalid(let problem): .nameInvalid(problem)
             case .WorkspacesOff: .workspacesOff
             case .NotAdmin: .notAdmin
-            case .AccountNotFound: .accountNotFound
-            case .AccountNotSetUp: .accountNotSetUp
+            case .TooManyInvitations: .tooManyInvitations
             default: .failed(MenuModel.detail(of: error))
             }
     }
@@ -40,10 +37,10 @@ public enum WorkspaceProblem: Equatable, Sendable {
         case .nameInvalid(.slash), .nameInvalid(.leadingDot):
             String(localized: "That can’t be a Workspace name")
         case .workspacesOff: String(localized: "Shared Workspaces aren’t open yet")
-        case .notAdmin: String(localized: "Only the Workspace’s Admins can add Members")
-        case .emailMissing: String(localized: "Enter the email of their slashfs account")
-        case .accountNotFound: String(localized: "No slashfs account has that email")
-        case .accountNotSetUp: String(localized: "They haven’t set slashfs up yet")
+        case .notAdmin: String(localized: "Only the Workspace’s Admins can invite Members")
+        case .emailMissing: String(localized: "Enter the email they sign in to slashfs with")
+        case .tooManyInvitations:
+            String(localized: "That email has too many invitations waiting")
         case .failed: String(localized: "That didn’t work")
         }
     }
@@ -51,10 +48,8 @@ public enum WorkspaceProblem: Equatable, Sendable {
     /// More about what went wrong, if there is more to say.
     public var detail: String? {
         switch self {
-        case .accountNotSetUp:
-            String(localized: "Ask them to open slashfs and sign in once, then add them again.")
         case .failed(let detail): detail
-        case .nameInvalid, .workspacesOff, .notAdmin, .emailMissing, .accountNotFound: nil
+        case .nameInvalid, .workspacesOff, .notAdmin, .emailMissing, .tooManyInvitations: nil
         }
     }
 }
@@ -79,7 +74,8 @@ extension MenuModel {
         workspaces
     }
 
-    /// The shared Workspaces "Add Member…" can add to: the ones the account is an Admin of.
+    /// The shared Workspaces "Invite Member…" can invite to: the ones the account is an Admin
+    /// of.
     public var memberWorkspaces: [WorkspaceInfo] {
         workspaces.filter { !$0.personal && $0.admin }
     }
@@ -89,13 +85,19 @@ extension MenuModel {
         workspace.personal ? String(localized: "Personal") : workspace.name ?? workspace.id
     }
 
-    /// What adding a Member to Workspace `id` shares, said before they are added.
+    /// What inviting a Member to Workspace `id` shares, said before they are invited.
     public func memberWarning(for id: String) -> String {
         let name = workspaces.first { $0.id == id }.map(name(of:)) ?? String(localized: "this Workspace")
         return String(
             localized:
-                "They’ll read and change every Drive in \(name), and see its past versions too, including files deleted before they joined."
+                "If they accept, they’ll read and change every Drive in \(name), and see its past versions too, including files deleted before they joined."
         )
+    }
+
+    /// The invitations to shared Workspaces waiting for the user, once the Drives are listed.
+    public var invitations: [InvitationInfo] {
+        guard case .listed(let list) = drives else { return [] }
+        return list.invitations
     }
 
     /// Makes a shared Workspace called `name`, from "New Workspace…". Returns whether it was
@@ -115,26 +117,78 @@ extension MenuModel {
         }
     }
 
-    /// Adds the slashfs account with the email address `email` to the shared Workspace
-    /// `workspaceId`, from "Add Member…". Returns whether they were added.
-    public func addMember(email: String, to workspaceId: String) async -> Bool {
-        guard let client, case .signedIn = signIn, !isAddingMember else { return false }
+    /// Invites `email` to the shared Workspace `workspaceId`, from "Invite Member…". Returns
+    /// whether it was sent. It reads the same whether or not a slashfs account has the email.
+    public func inviteMember(email: String, to workspaceId: String) async -> Bool {
+        guard let client, case .signedIn = signIn, !isInvitingMember else { return false }
         memberProblem = nil
-        addedMember = nil
+        invitedMember = nil
         let email = Self.trimmed(email)
         guard !email.isEmpty else {
             memberProblem = .emailMissing
             return false
         }
-        isAddingMember = true
-        defer { isAddingMember = false }
+        isInvitingMember = true
+        defer { isInvitingMember = false }
         do {
-            try await client.addMember(workspaceId: workspaceId, email: email)
-            addedMember = email
+            try await client.inviteMember(workspaceId: workspaceId, email: email)
+            invitedMember = email
             return true
         } catch {
             memberProblem = WorkspaceProblem(error)
             return false
+        }
+    }
+
+    /// Accepts the invitation to the shared Workspace `workspaceId`, from the menu. The menu
+    /// then says the user is joining it, until an Admin's app lets this Mac open it. Returns
+    /// whether it was accepted.
+    public func acceptInvitation(_ workspaceId: String) async -> Bool {
+        await answer(workspaceId) { client, name in
+            try await client.acceptInvitation(workspaceId: workspaceId)
+            self.joining[workspaceId] = name
+        }
+    }
+
+    /// Declines the invitation to the shared Workspace `workspaceId`, from the menu, which
+    /// then goes. Returns whether it was declined.
+    public func declineInvitation(_ workspaceId: String) async -> Bool {
+        await answer(workspaceId) { client, _ in
+            try await client.declineInvitation(workspaceId: workspaceId)
+        }
+    }
+
+    /// Answers the invitation to `workspaceId` with `call`, then lists the Drives again.
+    private func answer(
+        _ workspaceId: String,
+        with call: (any SlashfsClient, String) async throws -> Void
+    ) async -> Bool {
+        guard let client, case .signedIn = signIn, !answeringInvitations.contains(workspaceId)
+        else { return false }
+        let name = invitations.first { $0.workspaceId == workspaceId }?.workspaceName ?? workspaceId
+        answeringInvitations.insert(workspaceId)
+        defer { answeringInvitations.remove(workspaceId) }
+        problem = nil
+        do {
+            try await call(client, name)
+        } catch {
+            problem =
+                if case .InvitationNotFound = error as? ClientError {
+                    .invitationGone(workspace: name)
+                } else {
+                    .invitationFailed(workspace: name, Self.detail(of: error))
+                }
+            await listDrives(quietly: true)
+            return false
+        }
+        await listDrives(quietly: true)
+        return true
+    }
+
+    /// Stops saying the user is joining the Workspaces `list` opens.
+    func forgetJoined(openedIn list: DriveList) {
+        for workspace in list.workspaces where joining[workspace.id] != nil {
+            joining[workspace.id] = nil
         }
     }
 
@@ -143,14 +197,38 @@ extension MenuModel {
         workspaceProblem = nil
     }
 
-    /// Forgets the last "Add Member…", as when its window opens again.
+    /// Forgets the last "Invite Member…", as when its window opens again.
     public func clearMemberProblem() {
         memberProblem = nil
-        addedMember = nil
+        invitedMember = nil
     }
 
-    /// "New Workspace…" while the account may make one, and "Add Member…" for an Admin of a
-    /// shared Workspace, once this Mac is set up and the Drives are listed.
+    /// Each invitation waiting for the user, with Accept and Decline, then each Workspace
+    /// they joined that waits for an Admin's app to let this Mac in. Nothing else of an
+    /// invitation's Workspace shows.
+    var invitationEntries: [MenuEntry] {
+        guard onboarding == nil, case .listed = drives else { return [] }
+        var entries: [MenuEntry] = invitations.map { invitation in
+            let id = invitation.workspaceId
+            let from =
+                invitation.invitedBy.map { String(localized: "From \($0)") }
+                ?? String(localized: "Waiting for you to accept")
+            return .submenu(
+                String(localized: "Invitation to \(invitation.workspaceName)"), subtitle: from,
+                [
+                    .button(String(localized: "Accept"), .acceptInvitation(id)),
+                    .button(String(localized: "Decline"), .declineInvitation(id)),
+                ])
+        }
+        for name in joining.values.sorted() {
+            entries.append(.label(String(localized: "Joining \(name)…")))
+            entries.append(.label(String(localized: "Its Drives show once an Admin’s slashfs lets you in")))
+        }
+        return entries.isEmpty ? [] : entries + [.divider]
+    }
+
+    /// "New Workspace…" while the account may make one, and "Invite Member…" for an Admin of
+    /// a shared Workspace, once this Mac is set up and the Drives are listed.
     var workspaceEntries: [MenuEntry] {
         guard onboarding == nil, case .listed(let list) = drives else { return [] }
         var entries: [MenuEntry] = []
@@ -158,7 +236,7 @@ extension MenuModel {
             entries.append(.button(String(localized: "New Workspace…"), .newWorkspace))
         }
         if !memberWorkspaces.isEmpty {
-            entries.append(.button(String(localized: "Add Member…"), .addMember))
+            entries.append(.button(String(localized: "Invite Member…"), .inviteMember))
         }
         return entries
     }
@@ -175,6 +253,7 @@ extension MenuModel {
     /// Forgets the Workspace windows' state, as at Sign Out.
     func forgetWorkspaces() {
         workspaceProblem = nil
+        joining = [:]
         clearMemberProblem()
     }
 }

@@ -74,12 +74,17 @@ public final class MenuModel {
     public internal(set) var workspaceProblem: WorkspaceProblem?
     /// Whether "New Workspace…" is making a Workspace.
     public internal(set) var isCreatingWorkspace = false
-    /// Why the last "Add Member…" failed, if it did.
+    /// Why the last "Invite Member…" failed, if it did.
     public internal(set) var memberProblem: WorkspaceProblem?
-    /// Whether "Add Member…" is adding a Member.
-    public internal(set) var isAddingMember = false
-    /// The email address "Add Member…" last added, until the window asks for another.
-    public internal(set) var addedMember: String?
+    /// Whether "Invite Member…" is sending an invitation.
+    public internal(set) var isInvitingMember = false
+    /// The email address "Invite Member…" last invited, until the window asks for another.
+    public internal(set) var invitedMember: String?
+    /// The shared Workspaces the user accepted an invitation to that this Mac doesn't open
+    /// yet, by ID, with their names. Each waits for an Admin's app to seal its key.
+    public internal(set) var joining: [String: String] = [:]
+    /// The invitations being accepted or declined, by Workspace ID.
+    public internal(set) var answeringInvitations: Set<String> = []
 
     @ObservationIgnored let client: (any SlashfsClient)?
     @ObservationIgnored let toggles: (any MountToggles)?
@@ -124,13 +129,18 @@ public final class MenuModel {
     @ObservationIgnored var updates: Task<Void, Never>?
     /// The Drives to open in Finder once they are mounted, by Drive ID.
     @ObservationIgnored var opensWhenMounted: Set<String> = []
+    /// How often the Drives are listed again while signed in, so new invitations show and an
+    /// Admin's app seals the Workspace Key to Members who joined (ADR-0022).
+    @ObservationIgnored let refreshInterval: Duration
+    /// Lists the Drives again every `refreshInterval`, for as long as the app runs.
+    @ObservationIgnored var refreshing: Task<Void, Never>?
 
     /// A model over `client`, which keeps the Drives' toggles in `toggles`, how far setting
     /// up went in `progress`, and words times and sizes with `format`. `launchAtLogin` is
     /// the login job, if the app has one. `notify` posts a notification. `ownerCheck` asks for
     /// the Mac's login password or Touch ID before the Recovery Key shows, and `copy` puts it
-    /// on the pasteboard. `openURL` shows a web page in the default browser, or a folder in
-    /// Finder.
+    /// on the pasteboard. The Drives are listed again every `refreshEvery` while signed in.
+    /// `openURL` shows a web page in the default browser, or a folder in Finder.
     public init(
         client: any SlashfsClient, toggles: any MountToggles,
         progress: any OnboardingProgressStore, format: MenuFormat = .current,
@@ -138,8 +148,10 @@ public final class MenuModel {
         notify: @escaping @MainActor (Notice) -> Void = { _ in },
         ownerCheck: (any OwnerCheck)? = nil,
         copy: @escaping @MainActor (String) -> Void = { _ in },
+        refreshEvery: Duration = .seconds(5 * 60),
         openURL: @escaping @MainActor (URL) -> Void
     ) {
+        refreshInterval = refreshEvery
         self.client = client
         self.toggles = toggles
         keptProgress = progress
@@ -164,6 +176,7 @@ public final class MenuModel {
         ownerCheck = nil
         copy = { _ in }
         openURL = { _ in }
+        refreshInterval = .seconds(5 * 60)
         signIn = .unavailable(Self.detail(of: error))
         toggledOn = []
     }
@@ -171,10 +184,12 @@ public final class MenuModel {
     /// Clears what a crash left mounted, starts hearing how the mounts go, reads whether
     /// this Mac is signed in and, if it is, lists the Drives, tells what the last run lost
     /// and mounts the ones toggled on. Then it resumes setting up where the last launch
-    /// left it, and asks for the setup window if this Mac isn't set up.
+    /// left it, and asks for the setup window if this Mac isn't set up. From then on, it
+    /// lists the Drives again every few minutes while signed in.
     public func start() async {
         guard let client, signIn == .checking else { return }
         refreshLaunchAtLogin()
+        startRefreshing()
         // Calls on a mount a crash left on a dead server hang, Finder's included, so they go
         // first. Each mount clears its own as well, so a failure here costs nothing more.
         try? await client.clearDeadMounts()
@@ -334,7 +349,7 @@ public final class MenuModel {
         case .DriveNameInvalid, .DriveNameTaken, .NeedsRecoveryKey, .NothingToRecover,
             .RecoveryKeyInvalid, .WrongRecoveryKey, .AgentNameInvalid, .AgentNeedsDrives,
             .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid, .WorkspacesOff, .NotAdmin,
-            .AccountNotFound, .AccountNotSetUp, nil:
+            .TooManyInvitations, .InvitationNotFound, .AccountNotSetUp, nil:
             .signInFailed(String(describing: error))
         }
     }
@@ -359,7 +374,7 @@ extension MenuModel {
         switch signIn {
         case .signedIn:
             problemEntries + uploadEntries + waitEntries + recoveryKeyReminderEntries + [.divider]
-                + setupEntries + driveEntries
+                + setupEntries + invitationEntries + driveEntries
                 + newDriveEntries + agentsEntries + workspaceEntries + [.divider] + signInEntries
         default:
             problemEntries + signInEntries
@@ -434,6 +449,13 @@ extension MenuModel {
             [.label(String(localized: "Couldn't unmount \(drive)")), .label(Self.cut(detail))]
         case .mountsUnwatched(let detail):
             [.label(String(localized: "slashfs can't show upload status")), .label(Self.cut(detail))]
+        case .invitationGone(let workspace):
+            [
+                .label(String(localized: "The invitation to \(workspace) is gone")),
+                .label(String(localized: "It may have been declined on another Mac")),
+            ]
+        case .invitationFailed(let workspace, let detail):
+            [.label(String(localized: "Couldn't answer the invitation to \(workspace)")), .label(Self.cut(detail))]
         }
     }
 

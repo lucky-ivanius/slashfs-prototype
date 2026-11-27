@@ -17,7 +17,7 @@ extension DriveList {
     init(drives: [DriveInfo], unopened: UInt32) {
         self.init(
             drives: drives, unopened: unopened, workspaces: [FakeClient.personal],
-            canCreateWorkspaces: false)
+            canCreateWorkspaces: false, invitations: [])
     }
 }
 
@@ -94,17 +94,24 @@ final class FakeClient: SlashfsClient, Sendable {
         var shared: [WorkspaceInfo] = []
         var canCreateWorkspaces = false
         var createWorkspaceFailure: ClientError?
-        var addMemberFailure: ClientError?
+        var inviteFailure: ClientError?
+        var acceptFailure: ClientError?
         var createdWorkspaces: [String] = []
         /// The Workspace each Drive was made in, `nil` for the personal one, in order.
         var createdIn: [String?] = []
-        var addedMembers: [(workspaceId: String, email: String)] = []
+        var invitedMembers: [(workspaceId: String, email: String)] = []
+        /// The invitations waiting for the account.
+        var invitations: [InvitationInfo] = []
+        var acceptedInvitations: [String] = []
+        var declinedInvitations: [String] = []
+        /// How many times the Drives were listed.
+        var driveLists = 0
 
         /// The account's Drives as this Mac sees them now.
         func listed(_ drives: [DriveInfo], unopened: UInt32 = 0) -> DriveList {
             DriveList(
                 drives: drives, unopened: unopened, workspaces: [FakeClient.personal] + shared,
-                canCreateWorkspaces: canCreateWorkspaces)
+                canCreateWorkspaces: canCreateWorkspaces, invitations: invitations)
         }
     }
 
@@ -311,8 +318,17 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.createWorkspaceFailure = error }
     }
 
-    func failAddingMembers(with error: ClientError?) {
-        state.withLock { $0.addMemberFailure = error }
+    func failInvitingMembers(with error: ClientError?) {
+        state.withLock { $0.inviteFailure = error }
+    }
+
+    func failAcceptingInvitations(with error: ClientError?) {
+        state.withLock { $0.acceptFailure = error }
+    }
+
+    /// The invitations waiting for the account, as the Drives list them.
+    func invite(_ invitations: [InvitationInfo]) {
+        state.withLock { $0.invitations = invitations }
     }
 
     /// The token the fake gives the `n`th Agent it makes.
@@ -344,9 +360,12 @@ final class FakeClient: SlashfsClient, Sendable {
     var agentLists: Int { state.withLock { $0.agentLists } }
     var createdWorkspaces: [String] { state.withLock { $0.createdWorkspaces } }
     var createdIn: [String?] { state.withLock { $0.createdIn } }
-    var addedMembers: [(workspaceId: String, email: String)] {
-        state.withLock { $0.addedMembers }
+    var invitedMembers: [(workspaceId: String, email: String)] {
+        state.withLock { $0.invitedMembers }
     }
+    var acceptedInvitations: [String] { state.withLock { $0.acceptedInvitations } }
+    var declinedInvitations: [String] { state.withLock { $0.declinedInvitations } }
+    var driveLists: Int { state.withLock { $0.driveLists } }
 
     // MARK: SlashfsClient
 
@@ -395,8 +414,9 @@ final class FakeClient: SlashfsClient, Sendable {
 
     func drives() async throws -> DriveList {
         try state.withLock { state in
+            state.driveLists += 1
             // The Workspaces as they are now, whenever the test set them.
-            state.drives.map { state.listed($0.drives, unopened: $0.unopened) }
+            return state.drives.map { state.listed($0.drives, unopened: $0.unopened) }
         }.get()
     }
 
@@ -589,13 +609,31 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    func addMember(workspaceId: String, email: String) async throws {
+    func inviteMember(workspaceId: String, email: String) async throws {
         try state.withLock { state in
-            if let failure = state.addMemberFailure { throw failure }
+            if let failure = state.inviteFailure { throw failure }
             guard state.shared.contains(where: { $0.id == workspaceId && $0.admin }) else {
                 throw ClientError.NotAdmin
             }
-            state.addedMembers.append((workspaceId, email))
+            state.invitedMembers.append((workspaceId, email))
+        }
+    }
+
+    func acceptInvitation(workspaceId: String) async throws {
+        try state.withLock { state in
+            if let failure = state.acceptFailure { throw failure }
+            guard state.invitations.contains(where: { $0.workspaceId == workspaceId }) else {
+                throw ClientError.InvitationNotFound
+            }
+            state.acceptedInvitations.append(workspaceId)
+            state.invitations.removeAll { $0.workspaceId == workspaceId }
+        }
+    }
+
+    func declineInvitation(workspaceId: String) async throws {
+        state.withLock { state in
+            state.declinedInvitations.append(workspaceId)
+            state.invitations.removeAll { $0.workspaceId == workspaceId }
         }
     }
 

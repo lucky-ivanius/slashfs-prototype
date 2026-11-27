@@ -2,9 +2,9 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Shared Workspaces in the menu and their windows (SPEC §5.8, ADR-0016): Drives grouped by
-/// Workspace once the account belongs to a shared one, "New Workspace…", and "Add Member…"
-/// for an Admin.
+/// Shared Workspaces in the menu and their windows (SPEC §5.8, ADR-0016, ADR-0022): Drives
+/// grouped by Workspace once the account belongs to a shared one, "New Workspace…",
+/// "Invite Member…" for an Admin, and the invitations waiting for the account.
 @MainActor
 struct MenuModelWorkspacesTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -151,9 +151,9 @@ struct MenuModelWorkspacesTests {
         #expect(model.newDriveWorkspaces.map(model.name(of:)) == ["Personal", "Acme", "Lab"])
     }
 
-    // MARK: Add Member…
+    // MARK: Invite Member…
 
-    @Test func addMemberShowsOnlyForAnAdminOfASharedWorkspace() async {
+    @Test func inviteMemberShowsOnlyForAnAdminOfASharedWorkspace() async {
         client.have([Self.notes])
         let personalOnly = await started()
         client.belong(to: [Self.lab])
@@ -161,13 +161,13 @@ struct MenuModelWorkspacesTests {
         client.belong(to: [Self.acme, Self.lab])
         let admin = await started()
 
-        #expect(!personalOnly.menu.contains(.button("Add Member…", .addMember)))
-        #expect(!member.menu.contains(.button("Add Member…", .addMember)))
-        #expect(admin.menu.contains(.button("Add Member…", .addMember)))
+        #expect(!personalOnly.menu.contains(.button("Invite Member…", .inviteMember)))
+        #expect(!member.menu.contains(.button("Invite Member…", .inviteMember)))
+        #expect(admin.menu.contains(.button("Invite Member…", .inviteMember)))
         #expect(admin.memberWorkspaces == [Self.acme])
     }
 
-    @Test func theShareDialogSaysTheMemberWillSeePastVersionsToo() async {
+    @Test func theInviteWindowSaysTheMemberWillSeePastVersionsToo() async {
         client.belong(to: [Self.acme])
         client.have([Self.notes])
         let model = await started()
@@ -176,46 +176,156 @@ struct MenuModelWorkspacesTests {
 
         #expect(warning.contains("Acme"))
         #expect(warning.contains("past versions"))
+        #expect(warning.contains("accept"))
     }
 
-    @Test func addingAMemberSendsTheirEmailAndSaysTheyWereAdded() async {
+    @Test func invitingSendsTheEmailAndSaysTheInvitationWasSent() async {
         client.belong(to: [Self.acme])
         client.have([Self.notes])
         let model = await started()
 
-        let added = await model.addMember(email: " bob@example.com ", to: Self.acme.id)
+        let invited = await model.inviteMember(email: " bob@example.com ", to: Self.acme.id)
 
-        #expect(added)
-        #expect(client.addedMembers.map(\.workspaceId) == ["org_acme"])
-        #expect(client.addedMembers.map(\.email) == ["bob@example.com"])
-        #expect(model.addedMember == "bob@example.com")
+        #expect(invited)
+        #expect(client.invitedMembers.map(\.workspaceId) == ["org_acme"])
+        #expect(client.invitedMembers.map(\.email) == ["bob@example.com"])
+        #expect(model.invitedMember == "bob@example.com")
         #expect(model.memberProblem == nil)
     }
 
-    @Test func aMemberWhoCantBeAddedSaysWhy() async {
+    @Test func anInvitationThatCantBeSentSaysWhy() async {
         client.belong(to: [Self.acme])
         client.have([Self.notes])
         let model = await started()
 
         for (error, problem, title) in [
-            (ClientError.AccountNotFound, WorkspaceProblem.accountNotFound,
-             "No slashfs account has that email"),
-            (.AccountNotSetUp, .accountNotSetUp, "They haven’t set slashfs up yet"),
-            (.NotAdmin, .notAdmin, "Only the Workspace’s Admins can add Members"),
+            (ClientError.NotAdmin, WorkspaceProblem.notAdmin,
+             "Only the Workspace’s Admins can invite Members"),
+            (.TooManyInvitations, .tooManyInvitations, "That email has too many invitations waiting"),
         ] {
-            client.failAddingMembers(with: error)
-            let added = await model.addMember(email: "bob@example.com", to: Self.acme.id)
-            #expect(!added)
+            client.failInvitingMembers(with: error)
+            let invited = await model.inviteMember(email: "bob@example.com", to: Self.acme.id)
+            #expect(!invited)
             #expect(model.memberProblem == problem)
             #expect(model.memberProblem?.title == title)
-            #expect(model.addedMember == nil)
+            #expect(model.invitedMember == nil)
         }
 
-        client.failAddingMembers(with: nil)
-        let blank = await model.addMember(email: "  ", to: Self.acme.id)
+        client.failInvitingMembers(with: nil)
+        let blank = await model.inviteMember(email: "  ", to: Self.acme.id)
         #expect(!blank)
         #expect(model.memberProblem == .emailMissing)
-        #expect(client.addedMembers.isEmpty)
+        #expect(client.invitedMembers.isEmpty)
+    }
+
+    // MARK: Invitations
+
+    static let invitation = InvitationInfo(
+        workspaceId: "org_acme", workspaceName: "Acme", invitedBy: "Alice Admin",
+        invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
+
+    @Test func anInvitationShowsTheWorkspacesNameAndWhoSentItWithAcceptAndDecline() async {
+        client.have([Self.notes])
+        client.invite([Self.invitation])
+        let model = await started()
+
+        #expect(
+            model.menu.contains(
+                .submenu(
+                    "Invitation to Acme", subtitle: "From Alice Admin",
+                    [
+                        .button("Accept", .acceptInvitation("org_acme")),
+                        .button("Decline", .declineInvitation("org_acme")),
+                    ])))
+        #expect(!titles(model).contains("Acme"))
+    }
+
+    @Test func anInvitationFromSomeoneWithNoNameSaysJustThatItIsAnInvitation() async {
+        client.have([Self.notes])
+        client.invite([
+            InvitationInfo(
+                workspaceId: "org_acme", workspaceName: "Acme", invitedBy: nil,
+                invitedAt: Date(timeIntervalSince1970: 1_780_000_000))
+        ])
+        let model = await started()
+
+        #expect(
+            model.menu.contains {
+                if case .submenu("Invitation to Acme", "Waiting for you to accept", _) = $0 {
+                    true
+                } else {
+                    false
+                }
+            })
+    }
+
+    @Test func acceptingJoinsAndWaitsForAnAdminUntilTheWorkspaceOpensHere() async {
+        client.have([Self.notes])
+        client.invite([Self.invitation])
+        let model = await started()
+
+        let accepted = await model.acceptInvitation("org_acme")
+
+        #expect(accepted)
+        #expect(client.acceptedInvitations == ["org_acme"])
+        let shown = titles(model)
+        #expect(!shown.contains("Invitation to Acme"))
+        #expect(shown.contains("Joining Acme…"))
+        #expect(shown.contains("Its Drives show once an Admin’s slashfs lets you in"))
+
+        // An Admin's app sealed the Workspace Key, and the next listing opens it.
+        client.belong(to: [WorkspaceInfo(id: "org_acme", name: "Acme", personal: false, admin: false)])
+        client.have([Self.notes, Self.plans])
+        await model.refresh()
+
+        #expect(!titles(model).contains("Joining Acme…"))
+        #expect(titles(model).contains("Plans"))
+    }
+
+    @Test func decliningMakesTheInvitationGo() async {
+        client.have([Self.notes])
+        client.invite([Self.invitation])
+        let model = await started()
+
+        let declined = await model.declineInvitation("org_acme")
+
+        #expect(declined)
+        #expect(client.declinedInvitations == ["org_acme"])
+        #expect(!titles(model).contains("Invitation to Acme"))
+        #expect(!titles(model).contains("Joining Acme…"))
+    }
+
+    @Test func anInvitationThatCantBeAcceptedSaysWhyInTheMenu() async {
+        client.have([Self.notes])
+        client.invite([Self.invitation])
+        client.failAcceptingInvitations(with: .InvitationNotFound)
+        let model = await started()
+
+        let accepted = await model.acceptInvitation("org_acme")
+
+        #expect(!accepted)
+        #expect(model.problem == .invitationGone(workspace: "Acme"))
+        #expect(titles(model).contains("The invitation to Acme is gone"))
+        #expect(!titles(model).contains("Joining Acme…"))
+    }
+
+    @Test func theMenuListsTheDrivesAgainEveryFewMinutesSoNewInvitationsShow() async throws {
+        client.have([Self.notes])
+        let model = MenuModel(
+            client: client, toggles: MemoryToggles(), progress: MemoryOnboarding(),
+            format: MenuFormat(locale: Locale(identifier: "en_GB"), timeZone: .gmt),
+            refreshEvery: .milliseconds(20), openURL: { _ in })
+        await model.start()
+        let lists = client.driveLists
+
+        client.invite([Self.invitation])
+        for _ in 0..<200 where !titles(model).contains("Invitation to Acme") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(client.driveLists > lists)
+        #expect(titles(model).contains("Invitation to Acme"))
+        #expect(model.drives != .listing)
     }
 
     // MARK: Agents of shared Workspaces

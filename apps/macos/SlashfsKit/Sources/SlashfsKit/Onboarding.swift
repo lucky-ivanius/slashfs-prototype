@@ -106,7 +106,8 @@ public enum SetupProblem: Equatable, Sendable {
             case .Failed(let detail): .failed(detail)
             case .SignInCancelled, .SignInTimedOut, .SignInDeclined, .AgentNameInvalid,
                 .AgentNeedsDrives, .AgentDrivesInSeveralWorkspaces, .WorkspaceNameInvalid,
-                .WorkspacesOff, .NotAdmin, .AccountNotFound, .AccountNotSetUp, nil:
+                .WorkspacesOff, .NotAdmin, .TooManyInvitations, .InvitationNotFound, .AccountNotSetUp,
+                nil:
                 .failed(String(describing: error))
             }
     }

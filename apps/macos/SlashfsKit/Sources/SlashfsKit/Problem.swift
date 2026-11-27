@@ -23,4 +23,10 @@ public enum Problem: Equatable, Sendable {
     /// The Client can't tell the app how its mounts are going. It holds the Client's
     /// detail.
     case mountsUnwatched(String)
+    /// The invitation to the Workspace named `workspace` is gone, as when it was declined on
+    /// another Mac.
+    case invitationGone(workspace: String)
+    /// Accepting or declining the invitation to the Workspace named `workspace` failed. It
+    /// holds the Client's detail.
+    case invitationFailed(workspace: String, String)
 }

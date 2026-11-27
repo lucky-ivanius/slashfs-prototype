@@ -1,11 +1,12 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "Add Member…" opens, for an Admin: the Workspace, when they are an Admin of
-/// several, and the email of the slashfs account to add. It says first that the Member will
-/// see the Drives' past versions too (SPEC §5.8, ADR-0016, ADR-0017).
-struct AddMemberView: View {
-    static let windowID = "add-member"
+/// The window "Invite Member…" opens, for an Admin: the Workspace, when they are an Admin of
+/// several, and the email to invite. It says first that a Member who accepts will see the
+/// Drives' past versions too. It confirms every invitation the same way, whether or not
+/// anyone uses slashfs with that email (SPEC §5.8, ADR-0016, ADR-0017, ADR-0022).
+struct InviteMemberView: View {
+    static let windowID = "invite-member"
 
     let model: MenuModel
 
@@ -16,7 +17,7 @@ struct AddMemberView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Add Member")
+            Text("Invite Member")
                 .font(.system(size: 20, weight: .semibold))
                 .tracking(-0.3)
                 .accessibilityAddTraits(.isHeader)
@@ -32,21 +33,23 @@ struct AddMemberView: View {
                         Text(verbatim: model.name(of: workspace)).tag(workspace.id)
                     }
                 }
-                .disabled(model.isAddingMember)
+                .disabled(model.isInvitingMember)
                 .padding(.top, 18)
             }
-            TextField(String(localized: "Email of their slashfs account"), text: $email)
+            TextField(String(localized: "Email they sign in to slashfs with"), text: $email)
                 .modifier(BrandFieldStyle(isFocused: isFocused))
                 .focused($isFocused)
                 .textContentType(.emailAddress)
-                .onSubmit(add)
-                .disabled(model.isAddingMember)
+                .onSubmit(invite)
+                .disabled(model.isInvitingMember)
                 .padding(.top, 18)
             if let problem = model.memberProblem {
                 ProblemText(title: problem.title, detail: problem.detail)
                     .padding(.top, 12)
-            } else if let added = model.addedMember {
-                Label(String(localized: "Added \(added)"), systemImage: "checkmark.circle.fill")
+            } else if let invited = model.invitedMember {
+                Label(
+                    String(localized: "Invitation sent to \(invited)"),
+                    systemImage: "checkmark.circle.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Brand.lime)
                     .padding(.top, 12)
@@ -57,12 +60,12 @@ struct AddMemberView: View {
                 Button("Done") { dismissWindow(id: Self.windowID) }
                     .buttonStyle(.outline)
                     .keyboardShortcut(.cancelAction)
-                Button(action: add) {
-                    BusyLabel(title: String(localized: "Add"), isBusy: model.isAddingMember)
+                Button(action: invite) {
+                    BusyLabel(title: String(localized: "Invite"), isBusy: model.isInvitingMember)
                 }
                 .buttonStyle(.primary)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.isAddingMember || !MenuModel.hasName(email) || workspaceID.isEmpty)
+                .disabled(model.isInvitingMember || !MenuModel.hasName(email) || workspaceID.isEmpty)
             }
         }
         .padding(28)
@@ -79,10 +82,10 @@ struct AddMemberView: View {
         }
     }
 
-    private func add() {
-        guard !model.isAddingMember else { return }
+    private func invite() {
+        guard !model.isInvitingMember else { return }
         Task {
-            if await model.addMember(email: email, to: workspaceID) {
+            if await model.inviteMember(email: email, to: workspaceID) {
                 // Ready for the next one, with the last one's confirmation showing.
                 email = ""
             }
