@@ -5,7 +5,8 @@
  * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
  * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member who
  * accepted an invitation. Clerk keeps the invitations (ADR-0022): {@link inviteToOrganization}
- * sends one, which Clerk also emails, {@link pendingInvitations} reads those waiting for an
+ * sends one, which Clerk also emails, only to an address {@link hasAccount} finds, because
+ * Clerk lets anyone with an invitation sign up past the invite list; {@link pendingInvitations} reads those waiting for an
  * account, and {@link revokeInvitation} ends one.
  *
  * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
@@ -191,6 +192,20 @@ export async function addOrganizationMember(
       return;
     }
     throw clerkFailed("adding the Member", error);
+  }
+}
+
+/**
+ * Whether any account has the email address `email`.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ */
+export async function hasAccount(env: CloudflareBindings, email: string): Promise<boolean> {
+  try {
+    const users = await clerk(env).users.getUserList({ emailAddress: [email], limit: 1 });
+    return users.data.length > 0;
+  } catch (error) {
+    throw clerkFailed("sending the invitation", error);
   }
 }
 

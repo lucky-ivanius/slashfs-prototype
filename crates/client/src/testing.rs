@@ -817,6 +817,16 @@ impl DriveDirectory for FakeDirectory {
             .get(&self.user_id)
             .and_then(|a| a.email.clone());
         let email = email.trim().to_lowercase();
+        // Clerk lets anyone with an invitation sign up, so an address with no account gets
+        // none, and the answer is the same.
+        let known = lock(&self.coordinator.accounts).values().any(|a| {
+            a.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+        });
+        if !known {
+            return Ok(());
+        }
         let mut invitations = lock(&self.coordinator.invitations);
         invitations.retain(|(to, i)| !(to == &email && i.workspace_id == workspace_id));
         let invited_at_ms = u64::try_from(invitations.len()).unwrap_or(u64::MAX);
