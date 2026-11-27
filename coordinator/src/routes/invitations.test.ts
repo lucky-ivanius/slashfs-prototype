@@ -68,24 +68,13 @@ describe("inviting an email address", () => {
       { status: 204, body: "" },
       { status: 204, body: "" },
     ]);
-    // Clerk holds one for each account, and nobody joins without accepting.
+    // Clerk holds each one, and nobody joins without accepting.
     expect(clerk.invitationsTo(workspaceId).map((i) => i.email)).toEqual([
+      "nobody@example.com",
       notSetUp.email,
       setUp.email,
     ]);
     expect([...(clerk.organizations[0]?.members.keys() ?? [])]).toEqual([alice.userId]);
-  });
-
-  it("sends nothing to an email with no account, so nobody signs up past the invite list", async () => {
-    const { alice, workspaceId } = await admin();
-
-    const invited = await call("POST", `/v1/workspaces/${workspaceId}/invitations`, {
-      ...alice,
-      body: { email: "stranger@example.com" },
-    });
-
-    expect(invited.status).toBe(204);
-    expect(clerk.invitations).toEqual([]);
   });
 
   it("answers the same again for an email invited already, or one that is a Member", async () => {

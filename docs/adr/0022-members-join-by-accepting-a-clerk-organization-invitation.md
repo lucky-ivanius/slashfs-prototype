@@ -17,7 +17,6 @@ Either way, the Workspace then records the account as waiting for the Workspace 
 - An invitation counts only while the Admin who sent it is still an Admin. One sent from Clerk's dashboard names no sender.
 - The Coordinator accepts by revoking the invitation, so Clerk's dashboard shows an accepted one as revoked.
 - Clerk limits Organization invitations to 250 an hour per instance; past that, inviting answers `clerk_failed`.
-- Clerk lets anyone with an Organization invitation sign up, even while sign-up is invite-only, and makes the account if none exists. So the Coordinator sends an invitation only to an address that already has an account, and answers the same for one that has none. An Admin can't bring new people into slashfs, and someone who signs up later must be invited again.
-- An invitation to an address with no account costs one Clerk call fewer, so its answer can come a little sooner. That timing is all it gives away.
+- An Admin can invite anyone, as Clerk's defaults allow. Clerk makes no account when it sends an invitation, but a person with none who opens the link signs up, even while sign-up is invite-only, and joins the Workspace. So every Admin can bring new people into slashfs, whose own uploads the sponsor wallet then pays for. The Coordinator answers the same either way.
 - While a removal waits for a new Workspace Key, no Workspace Key is sealed to a Member who joined. They get the new one, which the removed Member never had.
 - An invitation names its sender by their email address when Clerk has no name for them. Only the person invited can read it.

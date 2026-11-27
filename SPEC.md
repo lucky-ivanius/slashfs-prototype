@@ -280,10 +280,9 @@ unwrapped keys. It provides:
     Clerk keeps the Invitations as its Organization invitations, and emails each one. An
     Admin invites an email address with `POST /v1/workspaces/:workspaceId/invitations`, which
     answers 204 whether or not an account has it, whether or not that account is set up, and
-    whether it was invited already or is a Member already. Clerk lets anyone with an
-    Organization invitation sign up past the invite list, so an address with no account gets
-    no invitation and no email; they must be invited again once they have one. The Admin's
-    user ID and name
+    whether it was invited already or is a Member already. As Clerk's defaults allow, a
+    person with no account who opens the emailed link signs up, past the invite list, and
+    joins. The Admin's user ID and name
     (their email when Clerk has no name) go in the invitation's private metadata.
   - `GET /v1/invitations` lists the pending Invitations Clerk matched to the caller's email
     addresses, the newest per Workspace, leaving out Workspaces they belong to already:

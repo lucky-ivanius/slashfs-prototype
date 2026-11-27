@@ -2,9 +2,7 @@
  * Invitations to shared Workspaces (SPEC §4.2, ADR-0022). Nobody joins a Workspace without
  * consent, and nobody learns from an invitation whether an email address has an account.
  *
- * Clerk keeps the invitations, as its own Organization invitations, and emails each one. Only
- * an address that already has an account gets one: Clerk lets anyone with an Organization
- * invitation sign up, which would bypass the invite list. An
+ * Clerk keeps the invitations, as its own Organization invitations, and emails each one. An
  * Admin invites an email address with {@link invite}, which answers the same whether or not
  * an account has it. An account sees the invitations Clerk matched to its email addresses
  * with {@link listInvitations}: the Workspace's name and who invited them, nothing more.
@@ -19,7 +17,6 @@
 import {
   type PendingInvitation,
   addOrganizationMember,
-  hasAccount,
   inviteToOrganization,
   pendingInvitations,
   revokeInvitation,
@@ -39,8 +36,7 @@ export type Invitation = Omit<PendingInvitation, "id">;
 /**
  * Invites `email` to the shared Workspace `workspaceId`, for its Admin `userId`. It answers
  * the same whether or not an account has `email`, whether or not that account is set up,
- * and whether it was invited already or is a Member already. Clerk sends nothing to an
- * address no account has, since its invitations let people sign up past the invite list.
+ * and whether it was invited already or is a Member already.
  *
  * @throws {CoordinatorError} 404 `workspace_not_found` or 403 `not_admin` as for
  *   `requireAdmin`, also for a personal Workspace or one that isn't set up; 502
@@ -55,11 +51,6 @@ export async function invite(
   await requireSharedAdmin(env, userId, workspaceId);
   if ((await env.WORKSPACE_STATE.getByName(workspaceId).get()) === null) {
     throw workspaceNotFound(workspaceId);
-  }
-  // Clerk lets anyone with an Organization invitation sign up, past the invite list, so an
-  // address with no account gets none. The answer is the same.
-  if (!(await hasAccount(env, email))) {
-    return;
   }
   const { accountName } = await memberships(env, userId);
   await inviteToOrganization(env, {
