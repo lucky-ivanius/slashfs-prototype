@@ -6,9 +6,9 @@
  * A shared Workspace is a Clerk Organization. {@link createSharedWorkspace} makes the
  * Organization, whose first Admin is the caller, and {@link setUpSharedWorkspace} then keeps
  * its Workspace Key, which the caller's Mac sealed to their own public key once it knew the
- * Organization's ID. An Admin adds a Member by the email of their slashfs account:
- * {@link findAccount} gives the account's public key, the Admin's Mac seals the Workspace Key
- * to it, and {@link addMember} keeps that and makes the account a Member in Clerk.
+ * Organization's ID. Members join by accepting an invitation (`services/invitations.ts`,
+ * ADR-0022). Each then waits until an Admin's app, listing the Workspace, sees them in
+ * `newMembers` and seals the Workspace Key to them, which {@link sealForMember} keeps.
  */
 
 import type { Hex } from "viem";
@@ -17,15 +17,16 @@ import type {
   NewWorkspaceGeneration,
   WorkspaceRecord,
 } from "../durable-objects/workspace-state.ts";
-import { addOrganizationMember, createOrganization, findUserByEmail } from "../lib/clerk.ts";
+import { createOrganization } from "../lib/clerk.ts";
 import { CoordinatorError } from "../lib/errors.ts";
 import {
-  type Membership,
   forgetMemberships,
+  type Membership,
   membershipOf,
   memberships,
   personalWorkspaceId,
   requireAdmin,
+  requireSharedAdmin,
   workspaceNotFound,
 } from "./membership.ts";
 
@@ -34,19 +35,18 @@ export type CreatedWorkspace = { created: boolean; workspace: ListedWorkspace };
 
 /**
  * A Workspace as one of its Members lists it: its keys, its name and their role, and, while
- * it needs a new generation of its Workspace Key, the Members to seal it to.
+ * it needs a new generation of its Workspace Key, the Members to seal it to. A shared one
+ * listed for an Admin has `newMembers`, the Members waiting for the Workspace Key, which is
+ * empty while it needs a new generation.
  */
 export type ListedWorkspace = WorkspaceRecord &
-  Pick<Membership, "name" | "admin"> & { members?: MemberToSeal[] };
+  Pick<Membership, "name" | "admin"> & { members?: MemberToSeal[]; newMembers?: MemberToSeal[] };
 
 /** A Member a new Workspace Key is to be sealed to. */
 export type MemberToSeal = { userId: string; publicKey: Hex };
 
 /** The caller's Workspaces that are set up, and whether they may make more. */
 export type WorkspaceList = { workspaces: ListedWorkspace[]; canCreateWorkspaces: boolean };
-
-/** An account an Admin can add to a Workspace: its ID and the public key to seal to. */
-export type FoundAccount = { userId: string; publicKey: Hex };
 
 /**
  * Sets up `userId`'s personal Workspace, at the first Drive Key Generation, with its
@@ -213,11 +213,11 @@ export async function addWorkspaceGeneration(
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk must be asked and can't be.
  */
 async function sealedMembers(env: CloudflareBindings, workspaceId: string): Promise<string[]> {
-  const ids = await env.WORKSPACE_STATE.getByName(workspaceId).members();
-  const counted = await Promise.all(
-    ids.map(async (id) => ((await membershipOf(env, id, workspaceId)) === null ? null : id)),
+  return countedMembers(
+    env,
+    workspaceId,
+    await env.WORKSPACE_STATE.getByName(workspaceId).members(),
   );
-  return counted.filter((id) => id !== null);
 }
 
 /** The Workspace of `membership` as `userId` lists it, or null if it isn't set up. */
@@ -232,72 +232,78 @@ async function listedWorkspace(
     return null;
   }
   const listed: ListedWorkspace = { ...workspace, name: membership.name, admin: membership.admin };
+  if (workspace.personal) {
+    return listed;
+  }
+  if (workspace.sealedKey === null) {
+    // Clerk counts them, so they wait for the key, however they joined.
+    await state.markJoined(userId);
+  }
   if (workspace.needsGeneration) {
-    const ids = await sealedMembers(env, membership.workspaceId);
-    const keys = await Promise.all(
-      ids.map(async (id) => ({
-        userId: id,
-        publicKey: await env.ACCOUNT_STATE.getByName(id).publicKey(),
-      })),
-    );
-    listed.members = keys.filter((m): m is MemberToSeal => m.publicKey !== null);
+    listed.members = await withPublicKeys(env, await sealedMembers(env, membership.workspaceId));
+  }
+  if (membership.admin) {
+    listed.newMembers = workspace.needsGeneration
+      ? []
+      : await withPublicKeys(
+          env,
+          await countedMembers(env, membership.workspaceId, await state.newMembers()),
+        );
   }
   return listed;
 }
 
-/**
- * The slashfs account whose email address is `email`, with its public key, for an Admin of
- * the shared Workspace `workspaceId` to add.
- *
- * @throws {CoordinatorError} 404 `workspace_not_found` or 403 `not_admin` as for
- *   {@link requireAdmin}, and for a personal Workspace; 404 `account_not_found` if no account
- *   has this email; 409 `account_not_set_up` if it has never set slashfs up, so it has no
- *   public key yet.
- */
-export async function findAccount(
-  env: CloudflareBindings,
-  userId: string,
-  workspaceId: string,
-  email: string,
-): Promise<FoundAccount> {
-  await requireSharedAdmin(env, userId, workspaceId);
-  const found = await findUserByEmail(env, email);
-  if (found === null) {
-    throw new CoordinatorError(404, "account_not_found", "no slashfs account has this email");
-  }
-  const publicKey = await env.ACCOUNT_STATE.getByName(found).publicKey();
-  if (publicKey === null) {
-    throw new CoordinatorError(
-      409,
-      "account_not_set_up",
-      "this account hasn't set slashfs up yet; they need to open slashfs and sign in first",
-    );
-  }
-  return { userId: found, publicKey };
+/** Each of `ids` with its public key, leaving out any account with none. */
+async function withPublicKeys(env: CloudflareBindings, ids: string[]): Promise<MemberToSeal[]> {
+  const keys = await Promise.all(
+    ids.map(async (id) => ({
+      userId: id,
+      publicKey: await env.ACCOUNT_STATE.getByName(id).publicKey(),
+    })),
+  );
+  return keys.filter((m): m is MemberToSeal => m.publicKey !== null);
 }
 
 /**
- * Makes `memberId` a Member of the shared Workspace `workspaceId`, for its Admin `userId`,
- * with the Workspace Key sealed to their public key for `generation`. Adding a Member again
- * keeps the new seal.
+ * Those of `ids` whom Clerk counts as Members of `workspaceId`.
  *
- * The sealed key is kept before Clerk is asked, so a Member never exists without a key. If
- * Clerk fails, the key opens nothing: the Coordinator hands it only to a Member.
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk must be asked and can't be.
+ */
+async function countedMembers(
+  env: CloudflareBindings,
+  workspaceId: string,
+  ids: string[],
+): Promise<string[]> {
+  const counted = await Promise.all(
+    ids.map(async (id) => ((await membershipOf(env, id, workspaceId)) === null ? null : id)),
+  );
+  return counted.filter((id) => id !== null);
+}
+
+/**
+ * Keeps the Workspace Key of the shared Workspace `workspaceId`, sealed by its Admin `userId`'s
+ * app to the Member `memberId` for `generation`, once they joined. If an Admin's app sealed
+ * it to them first, that one stays.
  *
  * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for a
- *   personal Workspace or one that isn't set up; 409 `old_generation` if it was sealed for
- *   another generation than the Workspace's; 404 `account_not_found` if `memberId` has no
- *   public key; 502 `clerk_failed` if Clerk fails.
+ *   personal Workspace or one that isn't set up; 404 `member_not_found` if Clerk doesn't
+ *   count `memberId` as a Member, as before they accept an invitation; 409 `old_generation`
+ *   if it was sealed for another generation than the Workspace's, or the Workspace waits for
+ *   a new one after a removal.
  */
-export async function addMember(
+export async function sealForMember(
   env: CloudflareBindings,
   userId: string,
   workspaceId: string,
   member: { memberId: string; generation: number; sealedKey: Hex },
 ): Promise<void> {
   await requireSharedAdmin(env, userId, workspaceId);
-  if ((await env.ACCOUNT_STATE.getByName(member.memberId).publicKey()) === null) {
-    throw new CoordinatorError(404, "account_not_found", "no slashfs account has this ID");
+  if ((await membershipOf(env, member.memberId, workspaceId)) === null) {
+    throw new CoordinatorError(
+      404,
+      "member_not_found",
+      "this account is no Member of the Workspace; it must accept an invitation first",
+    );
   }
   const sealed = await env.WORKSPACE_STATE.getByName(workspaceId).sealForMember(
     member.memberId,
@@ -306,39 +312,19 @@ export async function addMember(
   );
   switch (sealed.outcome) {
     case "sealed":
-      break;
+      return;
     case "not_found":
       throw workspaceNotFound(workspaceId);
     case "old_generation":
       throw new CoordinatorError(
         409,
         "old_generation",
-        "the Workspace Key was sealed for another Drive Key Generation than the Workspace's; " +
-          "read the Workspace again; nothing was changed",
+        "the Workspace Key was sealed for another generation than the Workspace's, or the " +
+          "Workspace waits for a new one; read the Workspace again; nothing was changed",
       );
     default: {
       const _exhaustive: never = sealed.outcome;
       return _exhaustive;
     }
-  }
-  await addOrganizationMember(env, { organizationId: workspaceId, userId: member.memberId });
-  // The new Member reaches the Workspace now, not once their kept answer runs out.
-  await forgetMemberships(env, member.memberId);
-}
-
-/**
- * Lets the call through only for an Admin of a shared Workspace.
- *
- * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for
- *   the caller's personal Workspace, which has no other Members.
- */
-async function requireSharedAdmin(
-  env: CloudflareBindings,
-  userId: string,
-  workspaceId: string,
-): Promise<void> {
-  const membership = await requireAdmin(env, userId, workspaceId);
-  if (membership.personal) {
-    throw workspaceNotFound(workspaceId);
   }
 }

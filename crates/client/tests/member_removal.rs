@@ -155,9 +155,12 @@ impl Team {
         );
         let acme = workspaces::create(alice.directory.as_ref(), &alice.keys, "Acme").unwrap();
         drives::create(alice.directory.as_ref(), &alice.keys, &acme.id, "Plans").unwrap();
-        for email in ["bob@example.com", "carol@example.com"] {
-            workspaces::add_member(alice.directory.as_ref(), &alice.keys, &acme.id, email).unwrap();
+        for (mac, email) in [(&bob, "bob@example.com"), (&carol, "carol@example.com")] {
+            workspaces::invite(alice.directory.as_ref(), &alice.keys, &acme.id, email).unwrap();
+            mac.directory.accept_in_clerk(&acme.id).unwrap();
         }
+        // Alice's app lists the Drives, which seals the Workspace Key to both.
+        drives::list(alice.directory.as_ref(), &alice.keys).unwrap();
         Self {
             storage: Arc::new(FakeStorage::new()),
             alice,

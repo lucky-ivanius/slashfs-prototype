@@ -74,10 +74,13 @@ public protocol SlashfsClient: AnyObject, Sendable {
 
     /// Makes a shared Workspace called `name`, whose first Admin is the account.
     func createWorkspace(name: String) async throws -> WorkspaceInfo
-    /// Adds the slashfs account with the email address `email` as a Member of the shared
-    /// Workspace `workspaceId`, which the account is an Admin of. The Member reads and writes
-    /// every Drive of the Workspace, past versions included.
-    func addMember(workspaceId: String, email: String) async throws
+    /// Invites `email` to the shared Workspace `workspaceId`, which the account is an Admin
+    /// of. It succeeds the same whether or not a slashfs account has the email, and adds
+    /// nobody until they accept.
+    func inviteMember(workspaceId: String, email: String) async throws
+    /// Declines the account's invitation to the shared Workspace `workspaceId`, which is then
+    /// gone.
+    func declineInvitation(workspaceId: String) async throws
 }
 
 extension Client: SlashfsClient {}

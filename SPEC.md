@@ -275,14 +275,38 @@ unwrapped keys. It provides:
     then sets it up at generation 1, for an Admin, with the Workspace Key sealed to their own
     public key, which needs the Organization's ID first. A retry with the same key changes
     nothing; another key is refused with `workspace_exists`.
-  - An Admin adds a Member by the email of their slashfs account.
-    `POST /v1/workspaces/:workspaceId/members/lookup` gives the account's ID and public key,
-    or `account_not_found`, or `account_not_set_up` for an account with no public key yet.
-    `PUT …/members/:userId` keeps the Workspace Key sealed to it for the Workspace's
-    generation (`old_generation` otherwise), makes the account an `org:member` in Clerk, and
-    drops the new Member's cache entry, so they reach the Workspace at once.
+  - Members join by Invitation, never without consent
+    ([ADR-0022](docs/adr/0022-members-join-by-accepting-a-clerk-organization-invitation.md)).
+    Clerk keeps the Invitations as its Organization invitations, and emails each one. An
+    Admin invites an email address with `POST /v1/workspaces/:workspaceId/invitations`, which
+    answers 204 whether or not an account has it, whether or not that account is set up, and
+    whether it was invited already or is a Member already. As Clerk's defaults allow, a
+    person with no account who opens the emailed link signs up, past the invite list, and
+    joins. The Admin's user ID and name
+    (their email when Clerk has no name) go in the invitation's private metadata.
+  - `GET /v1/invitations` lists the pending Invitations Clerk matched to the caller's email
+    addresses, the newest per Workspace, leaving out Workspaces they belong to already:
+    each one's `workspaceId`, `name`, `invitedBy` (null for one sent from Clerk's dashboard)
+    and `invitedAt`. Nothing else of the Workspace shows.
+    Each also has `acceptUrl`, the link Clerk's hosted pages accept it at, as in Clerk's
+    email. Accepting is Clerk's own workflow: the person opens the link and Clerk makes them
+    an `org:member`. The Coordinator never makes a Member itself.
+    `DELETE /v1/invitations/:workspaceId` declines it, which revokes it.
+  - Clerk's `organizationMembership.created` webhook, taken like the `deleted` one, drops the
+    new Member's cache entry, so they reach the Workspace at once, and records them as
+    waiting for its key.
+  - A Member that Clerk counts but who has no Workspace Key at the Workspace's generation,
+    because they accepted or were added in Clerk's dashboard, is recorded as waiting once
+    they accept or list their Workspaces. For an Admin, `GET /v1/workspaces` lists those
+    Clerk still counts as `newMembers`, each with its `userId` and `publicKey`, and an empty
+    list while the Workspace needs a new generation. The first Admin's app to see them seals
+    the Workspace Key to each and sends it with `PUT …/members/:userId/key`. It is kept only
+    at the Workspace's generation and while it needs no new one (`old_generation`
+    otherwise), only for an account Clerk
+    counts as a Member (`member_not_found` otherwise), and only if no Admin sealed it first.
   - A Member who isn't an Admin is refused with `not_admin` where only Admins may act:
-    setting a Workspace up, adding Members, and listing, making or removing Agents. Anyone
+    setting a Workspace up, inviting Members, sealing the Workspace Key to them, and listing,
+    making or removing Agents. Anyone
     who isn't a Member gets `workspace_not_found`, and the Workspace's Drives answer like
     Drives that don't exist.
   - Membership comes from Clerk's Backend API, one call for the account's Organization
@@ -604,13 +628,22 @@ so that it can stop a logout, restart or shutdown (§5.7).
 
   Then "New Drive…" (a new Drive starts toggled on, in the Workspace the user picks once
   they belong to a shared one), "Agents…" for Admins, "New Workspace…" while the account
-  may make one, "Add Member…" for an Admin of a shared Workspace, the account with Sign Out,
+  may make one, "Invite Member…" for an Admin of a shared Workspace, the account with Sign Out,
   Settings and Quit. The app remembers each Drive's toggle and mounts the toggled
   ones at launch.
-- **Add Member…** asks for the email of the person's slashfs account, and the Workspace
-  when the user is an Admin of several. It says first that they will read and change every
-  Drive in the Workspace, and see its past versions too, files deleted before they joined
-  included.
+- **Invite Member…** asks for an email address, and the Workspace when the user is an Admin
+  of several. It says first that if they accept, they will read and change every Drive in the
+  Workspace, and see its past versions too, files deleted before they joined included. It
+  says "Invitation sent" whether or not anyone uses slashfs with that email. Clerk emails
+  the invitation too.
+- **Invitations.** Each Invitation waiting for the user shows at the top of the menu as
+  "Invitation to Acme", from the Admin who sent it, with Accept and Decline. Nothing else of
+  the Workspace shows. Accept opens Clerk's link in the browser, and the menu lists the Drives
+  every 10 seconds until Clerk says the user joined. It then says they are joining the
+  Workspace until an Admin's app lets this Mac in, and its Drives then list. The app lists the Drives again
+  every 5 minutes while signed in, without the menu showing it, so new Invitations show and
+  an Admin's app seals the Workspace Key to the Members who joined. If the Invitations can't
+  be read, the Drives still list, with none.
 - **Notices.** When the account is removed from a Workspace, a notification names the
   Workspace and says each of its Drives was unmounted from this Mac, and how much of what
   wasn't uploaded is lost. The Drive's toggle goes off, and the Drives are listed again, so

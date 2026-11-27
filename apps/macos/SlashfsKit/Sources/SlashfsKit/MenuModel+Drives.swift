@@ -126,10 +126,13 @@ extension MenuModel {
         }
     }
 
-    /// Lists the Drives, and mounts the ones toggled on that aren't yet.
-    func listDrives() async {
+    /// Lists the Drives, and mounts the ones toggled on that aren't yet. `quietly`, as every
+    /// few minutes, the menu keeps the last list while it lists them, and if listing fails.
+    func listDrives(quietly: Bool = false) async {
         guard let client else { return }
-        drives = .listing
+        if !quietly {
+            drives = .listing
+        }
         do {
             let list = try await client.drives()
             guard case .signedIn = signIn else { return }
@@ -141,8 +144,31 @@ extension MenuModel {
                 await mount(drive.id, with: client)
             }
         } catch {
-            guard case .signedIn = signIn else { return }
+            guard case .signedIn = signIn, !quietly else { return }
             drives = .failed(Self.detail(of: error))
+        }
+    }
+
+    /// Lists the Drives again without the menu showing it, as every few minutes: new
+    /// invitations show, Workspaces the user joined open once an Admin's app let them in, and
+    /// an Admin's app lets in the Members who joined.
+    public func refresh() async {
+        guard case .signedIn = signIn, onboarding == nil, !isUnmountingAll else { return }
+        if case .listing = drives { return }
+        await listDrives(quietly: true)
+    }
+
+    /// Starts listing the Drives again every `refreshInterval`, for as long as the model
+    /// lives.
+    func startRefreshing() {
+        guard refreshing == nil else { return }
+        let interval = refreshInterval
+        refreshing = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self else { return }
+                await self.refresh()
+            }
         }
     }
 

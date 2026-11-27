@@ -6,9 +6,10 @@
 import type { Hex } from "viem";
 import { expect } from "vite-plus/test";
 
-import type { FakeClerk } from "./clerk.ts";
+import { ACCEPTING_USER, type FakeClerk } from "./clerk.ts";
 import { call, driveId, publicKey, wrappedKey } from "./drives.ts";
 import { bearer } from "./sign-in.ts";
+import { membershipCreated, sendWebhook } from "./webhooks.ts";
 
 export type Account = { userId: string; email: string; authorization: string };
 
@@ -16,20 +17,28 @@ let accounts = 0;
 
 /**
  * A Clerk user no other test has used, named after `prefix`, signed up with an email
- * address and set up with a public key.
+ * address and set up with a public key, unless `setUp` is false. `user` goes to Clerk as
+ * the fake's {@link FakeClerk.addUser} takes it.
  */
-export async function newAccount(clerk: FakeClerk, prefix: string): Promise<Account> {
+export async function newAccount(
+  clerk: FakeClerk,
+  prefix: string,
+  options: { setUp?: boolean; user?: Parameters<FakeClerk["addUser"]>[2] } = {},
+): Promise<Account & { publicKey: Hex }> {
   accounts += 1;
   const userId = `user_${prefix}${accounts}`;
   const email = `${prefix}${accounts}@example.com`;
-  clerk.addUser(userId, email);
+  clerk.addUser(userId, email, options.user);
   const authorization = await bearer(userId);
-  const stored = await call("PUT", "/v1/account/key", {
-    authorization,
-    body: { publicKey: accountKey(accounts) },
-  });
-  expect(stored.status).toBe(200);
-  return { userId, email, authorization };
+  const key = accountKey(accounts);
+  if (options.setUp ?? true) {
+    const stored = await call("PUT", "/v1/account/key", {
+      authorization,
+      body: { publicKey: key },
+    });
+    expect(stored.status).toBe(200);
+  }
+  return { userId, email, authorization, publicKey: key };
 }
 
 /** The public key {@link newAccount} stores for its `n`th account. */
@@ -60,9 +69,49 @@ export async function sharedWorkspace(admin: Account, name = "Acme"): Promise<st
   return workspaceId;
 }
 
+/** Invites `email` to the shared Workspace `workspaceId`, as its Admin `admin` does. */
+export async function invite(admin: Account, workspaceId: string, email: string): Promise<void> {
+  const invited = await call("POST", `/v1/workspaces/${workspaceId}/invitations`, {
+    ...admin,
+    body: { email },
+  });
+  expect(invited.status).toBe(204);
+}
+
 /**
- * Adds `member` to the shared Workspace `workspaceId`, as its Admin `admin` does, with the
- * Workspace Key sealed to them at `generation`.
+ * Accepts `member`'s invitation to the shared Workspace `workspaceId` as they would: opens the
+ * link the app lists, which Clerk's hosted pages accept, and Clerk then sends its webhook.
+ */
+export async function accept(member: Account, workspaceId: string): Promise<void> {
+  const listed = (await (await call("GET", "/v1/invitations", member)).json()) as {
+    invitations: { workspaceId: string; acceptUrl: string | null }[];
+  };
+  const link = listed.invitations.find((i) => i.workspaceId === workspaceId)?.acceptUrl;
+  expect(link).toEqual(expect.any(String));
+  const opened = await fetch(link ?? "", { headers: { [ACCEPTING_USER]: member.userId } });
+  expect(opened.status).toBe(200);
+  const told = await sendWebhook(membershipCreated(workspaceId, member.userId));
+  expect(told.status).toBe(204);
+}
+
+/** Seals the Workspace Key to the Member `member`, as the Admin `admin`'s app does. */
+export async function sealTo(
+  admin: Account,
+  workspaceId: string,
+  member: Account,
+  generation = 1,
+  sealedKey: Hex = sealedWorkspaceKey(2),
+): Promise<Response> {
+  return call("PUT", `/v1/workspaces/${workspaceId}/members/${member.userId}/key`, {
+    ...admin,
+    body: { generation, sealedKey },
+  });
+}
+
+/**
+ * Makes `member` a Member of the shared Workspace `workspaceId`, as it happens with the apps:
+ * the Admin `admin` invites them, they accept, and the Admin's app seals the Workspace Key to
+ * them at `generation`.
  */
 export async function addMember(
   admin: Account,
@@ -70,11 +119,9 @@ export async function addMember(
   member: Account,
   generation = 1,
 ): Promise<void> {
-  const added = await call("PUT", `/v1/workspaces/${workspaceId}/members/${member.userId}`, {
-    ...admin,
-    body: { generation, sealedKey: sealedWorkspaceKey(2) },
-  });
-  expect(added.status).toBe(204);
+  await invite(admin, workspaceId, member.email);
+  await accept(member, workspaceId);
+  expect((await sealTo(admin, workspaceId, member, generation)).status).toBe(204);
 }
 
 let drives = 0;

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use slashfs_core::coordinator::{
     AccountRecord, AgentDriveListing, AgentDriveRecord, AgentGrant, AgentRecord, CoordinatorError,
-    CreatedAgent, DriveAccess, DriveAgent, DriveRecord, FoundAccount, NewAgent, NewDrive,
+    CreatedAgent, DriveAccess, DriveAgent, DriveRecord, Invitation, NewAgent, NewDrive,
     NewGeneration, NewWorkspaceGeneration, WorkspaceMember, WorkspaceRecord,
 };
 use slashfs_core::view::{DriveView, Heard, ROOT};
@@ -104,7 +104,10 @@ impl SecretStore for MemorySecrets {
 /// one of its Agents. Removing an Agent marks its Drives as needing a new Drive Key
 /// Generation, and Live Sync says so (ADR-0017). [`remove_in_clerk`](Self::remove_in_clerk)
 /// removes a Member as Clerk's webhook does: their Live Sync connections hear they were
-/// removed, and the Workspace and its Drives need a new generation.
+/// removed, and the Workspace and its Drives need a new generation. Members join by
+/// invitation (ADR-0022): an Admin invites an email address, the account with it accepts in
+/// Clerk ([`accept_in_clerk`](Self::accept_in_clerk)), and Admins then list it among the
+/// Workspace's new Members until one seals the Workspace Key to it.
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
@@ -116,6 +119,8 @@ pub struct FakeDirectory {
     planted: Mutex<Vec<DriveRecord>>,
     /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
+    /// Whether reading the account's invitations fails as if the Coordinator were down.
+    failing_invitations: AtomicBool,
 }
 
 /// What the Coordinator keeps, shared by every account signed in to it.
@@ -134,6 +139,8 @@ struct FakeCoordinator {
     workspaces_off: AtomicBool,
     /// How many Organizations have been made, for their IDs.
     organizations: AtomicU64,
+    /// The invitations waiting, by email address in lowercase.
+    invitations: Mutex<Vec<(String, Invitation)>>,
 }
 
 /// One account, as Clerk and the Coordinator keep it.
@@ -199,6 +206,21 @@ impl FakeWorkspace {
         } else {
             Vec::new()
         };
+        // Those who joined and wait for the Workspace Key, for an Admin to seal it to.
+        let new_members = if member.admin && !self.personal && !self.needs_generation {
+            self.members
+                .iter()
+                .filter(|m| m.key.is_none())
+                .filter_map(|m| {
+                    Some(WorkspaceMember {
+                        user_id: m.user_id.clone(),
+                        public_key: accounts.get(&m.user_id)?.public_key?,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.set_up.then(|| WorkspaceRecord {
             workspace_id: self.workspace_id.clone(),
             personal: self.personal,
@@ -209,6 +231,7 @@ impl FakeWorkspace {
             previous_keys: self.previous_keys.clone(),
             needs_generation: self.needs_generation,
             members,
+            new_members,
         })
     }
 }
@@ -307,6 +330,7 @@ impl FakeDirectory {
             recovery_key_copied: AtomicBool::new(false),
             planted: Mutex::default(),
             failing_creates: Mutex::new(0),
+            failing_invitations: AtomicBool::new(false),
         }
     }
 
@@ -320,6 +344,12 @@ impl FakeDirectory {
             .or_default()
             .email = Some(email.to_string());
         other
+    }
+
+    /// Makes reading the account's invitations fail as if the Coordinator were down, or work
+    /// again.
+    pub fn fail_invitations(&self, fail: bool) {
+        self.failing_invitations.store(fail, Ordering::SeqCst);
     }
 
     /// Makes Clerk let nobody make shared Workspaces, as in the alpha, or let them again.
@@ -516,6 +546,34 @@ impl FakeDirectory {
     pub fn cut_live_sync(&self) {
         self.coordinator.live.cut.store(true, Ordering::SeqCst);
         lock(&self.coordinator.live.connections).clear();
+    }
+
+    /// Accepts the account's invitation to `workspace_id` in Clerk's hosted pages, as opening
+    /// its link does, which makes the account a Member with no Workspace Key yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails, as Clerk's pages do, if no invitation to it is waiting for the account.
+    pub fn accept_in_clerk(&self, workspace_id: &str) -> Result<()> {
+        let email = self.email();
+        let mut invitations = lock(&self.coordinator.invitations);
+        let waiting = |(to, i): &(String, Invitation)| {
+            Some(to) == email.as_ref() && i.workspace_id == workspace_id
+        };
+        if !invitations.iter().any(waiting) {
+            bail!("this invitation can't be accepted");
+        }
+        invitations.retain(|i| !waiting(i));
+        drop(invitations);
+        self.add_in_clerk(workspace_id, &self.user_id);
+        Ok(())
+    }
+
+    /// The account's email address in lowercase, where its invitations go.
+    fn email(&self) -> Option<String> {
+        lock(&self.coordinator.accounts)
+            .get(&self.user_id)
+            .and_then(|a| a.email.as_deref().map(str::to_lowercase))
     }
 
     /// Lets Live Sync connect again.
@@ -769,27 +827,57 @@ impl DriveDirectory for FakeDirectory {
         Ok(())
     }
 
-    fn find_account(&self, workspace_id: &str, email: &str) -> Result<FoundAccount> {
+    fn invite(&self, workspace_id: &str, email: &str) -> Result<()> {
         self.require_shared_admin(workspace_id)?;
-        let accounts = lock(&self.coordinator.accounts);
-        let (user_id, account) = accounts
+        let name = lock(&self.coordinator.workspaces)
             .iter()
-            .find(|(_, a)| {
-                a.email
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(email))
-            })
-            .ok_or_else(|| CoordinatorError::AccountNotFound("nobody has it".into()))?;
-        let public_key = account
-            .public_key
-            .ok_or_else(|| CoordinatorError::AccountNotSetUp("not set up".into()))?;
-        Ok(FoundAccount {
-            user_id: user_id.clone(),
-            public_key,
-        })
+            .find(|w| w.workspace_id == workspace_id)
+            .and_then(|w| w.name.clone())
+            .unwrap_or_else(|| workspace_id.to_string());
+        let invited_by_name = lock(&self.coordinator.accounts)
+            .get(&self.user_id)
+            .and_then(|a| a.email.clone());
+        let email = email.trim().to_lowercase();
+        let mut invitations = lock(&self.coordinator.invitations);
+        invitations.retain(|(to, i)| !(to == &email && i.workspace_id == workspace_id));
+        let invited_at_ms = u64::try_from(invitations.len()).unwrap_or(u64::MAX);
+        invitations.push((
+            email,
+            Invitation {
+                workspace_id: workspace_id.to_string(),
+                name,
+                invited_by: Some(self.user_id.clone()),
+                invited_by_name,
+                invited_at_ms,
+                accept_url: Some(format!(
+                    "https://accounts.clerk.invalid/accept-invitation?ticket={invited_at_ms}"
+                )),
+            },
+        ));
+        Ok(())
     }
 
-    fn add_member(
+    fn invitations(&self) -> Result<Vec<Invitation>> {
+        if self.failing_invitations.load(Ordering::SeqCst) {
+            bail!("the Coordinator is down");
+        }
+        let email = self.email();
+        let reachable = self.reachable();
+        Ok(lock(&self.coordinator.invitations)
+            .iter()
+            .filter(|(to, i)| Some(to) == email.as_ref() && !reachable.contains(&i.workspace_id))
+            .map(|(_, i)| i.clone())
+            .collect())
+    }
+
+    fn decline_invitation(&self, workspace_id: &str) -> Result<()> {
+        let email = self.email();
+        lock(&self.coordinator.invitations)
+            .retain(|(to, i)| !(Some(to) == email.as_ref() && i.workspace_id == workspace_id));
+        Ok(())
+    }
+
+    fn seal_for_member(
         &self,
         workspace_id: &str,
         user_id: &str,
@@ -797,28 +885,22 @@ impl DriveDirectory for FakeDirectory {
         sealed_key: &[u8],
     ) -> Result<()> {
         self.require_shared_admin(workspace_id)?;
-        if lock(&self.coordinator.accounts)
-            .get(user_id)
-            .and_then(|a| a.public_key)
-            .is_none()
-        {
-            return Err(CoordinatorError::AccountNotFound("no such account".into()).into());
-        }
         let mut workspaces = lock(&self.coordinator.workspaces);
         let workspace = workspaces
             .iter_mut()
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| no_workspace(workspace_id))?;
-        if generation != workspace.generation {
+        if generation != workspace.generation || workspace.needs_generation {
             return Err(CoordinatorError::OldGeneration("another generation".into()).into());
         }
-        match workspace.members.iter_mut().find(|m| m.user_id == user_id) {
-            Some(member) => member.key = Some(sealed_key.to_vec()),
-            None => workspace.members.push(FakeMember {
-                user_id: user_id.to_string(),
-                admin: false,
-                key: Some(sealed_key.to_vec()),
-            }),
+        let member = workspace
+            .members
+            .iter_mut()
+            .find(|m| m.user_id == user_id)
+            .ok_or_else(|| CoordinatorError::MemberNotFound("not a Member".into()))?;
+        // The first Admin's seal stays.
+        if member.key.is_none() {
+            member.key = Some(sealed_key.to_vec());
         }
         Ok(())
     }

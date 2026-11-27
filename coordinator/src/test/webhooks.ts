@@ -50,6 +50,12 @@ export async function sendWebhook(event: unknown, options: SignOptions = {}): Pr
   });
 }
 
+/** Clerk's event for `userId` joining the Organization `organizationId`. */
+export function membershipCreated(organizationId: string, userId: string): unknown {
+  const event = membershipDeleted(organizationId, userId) as Record<string, unknown>;
+  return { ...event, type: "organizationMembership.created" };
+}
+
 /** Clerk's event for `userId` leaving the Organization `organizationId`. */
 export function membershipDeleted(organizationId: string, userId: string): unknown {
   return {

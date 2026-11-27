@@ -16,6 +16,10 @@
  * their access, the Clerk API key it signs in with, and when it last connected. Each Drive's
  * {@link DriveState} keeps the Drive Key sealed to each of its Agents.
  *
+ * A Member who accepted an invitation (ADR-0022), or whom Clerk counts but who has no key, is
+ * recorded as *joined*: waiting for an Admin's app to seal the Workspace Key to them.
+ * {@link WorkspaceState.sealForMember} keeps the first seal at the Workspace's generation.
+ *
  * Removing a Member (ADR-0017) forgets their sealed Workspace Key and marks a shared
  * Workspace as needing a new generation of its Workspace Key. A remaining Member's app makes
  * it: a fresh Workspace Key sealed to every Member left, which holds the previous one
@@ -140,10 +144,12 @@ export type CreateWorkspaceResult =
   | { outcome: "taken" };
 
 /**
- * - `sealed`: the Member's sealed Workspace Key is kept.
+ * - `sealed`: the Member has a sealed Workspace Key at the Workspace's generation: this one,
+ *   or one an Admin's app sealed first.
  * - `not_found`: the Workspace isn't set up, or is a personal one, which has no Members to
  *   seal to.
- * - `old_generation`: the key was sealed for another generation than the Workspace's.
+ * - `old_generation`: the key was sealed for another generation than the Workspace's, or the
+ *   Workspace needs a new one, which a removed Member's key would open. Nothing changed.
  */
 export type SealForMemberResult = { outcome: "sealed" | "not_found" | "old_generation" };
 
@@ -198,6 +204,7 @@ const DRIVE_PREFIX = "drive:";
 const AGENT_PREFIX = "agent:";
 const MEMBER_PREFIX = "member:";
 const WEBHOOK_PREFIX = "webhook:";
+const JOINED_PREFIX = "joined:";
 
 /** A Member's sealed Workspace Key, and the generation it holds. */
 type MemberKey = { generation: number; sealedKey: Hex };
@@ -295,6 +302,7 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
     const key = MEMBER_PREFIX + userId;
     const hadKey = this.ctx.storage.kv.get(key) !== undefined;
     this.ctx.storage.kv.delete(key);
+    this.ctx.storage.kv.delete(JOINED_PREFIX + userId);
     const needed = (stored.needsGeneration ?? false) || hadKey;
     if (needed && stored.needsGeneration !== true) {
       this.ctx.storage.kv.put<StoredWorkspace>(KEY, { ...stored, needsGeneration: true });
@@ -365,19 +373,52 @@ export class WorkspaceState extends DurableObject<CloudflareBindings> {
   }
 
   /**
-   * Keeps the Workspace Key, sealed to the Member `userId` for `generation`, replacing any
-   * they had.
+   * Keeps the Workspace Key, sealed to the Member `userId` for `generation`, unless they have
+   * one at that generation already: the first Admin's app to seal it wins. They are no longer
+   * waiting for it then.
    */
   sealForMember(userId: string, generation: number, sealedKey: Hex): SealForMemberResult {
     const stored = this.get();
     if (stored === null || stored.personal) {
       return { outcome: "not_found" };
     }
-    if (generation !== stored.generation) {
+    if (generation !== stored.generation || stored.needsGeneration === true) {
       return { outcome: "old_generation" };
     }
-    this.#putMemberKey(userId, { generation, sealedKey });
+    if (this.#memberKey(userId)?.generation !== generation) {
+      this.#putMemberKey(userId, { generation, sealedKey });
+    }
+    this.ctx.storage.kv.delete(JOINED_PREFIX + userId);
     return { outcome: "sealed" };
+  }
+
+  /**
+   * Records that `userId`, whom Clerk counts as a Member, waits for the Workspace Key, unless
+   * they have it at the Workspace's generation. Nothing happens before the Workspace is set
+   * up, or for a personal one.
+   */
+  markJoined(userId: string): void {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return;
+    }
+    if (this.#memberKey(userId)?.generation !== stored.generation) {
+      this.ctx.storage.kv.put(JOINED_PREFIX + userId, true);
+    }
+  }
+
+  /**
+   * The joined Members still waiting for the Workspace Key at its generation, in user ID
+   * order. The Worker checks Clerk still counts them before an Admin seals to them.
+   */
+  newMembers(): string[] {
+    const stored = this.get();
+    if (stored === null || stored.personal) {
+      return [];
+    }
+    return Array.from(this.ctx.storage.kv.list({ prefix: JOINED_PREFIX }), ([key]) =>
+      key.slice(JOINED_PREFIX.length),
+    ).filter((id) => this.#memberKey(id)?.generation !== stored.generation);
   }
 
   #memberKey(userId: string): MemberKey | undefined {

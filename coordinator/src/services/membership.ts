@@ -28,8 +28,15 @@ export type Membership = {
   admin: boolean;
 };
 
-/** An account's Workspaces, its personal one first, and whether it may make more. */
-export type Memberships = { workspaces: Membership[]; canCreateWorkspaces: boolean };
+/**
+ * An account's Workspaces, its personal one first, whether it may make more, and its name in
+ * Clerk.
+ */
+export type Memberships = {
+  workspaces: Membership[];
+  canCreateWorkspaces: boolean;
+  accountName: string | null;
+};
 
 /** The ID of `userId`'s personal Workspace. */
 export function personalWorkspaceId(userId: string): string {
@@ -52,6 +59,7 @@ export async function memberships(env: CloudflareBindings, userId: string): Prom
   return {
     workspaces: [personal, ...clerk.organizations.map((o) => ({ ...o, personal: false }))],
     canCreateWorkspaces: clerk.canCreateWorkspaces,
+    accountName: clerk.accountName,
   };
 }
 
@@ -108,6 +116,24 @@ export async function requireAdmin(
       "not_admin",
       "only the Workspace's Admins can do this; nothing was changed",
     );
+  }
+  return membership;
+}
+
+/**
+ * Lets the call through only for an Admin of a shared Workspace.
+ *
+ * @throws {CoordinatorError} as for {@link requireAdmin}, and 404 `workspace_not_found` for
+ *   the caller's personal Workspace, which has no other Members.
+ */
+export async function requireSharedAdmin(
+  env: CloudflareBindings,
+  userId: string,
+  workspaceId: string,
+): Promise<Membership> {
+  const membership = await requireAdmin(env, userId, workspaceId);
+  if (membership.personal) {
+    throw workspaceNotFound(workspaceId);
   }
   return membership;
 }

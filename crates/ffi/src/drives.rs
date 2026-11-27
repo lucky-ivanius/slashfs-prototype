@@ -43,7 +43,7 @@ use slashfs_client::sign_in::ClerkApp;
 use slashfs_client::{Network, SecretStore};
 use slashfs_core::storage::zero_g::ZeroGStorage;
 
-use crate::workspaces::WorkspaceInfo;
+use crate::workspaces::{InvitationInfo, WorkspaceInfo};
 use crate::{Client, ClientError, on_thread};
 
 /// How often the mounts are checked for changes to tell the [`MountListener`].
@@ -105,6 +105,12 @@ pub struct DriveList {
     pub workspaces: Vec<WorkspaceInfo>,
     /// Whether the account may make shared Workspaces. The alpha turns this off.
     pub can_create_workspaces: bool,
+    /// The invitations to shared Workspaces waiting for the user, oldest first. Nothing of
+    /// a Workspace but its name shows before the user accepts.
+    pub invitations: Vec<InvitationInfo>,
+    /// The shared Workspaces the account joined whose Drives this Mac can't open until an
+    /// Admin's slashfs lets it in.
+    pub joining: Vec<WorkspaceInfo>,
 }
 
 /// The Recovery Key: the Master Key as 24 words and as a code, which both stand for the
@@ -143,6 +149,12 @@ impl From<drives::DriveList> for DriveList {
                 .map(WorkspaceInfo::from)
                 .collect(),
             can_create_workspaces: list.can_create_workspaces,
+            invitations: list
+                .invitations
+                .into_iter()
+                .map(InvitationInfo::from)
+                .collect(),
+            joining: list.joining.into_iter().map(WorkspaceInfo::from).collect(),
         }
     }
 }

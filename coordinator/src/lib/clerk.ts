@@ -2,9 +2,12 @@
  * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
  *
  * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
- * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to,
- * {@link createOrganization} makes one and {@link addOrganizationMember} adds a Member.
- * {@link findUserByEmail} finds the account an Admin adds by its email address.
+ * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to and
+ * {@link createOrganization} makes one. Members join through Clerk's own invitation workflow
+ * (ADR-0022): {@link inviteToOrganization} sends an invitation, which Clerk emails,
+ * {@link pendingInvitations} reads those waiting for an account, each with the link Clerk
+ * accepts it at, and {@link revokeInvitation} ends one. The Coordinator never makes a Member
+ * itself.
  *
  * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
  * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
@@ -28,7 +31,7 @@ const WORKSPACE_CLAIM = "slashfs_workspace_id";
 /** The role of an Organization's Admins: Clerk's default admin role. */
 const ADMIN_ROLE = "org:admin";
 
-/** The role a Member the Coordinator adds gets: Clerk's default member role. */
+/** The role an invited Member gets: Clerk's default member role. */
 const MEMBER_ROLE = "org:member";
 
 /** An Agent's API key, as Clerk verified it. */
@@ -121,7 +124,7 @@ const MAX_ORGANIZATIONS = 100;
 
 /**
  * What Clerk says about `userId`: the Organizations they belong to, with their role in each,
- * and whether they may create Organizations.
+ * whether they may create Organizations, and their name.
  *
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
  */
@@ -142,6 +145,7 @@ export async function memberships(
         admin: membership.role === ADMIN_ROLE,
       })),
       canCreateWorkspaces: user.createOrganizationEnabled,
+      accountName: user.fullName ?? user.primaryEmailAddress?.emailAddress ?? null,
     };
   } catch (error) {
     throw clerkFailed("reading your Workspaces", error);
@@ -165,46 +169,123 @@ export async function createOrganization(
   }
 }
 
+/** What the Coordinator keeps on each invitation it sends, which only its Backend API reads. */
+const INVITED_BY = "slashfs_invited_by";
+const INVITED_BY_NAME = "slashfs_invited_by_name";
+
+/** Clerk's refusals of an invitation that change nothing for the person invited. */
+const NOTHING_TO_SEND = new Set(["already_a_member_in_organization", "duplicate_record"]);
+
+/** The most pending invitations one account's are read for. */
+const MAX_INVITATIONS = 100;
+
+/** An Organization invitation waiting for an account. */
+export type PendingInvitation = {
+  /** Clerk's ID for it. */
+  id: string;
+  /** The Organization's ID, which is the Workspace's. */
+  workspaceId: string;
+  /** The Organization's name. */
+  name: string;
+  /**
+   * The Admin who sent it through the Coordinator, with what to call them, or null for one
+   * sent from Clerk's dashboard.
+   */
+  invitedBy: { userId: string; name: string | null } | null;
+  /** When it was sent, in milliseconds since the Unix epoch. */
+  invitedAt: number;
+  /** The link Clerk's hosted pages accept it at, as in Clerk's email, if Clerk gives one. */
+  acceptUrl: string | null;
+};
+
 /**
- * Makes `userId` a Member, not an Admin, of the Organization `organizationId`. One who is a
- * member already stays as they are.
+ * Invites `email` to the Organization `organizationId` as a Member, for its Admin
+ * `invitedBy`. Clerk emails the invitation. An address invited already, or that is a Member
+ * already, changes nothing, and answers the same.
  *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
+ *   reached.
  */
-export async function addOrganizationMember(
+export async function inviteToOrganization(
   env: CloudflareBindings,
-  options: { organizationId: string; userId: string },
+  options: {
+    organizationId: string;
+    email: string;
+    invitedBy: { userId: string; name: string | null };
+  },
 ): Promise<void> {
+  const { organizationId, email, invitedBy } = options;
   try {
-    await clerk(env).organizations.createOrganizationMembership({
-      ...options,
+    await clerk(env).organizations.createOrganizationInvitation({
+      organizationId,
+      emailAddress: email,
       role: MEMBER_ROLE,
+      inviterUserId: invitedBy.userId,
+      privateMetadata: { [INVITED_BY]: invitedBy.userId, [INVITED_BY_NAME]: invitedBy.name },
     });
   } catch (error) {
-    if (
-      isClerkAPIResponseError(error) &&
-      error.errors.some((e) => e.code === "already_a_member_in_organization")
-    ) {
+    if (isClerkAPIResponseError(error) && error.errors.some((e) => NOTHING_TO_SEND.has(e.code))) {
       return;
     }
-    throw clerkFailed("adding the Member", error);
+    throw clerkFailed("sending the invitation", error);
   }
 }
 
 /**
- * The Clerk user ID of the account whose email address is `email`, or null if none has it.
+ * The Organization invitations waiting for `userId`, which Clerk matches to their email
+ * addresses, newest first.
  *
  * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
  */
-export async function findUserByEmail(
+export async function pendingInvitations(
   env: CloudflareBindings,
-  email: string,
-): Promise<string | null> {
+  userId: string,
+): Promise<PendingInvitation[]> {
   try {
-    const users = await clerk(env).users.getUserList({ emailAddress: [email], limit: 1 });
-    return users.data[0]?.id ?? null;
+    const list = await clerk(env).users.getOrganizationInvitationList({
+      userId,
+      status: "pending",
+      limit: MAX_INVITATIONS,
+    });
+    return list.data.map((invitation) => {
+      const metadata: Record<string, unknown> = invitation.privateMetadata ?? {};
+      const sender = metadata[INVITED_BY];
+      const senderName = metadata[INVITED_BY_NAME];
+      return {
+        id: invitation.id,
+        workspaceId: invitation.organizationId,
+        name: invitation.publicOrganizationData?.name ?? invitation.organizationId,
+        invitedBy:
+          typeof sender === "string"
+            ? { userId: sender, name: typeof senderName === "string" ? senderName : null }
+            : null,
+        invitedAt: invitation.createdAt,
+        acceptUrl: invitation.url,
+      };
+    });
   } catch (error) {
-    throw clerkFailed("looking the account up", error);
+    throw clerkFailed("reading your invitations", error);
+  }
+}
+
+/**
+ * Ends the invitation `invitationId` to `organizationId`, for `requestingUserId`. One that is
+ * gone or no longer pending counts as ended.
+ *
+ * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
+ *   reached.
+ */
+export async function revokeInvitation(
+  env: CloudflareBindings,
+  options: { organizationId: string; invitationId: string; requestingUserId: string },
+): Promise<void> {
+  try {
+    await clerk(env).organizations.revokeOrganizationInvitation(options);
+  } catch (error) {
+    if (isClerkAPIResponseError(error) && error.status >= 400 && error.status < 500) {
+      return;
+    }
+    throw clerkFailed("ending the invitation", error);
   }
 }
 

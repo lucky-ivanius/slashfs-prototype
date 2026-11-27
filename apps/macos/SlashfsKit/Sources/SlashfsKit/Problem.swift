@@ -23,4 +23,10 @@ public enum Problem: Equatable, Sendable {
     /// The Client can't tell the app how its mounts are going. It holds the Client's
     /// detail.
     case mountsUnwatched(String)
+    /// Clerk gave no link to accept the invitation to the Workspace named `workspace` at, so
+    /// the user accepts it from Clerk's email.
+    case invitationLinkMissing(workspace: String)
+    /// Declining the invitation to the Workspace named `workspace` failed. It holds the
+    /// Client's detail.
+    case invitationFailed(workspace: String, String)
 }

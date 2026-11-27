@@ -35,6 +35,10 @@ public enum MenuAction: Equatable, Sendable {
     case showAgents
     /// Asks for a name and makes a shared Workspace.
     case newWorkspace
-    /// Asks for an email address and adds that account to a shared Workspace.
-    case addMember
+    /// Asks for an email address and invites it to a shared Workspace.
+    case inviteMember
+    /// Accepts the invitation to the shared Workspace with this ID.
+    case acceptInvitation(String)
+    /// Declines the invitation to the shared Workspace with this ID.
+    case declineInvitation(String)
 }

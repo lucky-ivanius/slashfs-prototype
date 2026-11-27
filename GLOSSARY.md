@@ -79,8 +79,12 @@ _Avoid_: Dirty, unsynced, cached
 ## Access
 
 **Admin**:
-A Member who can add and remove a Workspace's Members and Agents. An account is the Admin of its own personal Workspace.
+A Member who can invite and remove a Workspace's Members and add and remove its Agents. An account is the Admin of its own personal Workspace.
 _Avoid_: Owner, manager
+
+**Invitation**:
+An Admin's offer to an email address to join a shared Workspace. It shows only the Workspace's name and who sent it, and nobody joins until they accept it.
+_Avoid_: Invite (as a noun), share, request
 
 **Agent**:
 A program rather than a person, such as an AI agent in a cloud sandbox, that an Admin sets up to use some of a Workspace's Drives, each read-only or read-write, with credentials of its own.

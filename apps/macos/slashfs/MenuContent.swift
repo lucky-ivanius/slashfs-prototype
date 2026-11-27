@@ -52,8 +52,12 @@ struct MenuContent: View {
             openWindow.inFront(id: AgentsView.windowID)
         case .newWorkspace:
             openWindow.inFront(id: NewWorkspaceView.windowID)
-        case .addMember:
-            openWindow.inFront(id: AddMemberView.windowID)
+        case .inviteMember:
+            openWindow.inFront(id: InviteMemberView.windowID)
+        case .acceptInvitation(let id):
+            Task { await model.acceptInvitation(id) }
+        case .declineInvitation(let id):
+            Task { await model.declineInvitation(id) }
         }
     }
 }
