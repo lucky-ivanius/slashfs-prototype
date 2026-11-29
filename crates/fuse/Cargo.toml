@@ -15,6 +15,7 @@ slashfs-core.workspace = true
 fuser = { version = "0.19", default-features = false }
 # `umount2`, `geteuid`, and the file owners.
 libc = "0.2"
+thiserror = "2"
 tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

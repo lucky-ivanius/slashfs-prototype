@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slashfs_core::storage::fake::FakeStorage;
-use slashfs_core::view::{DriveView, ReaderConfig};
+use slashfs_core::view::{DriveView, Heard, ReaderConfig};
 use slashfs_core::{CommitConfig, CommitRecord, Committer, Drive, Error, Head, HeadStore};
 use slashfs_fuse::mount::{self, Served, State};
 
@@ -448,4 +448,50 @@ fn unmounting_a_drive_with_a_file_open_is_refused_unless_forced() {
     drop(open);
     m.served = None;
     m.settle();
+}
+
+#[test]
+#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+fn a_file_another_writer_changes_reads_anew_through_the_mount_even_while_open() {
+    let backend = Backend::new();
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mount::new(&backend, dir.path());
+    fs::write(m.path("shared.txt"), b"first!").unwrap();
+    m.settle().expect("a Commit landed");
+    let mut open = fs::File::open(m.path("shared.txt")).unwrap();
+    let mut read = String::new();
+    open.read_to_string(&mut read).unwrap();
+    assert_eq!(read, "first!");
+
+    // Another writer, with a view of its own, changes the file to the same size and
+    // Commits; Live Sync then tells this mount what the Head is, as it does once the
+    // mount's own Commit has landed.
+    let other = Arc::new(DriveView::new(
+        Arc::clone(&backend.store),
+        &backend.drive,
+        backend.heads.get(),
+        ReaderConfig::default(),
+    ));
+    let committer = Committer::start(
+        Arc::clone(&other),
+        Arc::clone(&backend.heads) as Arc<dyn HeadStore>,
+        quick(),
+    )
+    .unwrap();
+    let id = other.lookup(other.root(), "shared.txt").unwrap();
+    other.write(id, 0, b"second").unwrap();
+    committer.drain();
+    assert!(other.wait_until_committed(Duration::from_secs(30)));
+    committer.stop();
+    m.view.follow(Heard::Current(backend.heads.get())).unwrap();
+    // Once the kernel's cached attributes expire.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // Through the handle opened before, first: a fresh open would drop the cached pages
+    // anyway.
+    open.seek(SeekFrom::Start(0)).unwrap();
+    read.clear();
+    open.read_to_string(&mut read).unwrap();
+    assert_eq!(read, "second", "the open file reads the new version");
+    assert_eq!(fs::read(m.path("shared.txt")).unwrap(), b"second");
 }

@@ -14,7 +14,7 @@
 //!
 //! A file removed, or replaced by a rename, while it is open stays readable through what has
 //! it open, as on a local disk. It is moved to a hidden name in the Drive's root
-//! ([`HIDDEN_PREFIX`]), as libfuse does with its `.fuse_hidden` files and the macOS NFS
+//! (`.fuse_hidden<node>`), as libfuse does with its `.fuse_hidden` files and the macOS NFS
 //! client with its `.nfs` ones, and removed once the last handle on it closes. A listing of
 //! the root leaves it out. If a Commit runs while it is open, the Commit carries it, as
 //! the Mac's Commits carry `.nfs` files.
@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
     KernelConfig, LockOwner, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
     ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
     TimeOrNow, WriteFlags,
@@ -52,14 +52,14 @@ use slashfs_core::{Error, Storage};
 const TTL: Duration = Duration::from_secs(1);
 
 /// The largest write the kernel sends at once, and how far it reads ahead.
-pub const IO_SIZE: u32 = 1024 * 1024;
+const IO_SIZE: u32 = 1024 * 1024;
 
 /// The block size `stat` reports, which tools size their reads and writes by.
 const BLOCK_SIZE: u32 = 128 * 1024;
 
 /// The hidden name, in the Drive's root, of a removed file that is still open is this
 /// followed by its node number in hex.
-pub const HIDDEN_PREFIX: &str = ".fuse_hidden";
+const HIDDEN_PREFIX: &str = ".fuse_hidden";
 
 /// A file system that serves one Drive over FUSE.
 pub struct DriveFs<S> {
@@ -218,7 +218,7 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         if let Err(err) = self.view.remove(root, name) {
             // Left in the root under its hidden name, where a listing shows it.
             tracing::warn!(
-                error = errno_name(&err),
+                error = err_kind(&err),
                 "could not remove a file that was removed while open"
             );
         }
@@ -395,6 +395,15 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         // Either may be capped by the kernel; the nearest it takes is fine.
         let _ = config.set_max_write(IO_SIZE);
         let _ = config.set_max_readahead(IO_SIZE);
+        // When a file's size or time changes under the kernel, as when Live Sync follows
+        // another writer's Commit, it drops the pages it cached of it, even while the file
+        // is open. Without it an open file could keep reading what it read before.
+        if config
+            .add_capabilities(InitFlags::FUSE_AUTO_INVAL_DATA)
+            .is_err()
+        {
+            tracing::warn!("this kernel can't drop cached pages of files that change");
+        }
         Ok(())
     }
 
@@ -703,8 +712,7 @@ fn new_name(name: &OsStr) -> Result<&str, Errno> {
 
 /// The errno for a view error. Failures that are not the caller's fault are logged, without
 /// the file name the error may carry.
-#[must_use]
-pub fn errno_for(op: &str, err: &Error) -> Errno {
+fn errno_for(op: &str, err: &Error) -> Errno {
     match err {
         Error::NotFound(_) => Errno::ENOENT,
         Error::UnknownNode(_) => Errno::ESTALE,
@@ -734,14 +742,14 @@ pub fn errno_for(op: &str, err: &Error) -> Errno {
             Errno::EIO
         }
         _ => {
-            tracing::error!(op, error = errno_name(err), "view error");
+            tracing::error!(op, error = err_kind(err), "view error");
             Errno::EIO
         }
     }
 }
 
 /// A short, name-free description of an error for logs.
-fn errno_name(err: &Error) -> &'static str {
+fn err_kind(err: &Error) -> &'static str {
     match err {
         Error::NotFound(_) => "not found",
         Error::Manifest(_) => "malformed Manifest node",

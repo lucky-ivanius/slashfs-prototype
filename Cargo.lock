@@ -2394,6 +2394,7 @@ dependencies = [
  "libc",
  "slashfs-core",
  "tempfile",
+ "thiserror",
  "tracing",
 ]
 

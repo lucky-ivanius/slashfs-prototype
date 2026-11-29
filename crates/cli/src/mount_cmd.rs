@@ -26,7 +26,7 @@ use slashfs_client::Network;
 use slashfs_client::agents::{self, AgentConnection, AgentToken};
 use slashfs_client::drives::{HeadDirectory, NamedDrive, check_name};
 #[cfg(target_os = "linux")]
-use slashfs_client::linux::{self as platform, FuseUnavailable, Missing};
+use slashfs_client::linux::{self as platform, FuseUnavailable};
 #[cfg(target_os = "macos")]
 use slashfs_client::macos as platform;
 use slashfs_client::mount::{
@@ -75,21 +75,13 @@ pub fn mount(
 ) -> Result<()> {
     check_name(name)?;
     let env = Arc::new(platform::mount_env()?);
-    // What the machine lacks for FUSE, and a mountpoint given, are checked first: that
-    // needs nothing from the network.
-    #[cfg(target_os = "linux")]
-    {
-        platform::check_fuse().map_err(|e| explain(name, e))?;
-        platform::check_ca_certificates().map_err(|e| {
-            anyhow!(
-                "{e}, so it can't reach the Coordinator or 0G. Install the ca-certificates \
-                 package, or set SSL_CERT_FILE to a file of CA certificates"
-            )
-        })?;
-    }
+    // A mountpoint given, and what the sandbox lacks, are checked first: that needs nothing
+    // from the network.
     let given = mountpoint
         .map(|path| mount::prepare_mountpoint(&env.adapter, &path))
         .transpose()?;
+    #[cfg(target_os = "linux")]
+    sandbox::check()?;
 
     let (directory, target, access) = open_drive(network, workspace, name)?;
     let mountpoint = match given {
@@ -169,11 +161,7 @@ fn open_signed_in(
     _workspace: Option<&str>,
     _name: &str,
 ) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
-    anyhow::bail!(
-        "set {} to the Agent's token to mount its Drives; on Linux, slashfs signs \
-         in only as an Agent. An Admin makes Agents, and their tokens, in the slashfs app",
-        slashfs_client::agents::AGENT_TOKEN_ENV
-    )
+    Err(sandbox::no_token())
 }
 
 /// The process's Ctrl-C and SIGTERM, listened for.
@@ -316,7 +304,7 @@ fn explain(name: &str, err: anyhow::Error) -> anyhow::Error {
     }
     #[cfg(target_os = "linux")]
     if let Some(unavailable) = err.downcast_ref::<FuseUnavailable>() {
-        return no_fuse(unavailable);
+        return sandbox::no_fuse(unavailable);
     }
     if err.downcast_ref::<AlreadyMounted>().is_some() {
         return already_mounted(name);
@@ -331,41 +319,73 @@ fn already_mounted(name: &str) -> anyhow::Error {
     anyhow!("Drive {name:?} is already mounted on {HERE}; see `slashfs status`")
 }
 
-/// What to do when FUSE can't mount here.
-#[cfg(target_os = "linux")]
-fn no_fuse(unavailable: &FuseUnavailable) -> anyhow::Error {
-    const DOCKER: &str = "In Docker, run the container with `--device /dev/fuse --cap-add \
-                          SYS_ADMIN`";
-    let why = unavailable
-        .source
-        .as_ref()
-        .map(|e| format!(" ({e})"))
-        .unwrap_or_default();
-    match unavailable.missing {
-        Missing::Device => anyhow!(
-            "can't mount: FUSE is not available here, as there is no /dev/fuse. {DOCKER}; \
-             elsewhere, use a sandbox that offers FUSE, or load the kernel's fuse module"
-        ),
-        Missing::DeviceAccess => anyhow!(
-            "can't mount: /dev/fuse can't be opened{why}. {DOCKER}, or let this user open \
-             /dev/fuse"
-        ),
-        Missing::Helper => anyhow!(
-            "can't mount: as a user other than root, mounting needs fusermount3. Install the \
-             fuse3 package{why}"
-        ),
-        Missing::Permission => anyhow!(
-            "can't mount: this sandbox doesn't allow FUSE mounts{why}. {DOCKER}, and on a host \
-             with AppArmor add `--security-opt apparmor=unconfined`"
-        ),
-    }
-}
-
 /// How `pending_bytes` of lost changes are named.
 fn lost_changes(pending_bytes: u64) -> String {
     match pending_bytes {
         0 => "changes to file names or folders".to_string(),
         n => format!("{} of saved changes", human_bytes(n)),
+    }
+}
+
+/// What the Linux CLI checks of the sandbox before it signs in, and how it words what is
+/// missing.
+#[cfg(target_os = "linux")]
+mod sandbox {
+    use anyhow::{Error, Result, anyhow};
+    use slashfs_client::agents::{AGENT_TOKEN_ENV, AgentToken};
+    use slashfs_client::linux::{self, FuseUnavailable, Missing};
+
+    /// Checks, in order, for an Agent token, for FUSE and for CA certificates, none of
+    /// which needs the network.
+    pub fn check() -> Result<()> {
+        if AgentToken::from_env()?.is_none() {
+            return Err(no_token());
+        }
+        linux::check_fuse().map_err(|e| no_fuse(&e))?;
+        linux::check_ca_certificates().map_err(|e| {
+            anyhow!(
+                "{e}, so it can't reach the Coordinator or 0G. Install the ca-certificates \
+                 package, or set SSL_CERT_FILE to a file of CA certificates"
+            )
+        })
+    }
+
+    /// There is no Agent token to sign in with.
+    pub fn no_token() -> Error {
+        anyhow!(
+            "set {AGENT_TOKEN_ENV} to the Agent's token to mount its Drives; on Linux, slashfs \
+             signs in only as an Agent. An Admin makes Agents, and their tokens, in the \
+             slashfs app"
+        )
+    }
+
+    /// What to do when FUSE can't mount here.
+    pub fn no_fuse(unavailable: &FuseUnavailable) -> anyhow::Error {
+        const DOCKER: &str = "In Docker, run the container with `--device /dev/fuse --cap-add \
+                              SYS_ADMIN`";
+        let why = unavailable
+            .source
+            .as_ref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        match unavailable.missing {
+            Missing::Device => anyhow!(
+                "can't mount: FUSE is not available here, as there is no /dev/fuse. {DOCKER}; \
+                 elsewhere, use a sandbox that offers FUSE, or load the kernel's fuse module"
+            ),
+            Missing::DeviceAccess => anyhow!(
+                "can't mount: /dev/fuse can't be opened{why}. {DOCKER}, or let this user open \
+                 /dev/fuse"
+            ),
+            Missing::Helper => anyhow!(
+                "can't mount: as a user other than root, mounting needs fusermount3. Install the \
+                 fuse3 package{why}"
+            ),
+            Missing::Permission => anyhow!(
+                "can't mount: this sandbox doesn't allow FUSE mounts{why}. {DOCKER}, and on a host \
+                 with AppArmor add `--security-opt apparmor=unconfined`"
+            ),
+        }
     }
 }
 
@@ -483,7 +503,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_machine_without_fuse_is_told_how_docker_gives_it() {
         let err = FuseUnavailable {
-            missing: Missing::Device,
+            missing: slashfs_client::linux::Missing::Device,
             source: None,
         };
 

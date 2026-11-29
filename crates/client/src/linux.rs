@@ -64,9 +64,9 @@ pub fn mount_env() -> Result<MountEnv<FuseMounts>> {
 ///
 /// # Errors
 ///
-/// Returns a [`FuseUnavailable`] if `/dev/fuse` is missing or can't be opened.
-pub fn check_fuse() -> Result<()> {
-    mount::check_device().map_err(Into::into)
+/// Returns what is missing if `/dev/fuse` is missing or can't be opened.
+pub fn check_fuse() -> Result<(), FuseUnavailable> {
+    mount::check_device()
 }
 
 /// Where Linux distributions keep their CA certificates: the files and folder that

@@ -709,7 +709,7 @@ so that it can stop a logout, restart or shutdown (§5.7).
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard`, `actimeo=1` |
 | Live Sync | ping after 20 s without a word, lost after 10 s more; reconnect after 1 s, doubling to 30 s |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
-| FUSE mount (Linux) | names and attributes cached 1 s; writes and read-ahead up to 1 MiB; 16 threads |
+| FUSE mount (Linux) | names and attributes cached 1 s, and a file's cached pages dropped when its size or time changes (`auto_inval_data`), even while open; writes and read-ahead up to 1 MiB; 16 threads |
 
 ## 7. 0G facts this design relies on
 

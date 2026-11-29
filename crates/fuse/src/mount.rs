@@ -30,7 +30,7 @@ pub const SOURCE_PREFIX: &str = "slashfs-";
 
 /// The FUSE subtype of every mount, which makes its type `fuse.slashfs` where the mount
 /// helper sets it.
-pub const SUBTYPE: &str = "slashfs";
+const SUBTYPE: &str = "slashfs";
 
 /// The kernel's FUSE device.
 const FUSE_DEVICE: &str = "/dev/fuse";
@@ -80,11 +80,7 @@ impl MountEntry {
 }
 
 /// Every mount in this process's mount namespace, in the order they were made.
-///
-/// # Errors
-///
-/// Returns an error if the mount table can't be read.
-pub fn mounts() -> io::Result<Vec<MountEntry>> {
+fn mounts() -> io::Result<Vec<MountEntry>> {
     Ok(parse_mountinfo(&std::fs::read(MOUNTINFO)?))
 }
 
@@ -110,8 +106,7 @@ pub fn mounted_at(mountpoint: &Path) -> io::Result<Option<MountEntry>> {
 }
 
 /// The mounts listed in `mountinfo`, the text of `/proc/<pid>/mountinfo` (proc(5)).
-#[must_use]
-pub fn parse_mountinfo(mountinfo: &[u8]) -> Vec<MountEntry> {
+fn parse_mountinfo(mountinfo: &[u8]) -> Vec<MountEntry> {
     mountinfo
         .split(|&b| b == b'\n')
         .filter_map(|line| {
@@ -169,62 +164,26 @@ pub enum Missing {
     Permission,
 }
 
-/// FUSE can't mount here, for the reason given.
-#[derive(Debug)]
+/// FUSE can't mount here, for the reason given. A front end words what to do about it.
+#[derive(Debug, thiserror::Error)]
+#[error("FUSE can't mount here: {missing:?}")]
 pub struct FuseUnavailable {
     /// What is missing.
     pub missing: Missing,
     /// The error that showed it, if there was one.
+    #[source]
     pub source: Option<io::Error>,
 }
 
-impl fmt::Display for FuseUnavailable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = match self.missing {
-            Missing::Device => "there is no /dev/fuse",
-            Missing::DeviceAccess => "/dev/fuse can't be opened",
-            Missing::Helper => "no fusermount3 was found to mount with",
-            Missing::Permission => "mounting with FUSE is not permitted",
-        };
-        f.write_str(what)?;
-        if let Some(e) = &self.source {
-            write!(f, " ({e})")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for FuseUnavailable {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|e| e as _)
-    }
-}
-
 /// Why [`serve`] failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     /// FUSE can't mount here.
+    #[error(transparent)]
     Unavailable(FuseUnavailable),
     /// The mount failed for another reason.
-    Failed(io::Error),
-}
-
-impl fmt::Display for ServeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable(e) => e.fmt(f),
-            Self::Failed(e) => write!(f, "mounting with FUSE: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ServeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Unavailable(e) => Some(e),
-            Self::Failed(e) => Some(e),
-        }
-    }
+    #[error("mounting with FUSE")]
+    Failed(#[source] io::Error),
 }
 
 /// How a served Drive is doing.
