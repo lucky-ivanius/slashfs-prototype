@@ -7,8 +7,8 @@
 > from onboarding ([#75](https://github.com/0verlabs/slashfs/issues/75), ADR-0014 to ADR-0019).
 > Until #75 lands, parts of v4 are still being built: several writers replaced the Writer
 > Lease (ADR-0011) in #79, Live Sync arrived in #80, onboarding without a phrase and the
-> Recovery Key in #82, and Agents in #84, tried with the CLI on macOS until the Linux CLI
-> (#85). Removing an Agent starts a new Drive Key Generation since #86, shared Workspaces
+> Recovery Key in #82, Agents in #84, and the Linux CLI with its FUSE mount in #85.
+> Removing an Agent starts a new Drive Key Generation since #86, shared Workspaces
 > arrived in #87, and removing a Member in Clerk in #88. The Coordinator was called the
 > Relayer (`relayer/`) until #76 renamed it.
 
@@ -51,6 +51,7 @@ file sharing, read-only Members, people on Linux, Windows, MCP, billing and quot
 | Area | Decision | Record |
 | :-- | :-- | :-- |
 | macOS mount | Loopback NFSv3 server written in Rust, mounted with `mount_nfs` | [ADR-0001](docs/adr/0001-loopback-nfs-mount-on-macos.md) |
+| Linux mount | FUSE 3 through `fuser`, which links no libfuse; one static binary per architecture | [ADR-0023](docs/adr/0023-linux-mounts-with-fuse-through-fuser-without-libfuse.md) |
 | Encryption | XChaCha20-Poly1305 per Chunk; keyed BLAKE3 Chunk IDs; dedup within a Drive only | [ADR-0002](docs/adr/0002-chunk-encryption-and-dedup.md) |
 | Namespace | Encrypted Manifests on 0G's log layer; Head in a Cloudflare Durable Object; no 0G KV | [ADR-0003](docs/adr/0003-manifest-files-and-durable-object-head.md) |
 | Uploads | Chunks and Manifest nodes travel in Packs, one 0G transaction per Commit | [ADR-0004](docs/adr/0004-chunks-uploaded-in-packs.md) |
@@ -114,6 +115,12 @@ One Cargo workspace:
   Packs, Drives or the Coordinator.
 - `crates/nfs`: the loopback NFS server for macOS, built on `nfsserve`. `slashfs-client`'s
   macOS `MountAdapter` serves and mounts Drives through it.
+- `crates/fuse` (package `slashfs-fuse`): the FUSE 3 file system for Linux, built on `fuser`,
+  which links no libfuse: root mounts with mount(2), any other user through `fusermount3`.
+  `slashfs-client`'s Linux `MountAdapter` serves and mounts Drives through it. A file removed
+  or replaced while open stays readable until it closes, under a hidden name in the Drive's
+  root. Both adapters list a folder the same way, without the AppleDouble files a Mac keeps
+  beside its files (ADR-0010).
 - `crates/client` (package `slashfs-client`): everything a Client does beyond the engine.
   That is sign-in (Clerk for people, an Agent token for Agents), the secret store, onboarding
   and the Recovery Key, Workspaces and their Drives, Agents, making a new Drive Key Generation
@@ -449,7 +456,10 @@ files only.
    no Commit can make room, and the waiting write fails with `EIO` instead of hanging. On memory-pressure WARN the cap and the read cache halve; on
    CRITICAL they drop to their floors (256 MiB each). Bytes already Pending stay when the cap
    drops. Only later writes wait, until Commits bring the buffer under the new cap. The mount
-   reads the macOS level (`kern.memorystatus_vm_pressure_level`) once a second.
+   reads the macOS level (`kern.memorystatus_vm_pressure_level`) once a second. Linux has no
+   such level, so there the mount reads how much memory is left, under the cgroup v2 limit if
+   there is one or else `MemAvailable`: under 15 % is WARN and under 5 % CRITICAL. RAM is the
+   cgroup's limit where that is lower than the machine's.
 3. **A Commit starts** when Pending data has been idle for 2 s, or when it reaches 64 MiB. At
    most one Commit per Drive is in flight; new writes collect for the next one.
 4. **The Commit pipeline:**
@@ -699,6 +709,7 @@ so that it can stop a logout, restart or shutdown (§5.7).
 | Mount options | `locallocks`, `rsize=1048576`, `wsize=262144`, `hard`, `actimeo=1` |
 | Live Sync | ping after 20 s without a word, lost after 10 s more; reconnect after 1 s, doubling to 30 s |
 | NFS FSINFO | advertises a 1 MiB preferred read size (`nfsserve` defaults to 124 KiB) |
+| FUSE mount (Linux) | names and attributes cached 1 s; writes and read-ahead up to 1 MiB; 16 threads |
 
 ## 7. 0G facts this design relies on
 
@@ -782,11 +793,14 @@ These were not decided explicitly; change them here if they are wrong.
   `/Volumes` needs root, and so that two Drives with one name never share a folder
   (ADR-0021). The account is the Clerk user ID, or `agent_` and the Agent ID for an Agent.
 - The alpha ships as a notarized DMG of the macOS app, signed with an Apple Developer ID and
-  updated through Sparkle. The Linux CLI ships as binaries on GitHub Releases and needs FUSE 3.
-  The macOS CLI is not distributed.
+  updated through Sparkle. The Linux CLI ships on GitHub Releases as static musl binaries for
+  x86_64 and arm64, built for 0G mainnet from each `v<version>` tag. It needs FUSE 3
+  (`/dev/fuse`, and `fusermount3` for a user other than root) and CA certificates. The macOS
+  CLI is not distributed.
 - FUSE works in E2B, Daytona, Vercel Sandbox, Cloudflare Sandbox, Fly Machines and full GitHub
-  Actions runners. Plain Docker needs `--device /dev/fuse --cap-add SYS_ADMIN`, and Modal needs
-  its VM runtime.
+  Actions runners. Plain Docker needs `--device /dev/fuse --cap-add SYS_ADMIN`, plus
+  `--security-opt apparmor=unconfined` on a host with AppArmor (Docker's default profile refuses
+  the mount; checked on Ubuntu 24.04), and Modal needs its VM runtime.
 - "Show Recovery Key" asks for the Mac's login password or Touch ID first.
 - The macOS app supports Apple Silicon only (§3).
 - Drive names are only stored sealed with the wrapped Drive Key, and file names only inside

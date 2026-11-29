@@ -14,8 +14,10 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 
 ## Repo layout
 
-- `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `client`, `cli`, `ffi`, `zg`). It uses `cargo`, not `vp`.
+- `crates/` is the Rust client, one Cargo workspace (`core`, `nfs`, `fuse`, `client`, `cli`, `ffi`, `zg`). It uses `cargo`, not `vp`.
   - `crates/client` (`slashfs-client`) is what every Client does beyond the engine, shared by the CLI and the macOS app (ADR-0013): sign-in, Drives, the network services, and mounting, with waiting for Pending and the lost-Pending record. Several mounts may write to one Drive at once; `slashfs-core` merges a Commit that loses the Head's compare-and-swap (ADR-0014). Its API carries no `clap`, no terminal output, no wording for a UI and no macOS types; it reports mounts as structured status and events. Platform pieces sit behind traits: `SecretStore`, which the CLI implements with the legacy Keychain, `RecordStore`, `MountAdapter`, `MemoryPressureSignal` and `LoginItem`. Its `macos` module has the macOS adapter (loopback NFS) and memory-pressure signal, and `testing` has fakes of the Coordinator, the stores, the mount adapter and memory pressure. Nothing in Rust starts the app at login, so the macOS app has its own `LoginItem` protocol in SlashfsKit, implemented with `SMAppService`. Front-end code goes in the front end, and anything both front ends need goes here.
+  - `crates/fuse` (`slashfs-fuse`) is the Linux mount adapter: a FUSE 3 file system over `fuser`, which links no libfuse. The crate is empty on other OSes, and `crates/nfs` builds its mount module on macOS only. `slashfs-client`'s `linux` module wraps it as the Linux `MountAdapter`, with the cgroup-aware RAM size and memory pressure.
+  - `crates/cli` on Linux is the published CLI for Agents: `mount`, `status` and `unmount`, signed in only with `SLASHFS_AGENT_TOKEN`. Every other command is macOS-only, in its `mac` module. The `mainnet` feature makes commands default to 0G mainnet; `.github/workflows/release.yml` builds the static musl binaries with it for each `v<version>` tag.
   - `crates/zg` (`slashfs-zg`) is the client's own minimal 0G client (ADR-0007). It knows only 0G concepts, and must not depend on the 0G SDK, `ethers` or another EVM library.
   - `crates/ffi` (`slashfs-ffi`) exposes `slashfs-client` to Swift through UniFFI, as a static library the app links. Its API has async calls and a `ClientError` whose cases a UI can tell apart, and no macOS types or English for the menu. It also holds the app's `SecretStore`, the data protection keychain. It has no tests of its own. The `uniffi-bindgen` binary needs `--features bindgen`.
 - `apps/macos/` is the macOS menu bar app (ADR-0013), outside the Cargo workspace. See `apps/macos/README.md`.
@@ -36,6 +38,13 @@ Run from the repo root before you hand off a change:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+```
+
+Code behind `cfg(target_os = "linux")` builds only on Linux, and `cargo fmt` on macOS skips it. For a change to the Linux side, run the same checks on Linux too, plus the real FUSE mounts, as CI's `rust-linux` job does:
+
+```sh
+cargo test -p slashfs-fuse --test real_mount --locked -- --ignored --test-threads=1
+cargo test -p slashfs-client --test fuse_mount --locked -- --ignored --test-threads=1
 ```
 
 ## macOS app checks

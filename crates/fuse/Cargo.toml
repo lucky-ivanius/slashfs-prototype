@@ -1,0 +1,21 @@
+[package]
+name = "slashfs-fuse"
+description = "The Linux mount adapter for slashfs: a FUSE 3 file system serving a Drive."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The crate is empty on every other OS, so the workspace still builds on macOS.
+[target.'cfg(target_os = "linux")'.dependencies]
+slashfs-core.workspace = true
+# The FUSE protocol in Rust. With no features it links no libfuse: it mounts with mount(2)
+# when it may, and through `fusermount3` otherwise, so the binary needs only the kernel's FUSE
+# and, for a user other than root, the fuse3 package.
+fuser = { version = "0.19", default-features = false }
+# `umount2`, `geteuid`, and the file owners.
+libc = "0.2"
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"

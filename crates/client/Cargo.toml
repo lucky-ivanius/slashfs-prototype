@@ -37,6 +37,11 @@ slashfs-nfs.workspace = true
 nfsserve = "0.11"
 libc = "0.2"
 
+# The Linux implementations: the FUSE mount and the cgroup-aware RAM size and pressure.
+[target.'cfg(target_os = "linux")'.dependencies]
+slashfs-fuse.workspace = true
+libc = "0.2"
+
 [dev-dependencies]
 # A local fake Clerk and Coordinator.
 mockito = "1.7"
