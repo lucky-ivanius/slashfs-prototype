@@ -20,12 +20,12 @@
 //!   it, and opens the newest one, which a mount follows through Live Sync (ADR-0017).
 //! - [`network`] says which Coordinator and Clerk app each 0G network uses, and connects to 0G.
 //!
-//! Every platform-specific piece sits behind a trait the front end, or [`macos`], supplies:
-//! secrets go to a [`secrets::SecretStore`], such as the macOS Keychain; Drives mount
-//! through a [`mount::MountAdapter`]; memory pressure comes from a
-//! [`memory::MemoryPressureSignal`]; and starting at login is a [`login::LoginItem`]. The
-//! crate has no terminal output, no platform types in its API, and no English for a UI to
-//! show: front ends word the status and events themselves.
+//! Every platform-specific piece sits behind a trait the front end, [`macos`] or `linux`,
+//! supplies: secrets go to a [`secrets::SecretStore`], such as the macOS Keychain; Drives
+//! mount through a [`mount::MountAdapter`], loopback NFS on macOS and FUSE on Linux; memory
+//! pressure comes from a [`memory::MemoryPressureSignal`]; and starting at login is a
+//! [`login::LoginItem`]. The crate has no terminal output, no platform types in its API,
+//! and no English for a UI to show: front ends word the status and events themselves.
 //!
 //! [`testing`] has in-memory stand-ins for the Coordinator, the stores and the mount adapter.
 
@@ -34,6 +34,8 @@ pub mod devices;
 pub mod drives;
 pub mod generations;
 pub mod keys;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod macos;

@@ -1,0 +1,94 @@
+name: release
+
+# The Linux CLI for Agents (SPEC §4.1, §10): static binaries for x86_64 and arm64 Linux,
+# published on GitHub Releases. A `v<version>` tag builds them for 0G mainnet and publishes
+# them. A run by hand from the Actions tab builds them for the network it is given and
+# keeps them as workflow artifacts only, for trying a development build on Galileo.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      network:
+        description: The network the binaries default to
+        type: choice
+        options: [galileo, mainnet]
+        default: galileo
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        # musl links statically, so one binary runs on any distribution. Zig cross-links
+        # arm64 from the x86_64 runner, aws-lc's C code included.
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      NETWORK: ${{ github.event_name == 'push' && 'mainnet' || inputs.network }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Check the tag names the crate's version
+        if: github.event_name == 'push'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "slashfs-cli") | .version')
+          test "$GITHUB_REF_NAME" = "v$version" || {
+            echo "tag $GITHUB_REF_NAME does not match slashfs-cli $version" >&2
+            exit 1
+          }
+      - name: Build
+        run: |
+          features=()
+          if [ "$NETWORK" = mainnet ]; then features=(--features mainnet); fi
+          cargo zigbuild --release --locked -p slashfs-cli --target ${{ matrix.target }} "${features[@]}"
+      - name: Package
+        run: |
+          arch=${{ matrix.target }}
+          arch=${arch%%-*}
+          name=slashfs-linux-${arch/aarch64/arm64}
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/slashfs dist/slashfs
+          tar -C dist -czf "dist/$name.tar.gz" slashfs
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          rm dist/slashfs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slashfs-${{ matrix.target }}-${{ env.NETWORK }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --title "slashfs $GITHUB_REF_NAME" --generate-notes

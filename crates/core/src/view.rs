@@ -1,7 +1,9 @@
 //! The live view of a Drive that a mount serves (SPEC §5.4, §5.5).
 //!
 //! [`DriveView`] turns a [`Drive`] into a tree of numbered nodes that a mount adapter can
-//! look up, list, read and change by node number. It knows nothing about NFS.
+//! look up, list, read and change by node number. It knows nothing about NFS or FUSE.
+//! [`without_attached_appledouble`] is what every mount's folder listing shows of it
+//! (ADR-0010).
 //!
 //! Reading (SPEC §5.4):
 //!
@@ -40,6 +42,7 @@
 //! Nothing here touches local disk (SPEC §1).
 
 mod follow;
+mod listing;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -53,6 +56,8 @@ use crate::fetch::{Fetcher, Priority, Want, lock};
 use crate::manifest::{FileNode, FolderNode, Kind, Location};
 use crate::pending::{Base, Content, Sealed, Span};
 use crate::storage::Storage;
+
+pub use listing::{APPLEDOUBLE_PREFIX, without_attached_appledouble};
 
 /// A node's number within one view. Numbers are handed out as folders are first opened
 /// and as files and folders are made, and are never reused.
@@ -859,7 +864,7 @@ impl<S: Storage + Send + Sync + 'static> DriveView<S> {
                 return None;
             }
             let now = Instant::now();
-            state = match state.commit_due(config) {
+            state = match state.commit_due(config, now) {
                 Some(due) if due <= now => {
                     state.commit.in_flight = true;
                     return Some(take_snapshot(&mut state));
@@ -1466,8 +1471,11 @@ impl State {
 
     /// When the next Commit may start, if one is due at all: once changes have been idle
     /// for `config.idle`, or straight away if enough is Pending or the view is draining,
-    /// but never before a failed Commit's retry time.
-    fn commit_due(&self, config: &CommitConfig) -> Option<Instant> {
+    /// but never before a failed Commit's retry time. Straight away is `now`, the caller's
+    /// clock reading: a fresh reading would lie a little after it, and a caller that waits
+    /// for a due time after its `now` would never find the Commit due. On Linux, where the
+    /// clock counts nanoseconds, it spun that way for good while draining.
+    fn commit_due(&self, config: &CommitConfig, now: Instant) -> Option<Instant> {
         if !self.pending() || self.commit.in_flight || self.live.following {
             return None;
         }
@@ -1475,7 +1483,7 @@ impl State {
             || self.pending_bytes >= config.max_pending
             || self.waiting_writes > 0
         {
-            Instant::now()
+            now
         } else {
             self.last_change + config.idle
         };

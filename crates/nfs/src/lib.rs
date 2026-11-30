@@ -6,11 +6,13 @@
 //! as `FILE_SYNC` as soon as its bytes are sealed in RAM (ADR-0005); the Drive's
 //! Committer carries them to 0G a few seconds later. A read-only view, a read-only
 //! Agent's, has every change answered `NFS3ERR_ROFS`, which apps see as `EROFS`.
-//! [`mount`] holds the `mount_nfs` and `umount` side.
+//! [`mount`] holds the `mount_nfs` and `umount` side, and exists on macOS only; elsewhere
+//! the crate is just the file system, which its tests still cover.
 //!
 //! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
 //! which are stored like any other file. A listing leaves out the ones that belong to a
-//! file listed beside them, as a local disk would (SPEC §5.5, ADR-0010).
+//! file listed beside them, as a local disk would, by `slashfs-core`'s rule (SPEC §5.5,
+//! ADR-0010).
 //!
 //! View calls block, sometimes for up to the view's 4 s deadline, so each one runs on
 //! Tokio's blocking pool and never stalls the server's other connections. A view
@@ -19,9 +21,9 @@
 //!
 //! Logs never name files (SPEC §10).
 
+#[cfg(target_os = "macos")]
 pub mod mount;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +33,7 @@ use nfsserve::nfs::{
     nfspath3, nfsstat3, nfstime3, post_op_attr, sattr3, set_mtime, set_size3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use slashfs_core::view::{Attr, DriveView, MAX_FILE_SIZE, NodeKind};
+use slashfs_core::view::{Attr, DriveView, MAX_FILE_SIZE, NodeKind, without_attached_appledouble};
 use slashfs_core::{Error, Storage};
 
 /// The read size the server advertises in FSINFO. `nfsserve`'s default of 124 KiB caps
@@ -194,38 +196,6 @@ fn utf8(name: &filename3) -> Result<String, nfsstat3> {
 /// one that is not cannot be stored.
 fn new_name(name: &filename3) -> Result<String, nfsstat3> {
     String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)
-}
-
-/// The prefix macOS gives the AppleDouble file that holds another file's extended
-/// attributes on a file system without them, such as NFSv3.
-const APPLEDOUBLE_PREFIX: &str = "._";
-
-/// A folder's entries without the AppleDouble files of entries listed next to them.
-///
-/// macOS keeps each file's extended attributes (Finder tags, `com.apple.provenance`) in a
-/// `._<name>` file beside it, and opens it by name, so it is stored like any other file
-/// (SPEC §5.5). On a local disk those attributes are invisible, and tools expect that: a
-/// `git clone` would see a `._` file for every file it wrote as untracked. So a listing
-/// leaves out each `._<name>` whose `<name>` it lists. An orphan stays listed, because
-/// before the kernel removes a folder it lists it and removes the orphans it finds.
-fn without_attached_appledouble(
-    entries: Vec<slashfs_core::view::DirEntry>,
-) -> impl Iterator<Item = slashfs_core::view::DirEntry> {
-    let hidden: Vec<bool> = {
-        let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        entries
-            .iter()
-            .map(|e| {
-                e.name
-                    .strip_prefix(APPLEDOUBLE_PREFIX)
-                    .is_some_and(|owner| names.contains(owner))
-            })
-            .collect()
-    };
-    entries
-        .into_iter()
-        .zip(hidden)
-        .filter_map(|(entry, hidden)| (!hidden).then_some(entry))
 }
 
 #[async_trait]

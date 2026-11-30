@@ -71,6 +71,34 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p slashfs-cli -- --version
 
+  # The Linux CLI for Agents (issue #85): the workspace's checks on Linux, where the FUSE
+  # adapter is built and the macOS-only code is not, then the real FUSE mounts, which are
+  # ignored by default. Hosted runners have /dev/fuse; fuse3 brings fusermount3, which
+  # mounts for a user other than root.
+  rust-linux:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The `git clone` real-mount test clones this repository.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y fuse3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Real FUSE mounts
+        run: |
+          cargo test -p slashfs-fuse --test real_mount --locked -- --ignored --test-threads=1
+          cargo test -p slashfs-client --test fuse_mount --locked -- --ignored --test-threads=1
+      - run: cargo run --locked -p slashfs-cli -- --version
+
   # The macOS app (ADR-0013): builds slashfs-ffi as an XCFramework with fresh Swift
   # bindings, generates the Xcode project, builds the app unsigned, and runs the Swift tests.
   # A broken binding fails to compile or link here.

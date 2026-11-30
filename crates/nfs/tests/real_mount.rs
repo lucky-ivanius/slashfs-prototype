@@ -12,6 +12,8 @@
 //! everything is Committed, then serve a fresh view from the new Head with nothing kept
 //! in RAM.
 
+#![cfg(target_os = "macos")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

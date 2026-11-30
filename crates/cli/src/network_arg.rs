@@ -13,6 +13,17 @@ pub enum NetworkArg {
     Mainnet,
 }
 
+impl NetworkArg {
+    /// The network a command uses when `--network` is not given: Galileo, where development
+    /// happens, or 0G mainnet in a build with the `mainnet` feature, as the published Linux
+    /// CLI is.
+    pub const DEFAULT: Self = if cfg!(feature = "mainnet") {
+        Self::Mainnet
+    } else {
+        Self::Galileo
+    };
+}
+
 impl From<NetworkArg> for Network {
     fn from(arg: NetworkArg) -> Self {
         match arg {

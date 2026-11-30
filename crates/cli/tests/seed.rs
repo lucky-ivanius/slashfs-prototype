@@ -1,7 +1,10 @@
 //! CLI tests for `slashfs init`, `recover`, `seed` and `cat`. They run without the network:
 //! each one stops at a check that fails before any call. The flows themselves are tested
 //! in the binary's unit tests against a fake Coordinator and Keychain, and for real on Galileo
-//! by the smoke test script `scripts/galileo-smoke.sh`.
+//! by the smoke test script `scripts/galileo-smoke.sh`. The commands are the macOS CLI's
+//! only.
+
+#![cfg(target_os = "macos")]
 
 use std::process::{Command, Output};
 

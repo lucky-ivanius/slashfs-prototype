@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/nfs",
+    "crates/fuse",
     "crates/client",
     "crates/cli",
     "crates/ffi",
@@ -21,5 +22,6 @@ publish = false
 [workspace.dependencies]
 slashfs-core = { path = "crates/core" }
 slashfs-nfs = { path = "crates/nfs" }
+slashfs-fuse = { path = "crates/fuse" }
 slashfs-client = { path = "crates/client" }
 slashfs-zg = { path = "crates/zg" }

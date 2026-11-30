@@ -34,18 +34,19 @@ Because old manifests are never changed, every commit is a complete version of t
 | Platform | Mount backend | Status |
 | :-- | :-- | :-- |
 | macOS | Loopback NFS server in userspace (no kext, no reboot) | In progress |
-| Linux | FUSE, in the `slashfs` CLI for agents | Planned (#75) |
+| Linux | FUSE 3, in the `slashfs` CLI for agents | In progress |
 | Windows | WinFSP / ProjectedFS | Later |
 
 ## Development
 
 | Path | What it is |
 | :-- | :-- |
-| `crates/core` | The engine. No knowledge of NFS. |
+| `crates/core` | The engine. No knowledge of NFS or FUSE. |
 | `crates/nfs` | The macOS mount adapter (loopback NFSv3). |
+| `crates/fuse` | The Linux mount adapter (FUSE 3). |
 | `crates/client` | What every Client does beyond the engine: sign-in and Drives. Shared by the CLI and the macOS app. |
 | `crates/ffi` | `crates/client` for the macOS app, through UniFFI. |
-| `crates/cli` | The internal `slashfs` binary, a front end over `crates/client`. |
+| `crates/cli` | The `slashfs` binary, a front end over `crates/client`: published for agents on Linux, internal on macOS. |
 | `apps/macos/` | The macOS menu bar app. See [its README](apps/macos/README.md). |
 | `coordinator/` | The Coordinator, a Cloudflare Worker built with [Vite+](https://viteplus.dev) (`vp`). |
 | `spikes/` | Throwaway Phase 0 experiments, outside the Cargo workspace. |
@@ -73,6 +74,14 @@ Run them by hand, one at a time:
 
 ```sh
 cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
+```
+
+On Linux the same tests mount with FUSE. They need `/dev/fuse`, and root or `fusermount3` from
+the fuse3 package. CI runs them in the `rust-linux` job:
+
+```sh
+cargo test -p slashfs-fuse --test real_mount -- --ignored --test-threads=1
+cargo test -p slashfs-client --test fuse_mount -- --ignored --test-threads=1
 ```
 
 Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Coordinator pays for
@@ -109,6 +118,26 @@ deleted, run `slashfs recover` and enter the words or the code.
 The Galileo Coordinator and its Clerk app are built in. To use another one, override them with
 `SLASHFS_COORDINATOR_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
 `SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Coordinator exists.
+
+### The Linux CLI for agents
+
+An agent's sandbox mounts a Drive with the `slashfs` CLI for Linux. Each `v<version>` tag
+publishes static binaries for x86_64 and arm64 on GitHub Releases, built for 0G mainnet; a run
+of the `release` workflow by hand builds Galileo ones as workflow artifacts. A local build
+defaults to Galileo, and `--features mainnet` makes it default to mainnet. The CLI signs in only
+with an Agent token, which an Admin makes in the macOS app, and has three commands:
+
+```sh
+export SLASHFS_AGENT_TOKEN=sfagent1_...
+slashfs mount Drive /work/drive    # serves it in the foreground; a read-only Agent's is read-only
+slashfs status                     # from another shell
+slashfs unmount                    # waits until everything saved is Committed
+```
+
+It needs `/dev/fuse` and CA certificates (the `ca-certificates` package). As a user other than
+root it also needs `fusermount3`, from the `fuse3` package. Plain Docker needs `--device
+/dev/fuse --cap-add SYS_ADMIN`, and on a host with AppArmor, such as Ubuntu, also `--security-opt
+apparmor=unconfined`. Without them, `slashfs mount` says what is missing.
 
 Coordinator (from `coordinator/`):
 
