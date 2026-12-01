@@ -69,7 +69,7 @@ file sharing, read-only Members, people on Linux, Windows, MCP, billing and quot
 | Master Key | Synced by iCloud Keychain; shown as a Recovery Key in Settings | [ADR-0019](docs/adr/0019-master-key-synced-by-icloud-keychain-and-recovery-key-shown-in-the-app.md) |
 | Mount folders | `~/slashfs/<account>/workspaces/<Workspace ID>/<Drive ID>`; the personal Drive keeps a name two Drives share | [ADR-0021](docs/adr/0021-drives-mount-under-account-workspace-and-drive-id.md) |
 | Client | A SwiftUI menu bar app running the Rust Client in-process through UniFFI; a Linux CLI for Agents; the macOS CLI is internal | [ADR-0013](docs/adr/0013-macos-app-runs-the-client-in-process.md) |
-| Networks | Development on Galileo testnet; alpha on 0G mainnet | — |
+| Networks | Development on 0G testnet; alpha on 0G mainnet | — |
 
 ## 3. Architecture
 
@@ -610,7 +610,7 @@ with a Developer ID and notarized. It runs the Client, NFS server included, in i
 process, through `slashfs-ffi` (§4.1). While anything is Pending, it also shows a Dock icon,
 so that it can stop a logout, restart or shutdown (§5.7).
 
-- **Builds and networks.** The network is fixed per build: Debug talks to Galileo as
+- **Builds and networks.** The network is fixed per build: Debug talks to testnet as
   `com.slashfs.app.dev`, Release to mainnet as `com.slashfs.app`. The UI has no network
   setting. The two builds install side by side and share no Keychain items or login items.
 - **Secrets.** The session, the Master Key and the device ID live in the data protection
@@ -772,7 +772,7 @@ Checked against 0G source and mainnet in November 2026:
 
 ## 9. Phase 0 spikes and go/no-go targets
 
-Measured on Galileo and on mainnet, over a 100 Mbps link:
+Measured on testnet and on mainnet, over a 100 Mbps link:
 
 | Spike | Target |
 | :-- | :-- |

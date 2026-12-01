@@ -2,7 +2,7 @@
 
 A SwiftUI menu bar app that runs the slashfs Client in its own process (ADR-0013). It links
 `slashfs-ffi`, the UniFFI wrapper of `slashfs-client`, as a static library. Debug builds work
-on Galileo as `com.slashfs.app.dev`, Release builds on mainnet as `com.slashfs.app`.
+on testnet as `com.slashfs.app.dev`, Release builds on mainnet as `com.slashfs.app`.
 
 The app keeps its sign-in session in the data protection keychain, under its own access
 group and services named after its bundle ID. The CLI keeps its session in the legacy

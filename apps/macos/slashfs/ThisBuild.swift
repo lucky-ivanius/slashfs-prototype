@@ -26,7 +26,7 @@ extension MenuModel {
 enum ThisBuild {
     static var network: Network {
         #if DEBUG
-            .galileo
+            .testnet
         #else
             .mainnet
         #endif

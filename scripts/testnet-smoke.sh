@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Seeds a Drive on 0G Galileo through the dev Coordinator, reads every file back, then seeds again.
-# Run `slashfs login` first, then `scripts/galileo-smoke.sh` from anywhere. Each run commits about
-# 2.5 MiB. SLASHFS_SMOKE_DRIVE picks the Drive, `galileo-smoke` by default
+# Seeds a Drive on testnet through the dev Coordinator, reads every file back, then seeds again.
+# Run `slashfs login` first, then `scripts/testnet-smoke.sh` from anywhere. Each run commits about
+# 2.5 MiB. SLASHFS_SMOKE_DRIVE picks the Drive, `testnet-smoke` by default
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 cargo build --quiet --release --locked -p slashfs-cli
 slashfs="$PWD/target/release/slashfs"
-name="${SLASHFS_SMOKE_DRIVE:-galileo-smoke}"
+name="${SLASHFS_SMOKE_DRIVE:-testnet-smoke}"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -31,10 +31,10 @@ check_every_file() {
   for path in "${files[@]}"; do
     "$slashfs" cat "$name" "$path" >"$work/out"
     if ! cmp -s "$work/out" "$drive/$path"; then
-      echo "galileo-smoke: $path read back different bytes from the ones seeded" >&2
+      echo "testnet-smoke: $path read back different bytes from the ones seeded" >&2
       exit 1
     fi
-    echo "galileo-smoke: $path reads back byte-identical" >&2
+    echo "testnet-smoke: $path reads back byte-identical" >&2
   done
 }
 
@@ -45,4 +45,4 @@ printf 'changed by the second seed\n' >"$drive/tiny.txt"
 "$slashfs" seed "$name" "$drive"
 check_every_file
 
-echo "galileo-smoke: passed" >&2
+echo "testnet-smoke: passed" >&2

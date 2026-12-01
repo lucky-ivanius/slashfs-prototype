@@ -8,8 +8,8 @@ on:
       network:
         description: The network the binaries default to
         type: choice
-        options: [galileo, mainnet]
-        default: galileo
+        options: [testnet, mainnet]
+        default: testnet
 
 permissions:
   contents: read

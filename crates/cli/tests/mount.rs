@@ -31,6 +31,26 @@ fn mount_refuses_a_drive_name_that_cannot_be_a_folder() {
 }
 
 #[test]
+fn mount_takes_testnet_or_mainnet_as_the_network() {
+    for network in ["testnet", "mainnet"] {
+        let output = slashfs(&["mount", "--network", network, "../escape"]);
+
+        assert!(
+            stderr(&output).contains("can't be a Drive name"),
+            "{network}: {}",
+            stderr(&output)
+        );
+    }
+
+    let output = slashfs(&["mount", "--network", "galileo", "Drive"]);
+
+    assert!(!output.status.success());
+    let stderr = stderr(&output);
+    assert!(stderr.contains("invalid value 'galileo'"), "{stderr}");
+    assert!(stderr.contains("testnet"), "{stderr}");
+}
+
+#[test]
 #[cfg(target_os = "macos")]
 fn mount_without_signing_in_says_to_log_in() {
     let mountpoint = tempfile::tempdir().unwrap();
