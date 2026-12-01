@@ -59,6 +59,10 @@ impl Net {
     fn go_down(&self) {
         self.down.store(true, Ordering::SeqCst);
     }
+
+    fn come_up(&self) {
+        self.down.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Storage for Net {
@@ -189,6 +193,19 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Holds the Commit back until the unmount reports it is waiting for it. Otherwise the Commit
+/// can land before the unmount first looks, and the unmount then reports neither `Committing`
+/// nor `AllCommitted`
+fn commit_once_the_unmount_waits(world: &World, events: &Events) {
+    eventually("the unmount waits for the Commit", || {
+        events
+            .all()
+            .iter()
+            .any(|event| matches!(event, MountEvent::Committing { .. }))
+    });
+    world.net.come_up();
+}
+
 fn serving(handle: &MountHandle) {
     let control = handle.control();
     eventually("the Drive is mounted", || {
@@ -207,7 +224,9 @@ fn a_drive_mounts_and_unmounting_waits_until_what_was_saved_is_committed() {
         .unwrap();
     assert_eq!(handle.status().pending_bytes, 5);
 
+    world.net.go_down();
     handle.control().unmount(false).unwrap();
+    commit_once_the_unmount_waits(&world, &events);
     handle.wait().unwrap();
 
     assert!(world.head().is_some(), "the save was Committed");
@@ -686,7 +705,9 @@ fn ejecting_the_drive_in_finder_unmounts_it_like_any_unmount() {
         .save(&mac.mountpoint(), "a.txt", b"hello")
         .unwrap();
 
+    world.net.go_down();
     mac.mounts.eject(&mac.mountpoint());
+    commit_once_the_unmount_waits(&world, &events);
     handle.wait().unwrap();
 
     assert!(world.head().is_some());
