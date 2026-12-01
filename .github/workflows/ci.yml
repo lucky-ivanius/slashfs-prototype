@@ -1,7 +1,5 @@
 name: ci
 
-# PRs only: every commit on main already passed as a PR, and macOS minutes bill at 20x a Linux minute.
-# Run by hand from the Actions tab when needed.
 on:
   pull_request:
   workflow_dispatch:
@@ -14,11 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Decides which jobs a change needs, on a cheap Linux runner. A manual run does all of them.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # paths-filter lists a PR's files through the API, which needs pull-requests: read.
     permissions:
       contents: read
       pull-requests: read
@@ -57,7 +53,6 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    # The client targets Apple Silicon only (SPEC §3); GitHub's macos-latest runners are arm64.
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -71,10 +66,6 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p slashfs-cli -- --version
 
-  # The Linux CLI for Agents (issue #85): the workspace's checks on Linux, where the FUSE
-  # adapter is built and the macOS-only code is not, then the real FUSE mounts, which are
-  # ignored by default. Hosted runners have /dev/fuse; fuse3 brings fusermount3, which
-  # mounts for a user other than root.
   rust-linux:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -83,7 +74,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The `git clone` real-mount test clones this repository.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -99,9 +89,6 @@ jobs:
           cargo test -p slashfs-client --test fuse_mount --locked -- --ignored --test-threads=1
       - run: cargo run --locked -p slashfs-cli -- --version
 
-  # The macOS app (ADR-0013): builds slashfs-ffi as an XCFramework with fresh Swift
-  # bindings, generates the Xcode project, builds the app unsigned, and runs the Swift tests.
-  # A broken binding fails to compile or link here.
   macos-app:
     needs: changes
     if: needs.changes.outputs.macos-app == 'true'
@@ -137,11 +124,9 @@ jobs:
           working-directory: coordinator
           node-version-file: .node-version
           cache: true
-      # worker-configuration.d.ts is committed; fail if wrangler.jsonc changed without it.
       - run: vp exec wrangler types --env-interface CloudflareBindings --check
       - run: vp check
       - run: vp test
-      # Build both Cloudflare environments so a broken Galileo or mainnet config fails here.
       - run: vp build
       - run: vp build
         env:

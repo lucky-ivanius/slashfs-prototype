@@ -5,7 +5,6 @@ import { call, createDrive, driveId, head, personalWorkspace, wrappedKey } from 
 import { FakeClerk } from "../test/clerk.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -23,13 +22,11 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user no other test has used, so each test starts with no Drives. */
 async function newUser(): Promise<string> {
   users += 1;
   return bearer(`user_drives${users}`);
 }
 
-/** The body that creates Drive `id` in the caller's personal Workspace, at generation 1. */
 async function newDrive(authorization: string, id: Hex, key: Hex = wrappedKey(1)) {
   return {
     workspaceId: await personalWorkspace(authorization),
@@ -40,7 +37,6 @@ async function newDrive(authorization: string, id: Hex, key: Hex = wrappedKey(1)
   };
 }
 
-/** Drive `id` as the Members of `workspaceId` see it. */
 function record(workspaceId: string, id: Hex, key: Hex = wrappedKey(1), at: unknown = null) {
   return {
     workspaceId,
@@ -156,7 +152,6 @@ describe("POST /v1/drives", () => {
   });
 });
 
-/** Moves a Head. Nothing else is needed first: several writers may Commit (ADR-0014). */
 function moveHead(authorization: string, id: Hex, body: object): Promise<Response> {
   return call("PUT", `/v1/drives/${id}/head`, { authorization, body });
 }
@@ -184,7 +179,6 @@ describe("PUT /v1/drives/:driveId/head", () => {
     await moveHead(alice, driveId(11), { expected: null, head: head(50) });
     await moveHead(alice, driveId(11), { expected: head(50), head: head(51) });
 
-    // A writer that started from Head 50 lost the race to the Commit that made Head 51.
     const stale = await moveHead(alice, driveId(11), { expected: head(50), head: head(52) });
 
     expect(stale.status).toBe(409);
@@ -234,7 +228,6 @@ describe("PUT /v1/drives/:driveId/head", () => {
 
   it("lets two writers Commit to one Drive, and the one whose swap loses sees the new Head", async () => {
     const userId = `user_drives${(users += 1)}`;
-    // Two Macs signed in to one account, each with its own sign-in token.
     const mac1 = await bearer(userId);
     const mac2 = await bearer(userId);
     await createDrive(mac1, driveId(15));
@@ -246,7 +239,6 @@ describe("PUT /v1/drives/:driveId/head", () => {
     expect(first.status).toBe(200);
     expect(second.status).toBe(409);
     expect(await second.json()).toMatchObject({ error: "head_moved", head: head(91) });
-    // The loser merges onto Head 91 and tries again.
     const merged = await moveHead(mac2, driveId(15), { expected: head(91), head: head(93) });
     expect(merged.status).toBe(200);
     const drive = await call("GET", `/v1/drives/${driveId(15)}`, { authorization: mac1 });
@@ -271,7 +263,6 @@ describe("a Drive in another user's Workspace", () => {
     expect(read.status).toBe(404);
     expect(moved.status).toBe(404);
     const refusal = await read.json();
-    // Word for word what a Drive that doesn't exist gets, but for its ID.
     const absent = (await missing.json()) as { message: string };
     expect(refusal).toEqual({
       error: "drive_not_found",

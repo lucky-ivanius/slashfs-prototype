@@ -1,38 +1,23 @@
-//! Mounting and unmounting a served Drive with the macOS tools (ADR-0001, SPEC §6).
-//!
-//! The server exports the Drive as `/slashfs-<id>`, so its mounts are easy to tell apart
-//! from other NFS mounts: their source is `localhost:/slashfs-<id>`. Mounts are found with
-//! `getfsstat(MNT_NOWAIT)`, which reads the kernel's mount table without touching the
-//! mounted Drive. Touching it could block on a dead server (the mount is `hard`) or set
-//! off macOS's network-volume prompt.
-
 use std::ffi::CStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-/// Every export name the server uses starts with this.
 pub const EXPORT_PREFIX: &str = "slashfs-";
 
-/// The `mount_nfs` program.
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
-/// The `umount` program.
 const UMOUNT: &str = "/sbin/umount";
 
-/// The export name for a Drive, from a short, non-secret form of its ID.
 #[must_use]
 pub fn export_name(drive_tag: &str) -> String {
     format!("{EXPORT_PREFIX}{drive_tag}")
 }
 
-/// What `mount_nfs` is given as the thing to mount.
 #[must_use]
 pub fn source(export_name: &str) -> String {
     format!("localhost:/{export_name}")
 }
 
-/// The Drive tag a mount's source was made from with [`export_name`] and [`source`], or
-/// `None` if it is not a slashfs mount.
 #[must_use]
 pub fn drive_tag_of(source_name: &str) -> Option<&str> {
     source_name
@@ -41,15 +26,6 @@ pub fn drive_tag_of(source_name: &str) -> Option<&str> {
         .filter(|tag| !tag.is_empty())
 }
 
-/// The `mount_nfs -o` options for a server on `port`: SPEC §6's.
-///
-/// `rsize` is 1 MiB to match the advertised FSINFO read size. `wsize` stays at 256 KiB,
-/// since larger writes stall the macOS client when replies are delayed (ADR-0001).
-/// `locallocks` because `nfsserve` has no lock manager, and `hard` so a slow reply is
-/// waited for rather than failed by the client. `actimeo=1` keeps the client's attribute
-/// cache to a second: by default it trusts what it cached for up to a minute, which would
-/// hide a file another writer changed long after Live Sync showed it (SPEC §5.6). Every
-/// `GETATTR` is answered from RAM, so asking more often costs little.
 #[must_use]
 pub fn mount_options(port: u16) -> String {
     format!(
@@ -58,14 +34,7 @@ pub fn mount_options(port: u16) -> String {
     )
 }
 
-/// Mounts `source`, served on `port` of localhost, at `mountpoint`.
-///
-/// The server must already be accepting connections: `mount_nfs` talks to it before it
-/// returns.
-///
-/// # Errors
-///
-/// Returns an error carrying `mount_nfs`'s message if the mount fails.
+/// Mounts `source` at `mountpoint`. The server on `port` must already accept connections
 pub async fn mount(source: &str, port: u16, mountpoint: &Path) -> io::Result<()> {
     let output = tokio::process::Command::new(MOUNT_NFS)
         .arg("-o")
@@ -77,12 +46,8 @@ pub async fn mount(source: &str, port: u16, mountpoint: &Path) -> io::Result<()>
     check("mount_nfs", &output)
 }
 
-/// Unmounts whatever is mounted at `mountpoint`. With `force`, open files on it start
-/// failing with `EIO` instead of the unmount failing with "Resource busy".
-///
-/// # Errors
-///
-/// Returns an error carrying `umount`'s message if the unmount fails.
+/// With `force`, open files on the mount start failing with `EIO` instead of the unmount
+/// failing as busy
 pub fn unmount(mountpoint: &Path, force: bool) -> io::Result<()> {
     let mut cmd = std::process::Command::new(UMOUNT);
     if force {
@@ -104,23 +69,18 @@ fn check(program: &str, output: &Output) -> io::Result<()> {
     )))
 }
 
-/// A mounted Drive, as the kernel's mount table lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mounted {
-    /// What was mounted, `localhost:/slashfs-<id>`.
     pub source: String,
-    /// Where it is mounted.
     pub mountpoint: PathBuf,
 }
 
-/// Every mount on the system, with its file system type.
 fn mount_table() -> io::Result<Vec<(String, Mounted)>> {
     // SAFETY: a null buffer asks only for the number of mounts.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count < 0 {
         return Err(io::Error::last_os_error());
     }
-    // Leave room for mounts that appear between the two calls.
     let capacity = count as usize + 8;
     // SAFETY: `statfs` is plain old data, so all-zero is a valid value.
     let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
@@ -153,11 +113,8 @@ fn c_str(field: &[libc::c_char]) -> String {
         .unwrap_or_default()
 }
 
-/// Every mounted slashfs Drive.
-///
-/// # Errors
-///
-/// Returns an error if the mount table cannot be read.
+/// Every mounted slashfs Drive, read from the kernel's mount table without touching the
+/// Drives, so a dead server can't block it
 pub fn slashfs_mounts() -> io::Result<Vec<Mounted>> {
     let prefix = source(EXPORT_PREFIX);
     Ok(mount_table()?
@@ -167,12 +124,7 @@ pub fn slashfs_mounts() -> io::Result<Vec<Mounted>> {
         .collect())
 }
 
-/// Whatever is mounted at `mountpoint`, of any file system type, compared as given (so
-/// pass the canonical path).
-///
-/// # Errors
-///
-/// Returns an error if the mount table cannot be read.
+/// Whatever is mounted at `mountpoint`, compared as given, so pass the canonical path
 pub fn mounted_at(mountpoint: &Path) -> io::Result<Option<Mounted>> {
     Ok(mount_table()?
         .into_iter()

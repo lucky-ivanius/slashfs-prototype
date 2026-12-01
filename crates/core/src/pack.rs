@@ -1,73 +1,52 @@
-//! Packs: the 0G files that carry a Commit's encrypted Chunks and Manifest nodes
-//! (ADR-0004, SPEC §5.2).
-//!
-//! A Pack is one contiguous byte buffer. Sealed Chunks and Manifest nodes are appended
-//! to it, and each item is located later by its `(tx_seq, offset, length)` (SPEC §5.3).
-//! A Pack is capped at 64 MiB and padded to a 0G boundary so submissions waste as little
-//! of 0G's 12.5% padding as possible (SPEC §5.2, §7).
-//!
-//! A Commit that needs more than one Pack uses a [`PackSet`], which rolls over to a new
-//! Pack when the next item would not fit; the whole set is submitted in one `batchSubmit`
-//! (ADR-0004).
-
 use crate::storage::{SECTOR_SIZE, SECTORS_PER_SEGMENT};
 
-/// The default Pack size cap: 64 MiB (SPEC §6).
 pub const PACK_CAP: u64 = 64 * 1024 * 1024;
 
-/// A finished Pack: the bytes that go to 0G as one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pack {
     bytes: Vec<u8>,
 }
 
 impl Pack {
-    /// The Pack's bytes, ready to upload.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// The Pack's size in bytes, after padding.
     #[must_use]
     pub fn len(&self) -> u64 {
         self.bytes.len() as u64
     }
 
-    /// Whether the Pack holds no bytes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 }
 
-/// Builds one Pack by appending sealed items.
 #[derive(Debug, Default)]
 pub struct PackBuilder {
     bytes: Vec<u8>,
 }
 
 impl PackBuilder {
-    /// Starts an empty Pack.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The number of bytes appended so far (before final padding).
     #[must_use]
     pub fn content_len(&self) -> u64 {
         self.bytes.len() as u64
     }
 
-    /// Appends `item` and returns its `(offset, length)` within the Pack (SPEC §5.3).
     pub fn append(&mut self, item: &[u8]) -> (u64, u64) {
         let offset = self.bytes.len() as u64;
         self.bytes.extend_from_slice(item);
         (offset, item.len() as u64)
     }
 
-    /// Finishes the Pack, padding it to a 0G segment boundary (SPEC §5.2, §7).
+    /// Finishes the Pack, padding it to a 0G segment boundary
     #[must_use]
     pub fn finish(mut self) -> Pack {
         pad_to_boundary(&mut self.bytes);
@@ -75,25 +54,15 @@ impl PackBuilder {
     }
 }
 
-/// An item's address within a Commit's Pack set: which Pack and where inside it
-/// (SPEC §5.3). The Pack index is resolved to a 0G transaction sequence number once the
-/// set is committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackSlot {
-    /// Index of the Pack within the set (0-based).
     pub pack_index: usize,
-    /// Byte offset within that Pack.
     pub offset: u64,
-    /// Length in bytes.
     pub length: u64,
 }
 
-/// Collects a Commit's sealed items into one or more Packs, each capped at 64 MiB.
-///
-/// Items are appended with [`PackSet::append`], which returns the [`PackSlot`] that
-/// locates the item. When the current Pack cannot fit the next item, the set rolls over
-/// to a new Pack. An item larger than the cap gets its own Pack (it still fits in one 0G
-/// file; the cap is a default, not a hard limit, SPEC §6).
+/// Collects a Commit's sealed items into Packs, starting a new one when the next item would pass
+/// the cap. An item larger than the cap gets a Pack of its own
 #[derive(Debug)]
 pub struct PackSet {
     finished: Vec<Pack>,
@@ -108,13 +77,11 @@ impl Default for PackSet {
 }
 
 impl PackSet {
-    /// Starts a Pack set with the default 64 MiB cap.
     #[must_use]
     pub fn new() -> Self {
         Self::with_cap(PACK_CAP)
     }
 
-    /// Starts a Pack set with a custom cap (used by tests to force multi-Pack layouts).
     #[must_use]
     pub fn with_cap(cap: u64) -> Self {
         Self {
@@ -124,11 +91,7 @@ impl PackSet {
         }
     }
 
-    /// Returns the index of the Pack that an item of `item_len` bytes would land in if it
-    /// were appended next.
-    ///
-    /// The engine uses this to fill in a Manifest node's Pack-relative references before
-    /// it seals and appends the node (SPEC §5.3).
+    /// The index of the Pack an item of `item_len` bytes would land in if appended next
     #[must_use]
     pub fn next_pack_index(&self, item_len: u64) -> usize {
         if self.rolls_over(item_len) {
@@ -138,12 +101,10 @@ impl PackSet {
         }
     }
 
-    /// Whether appending `item_len` bytes would push a non-empty Pack over the cap.
     fn rolls_over(&self, item_len: u64) -> bool {
         self.current.content_len() > 0 && self.current.content_len() + item_len > self.cap
     }
 
-    /// Appends a sealed item and returns the slot that locates it.
     pub fn append(&mut self, item: &[u8]) -> PackSlot {
         let item_len = item.len() as u64;
         if self.rolls_over(item_len) {
@@ -159,7 +120,6 @@ impl PackSet {
         }
     }
 
-    /// Finishes the set into the Packs to submit, in index order.
     #[must_use]
     pub fn finish(mut self) -> Vec<Pack> {
         if self.current.content_len() > 0 || self.finished.is_empty() {
@@ -169,11 +129,7 @@ impl PackSet {
     }
 }
 
-/// Pads `bytes` up to the next 0G padding boundary (SPEC §5.2, §7).
-///
-/// 0G pads a submission to a multiple of `nextPow2 / 16` sectors. We mirror that so the
-/// Pack we build is already aligned and 0G adds no surprise padding. Below one segment we
-/// align to a whole 256 KiB segment; above it we align to `nextPow2(sectors) / 16`.
+/// Pads to the boundary 0G pads a submission to, so 0G adds no padding of its own
 fn pad_to_boundary(bytes: &mut Vec<u8>) {
     if bytes.is_empty() {
         return;
@@ -189,7 +145,6 @@ fn pad_to_boundary(bytes: &mut Vec<u8>) {
     bytes.resize(target, 0);
 }
 
-/// The smallest power of two greater than or equal to `n` (for `n >= 1`).
 fn next_pow2(n: u64) -> u64 {
     if n <= 1 {
         return 1;
@@ -219,7 +174,6 @@ mod tests {
             SEGMENT_SIZE,
             "small Pack rounds up to one segment"
         );
-        // The appended bytes survive; the tail is zero padding.
         assert_eq!(&pack.bytes()[..1000], &[1u8; 1000]);
         assert!(pack.bytes()[1000..].iter().all(|&b| b == 0));
     }
@@ -248,7 +202,7 @@ mod tests {
         let cap = SEGMENT_SIZE * 2;
         let mut set = PackSet::with_cap(cap);
         let a = set.append(&vec![1u8; (cap - 100) as usize]);
-        let b = set.append(&[2u8; 200]); // would exceed the cap -> new Pack
+        let b = set.append(&[2u8; 200]);
         assert_eq!(a.pack_index, 0);
         assert_eq!(b.pack_index, 1);
         assert_eq!(b.offset, 0, "second item starts a fresh Pack");

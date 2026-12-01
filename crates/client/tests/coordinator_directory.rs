@@ -1,6 +1,3 @@
-//! The user's Drives through a `mockito` Coordinator, signed in with a session from the
-//! in-memory secret store and refreshed by a `mockito` Clerk.
-
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +24,6 @@ fn services(coordinator: &mockito::Server, clerk: &mockito::Server) -> Services 
     }
 }
 
-/// A secret store signed in to `app` with an access token that expires in `expires_in`
-/// seconds.
 fn signed_in(app: &ClerkApp, access_token: &str, expires_in: u64) -> Arc<MemorySecrets> {
     let secrets = Arc::new(MemorySecrets::default());
     let session = Session {
@@ -72,7 +67,6 @@ fn init_through_the_coordinator_signs_every_call_with_the_stored_session() {
             .into_bytes()
         })
         .create();
-    // The Coordinator answers with the Drive it made, as it was sent.
     let created = signed("POST", "/v1/drives")
         .match_body(mockito::Matcher::PartialJson(
             serde_json::json!({ "workspaceId": "user_alice", "generation": 1 }),

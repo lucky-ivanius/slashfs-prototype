@@ -1,25 +1,3 @@
-//! Agents (SPEC §5.6, ADR-0018): programs an Admin sets up to use some of a Workspace's
-//! Drives from a sandbox, each Drive read-only or read-write, with credentials of their own.
-//!
-//! On the Admin's Mac:
-//!
-//! - [`create`] makes the Agent's X25519 key pair, seals each chosen Drive's Drive Key to it
-//!   with HPKE, and asks the Coordinator for the Agent, which makes its Clerk API key. It
-//!   returns the [`AgentToken`]: the API key and the Agent's secret key, which the app
-//!   shows once and keeps nowhere.
-//! - [`list`] gives the Admin's Agents, with their Drives, access and last connection.
-//! - [`remove`] removes an Agent. Its API key is revoked at once, so its token stops
-//!   working on its next call.
-//!
-//! In the Agent's sandbox, the token comes from [`AGENT_TOKEN_ENV`] and stays in RAM.
-//! [`AgentConnection`] calls the Coordinator with its API key, [`drives`] opens the Drives
-//! the Agent was made for with its secret key, and [`open`] picks one by name, ready to
-//! mount. A read-only Agent's Drive is a [`NamedDrive`] with [`DriveAccess::ReadOnly`],
-//! which mounts read-only.
-//!
-//! The failures a front end words itself come as an [`AgentError`] inside the
-//! [`anyhow::Error`].
-
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -39,23 +17,16 @@ use crate::keys::MasterKeys;
 use crate::network::Services;
 use crate::workspaces::WorkspaceError;
 
-/// The environment variable a sandbox gives the CLI its Agent token in.
 pub const AGENT_TOKEN_ENV: &str = "SLASHFS_AGENT_TOKEN";
 
-/// What every Agent token starts with: its format's version.
 const TOKEN_PREFIX: &str = "sfagent1_";
 
-/// What an Agent's account ID starts with, before its Agent ID in hex. Clerk user IDs start
-/// with `user_`, so the two never clash.
 const AGENT_ACCOUNT_PREFIX: &str = "agent_";
 
-/// The longest Agent name, in characters.
 const MAX_NAME_CHARS: usize = 64;
 
-/// An Agent's credentials: the Clerk API key it calls the Coordinator with, and the X25519
-/// secret key its Drive Keys are sealed to. As text it is `sfagent1_` and the two, in
-/// URL-safe base64. Neither `Debug` nor anything else prints it except
-/// [`expose`](Self::expose).
+/// An Agent's credentials: its Clerk API key and the secret key its Drive Keys are sealed to.
+/// Nothing prints it but [`expose`](Self::expose)
 #[derive(Clone)]
 pub struct AgentToken {
     api_key: String,
@@ -76,11 +47,6 @@ impl AgentToken {
         }
     }
 
-    /// Reads a token, ignoring spaces and line breaks around it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgentError::TokenInvalid`] if the text is not an Agent token.
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.trim();
         let bytes = text
@@ -96,12 +62,6 @@ impl AgentToken {
         Ok(Self::new(api_key, AgentSecretKey::from_bytes(secret)))
     }
 
-    /// The token in [`AGENT_TOKEN_ENV`], if it is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgentError::TokenInvalid`] if it is set to something that is not an Agent
-    /// token.
     pub fn from_env() -> Result<Option<Self>> {
         match std::env::var(AGENT_TOKEN_ENV) {
             Ok(text) => Self::parse(&text)
@@ -111,8 +71,6 @@ impl AgentToken {
         }
     }
 
-    /// The token as text, to show the Admin once, or for a sandbox to set as
-    /// [`AGENT_TOKEN_ENV`].
     #[must_use]
     pub fn expose(&self) -> String {
         let mut bytes = Vec::with_capacity(32 + self.api_key.len());
@@ -121,57 +79,35 @@ impl AgentToken {
         format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    /// The Clerk API key the Agent calls the Coordinator with.
     #[must_use]
     pub fn api_key(&self) -> &str {
         &self.api_key
     }
 
-    /// The Agent's public key, which its Drive Keys are sealed to.
     #[must_use]
     pub fn public_key(&self) -> [u8; 32] {
         self.secret_key.public_key()
     }
 }
 
-/// Why something about an Agent failed, for a front end to tell apart. The CLI shows its
-/// message as it is.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentError {
-    /// The name can't be an Agent's name.
     #[error("{name:?} can't be an Agent name: {problem}")]
-    InvalidName {
-        /// The name the Admin gave.
-        name: String,
-        /// What is wrong with it.
-        problem: NameProblem,
-    },
-    /// No Drive was chosen.
+    InvalidName { name: String, problem: NameProblem },
     #[error("an Agent needs at least one Drive")]
     NoDrives,
-    /// A chosen Drive is not one of the Admin's Drives that this Mac opens.
     #[error("one of the chosen Drives is not one of your Drives on this Mac")]
     NotYourDrive,
-    /// The chosen Drives are in more than one Workspace; an Agent belongs to one.
     #[error("an Agent's Drives must all be in one Workspace")]
     SeveralWorkspaces,
-    /// The text is not an Agent token.
     #[error("that is not a slashfs Agent token")]
     TokenInvalid,
-    /// The Coordinator refused the token, as it does once the Agent is removed.
     #[error("the Coordinator refused the Agent token; the Agent may have been removed")]
     TokenRefused,
-    /// The token does not open one of its Drives' keys.
     #[error("the Agent token does not open the key of one of its Drives")]
     KeyDoesNotOpen,
-    /// The Agent has no Drive with this name.
     #[error("this Agent has no Drive named {name:?}; its Drives are {}", quoted(.drives))]
-    NoSuchDrive {
-        /// The name asked for.
-        name: String,
-        /// The names of the Agent's Drives.
-        drives: Vec<String>,
-    },
+    NoSuchDrive { name: String, drives: Vec<String> },
 }
 
 fn quoted(names: &[String]) -> String {
@@ -185,31 +121,20 @@ fn quoted(names: &[String]) -> String {
         .join(", ")
 }
 
-/// One Drive an Agent uses, as its Admin sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDrive {
-    /// The Drive ID.
     pub drive_id: [u8; 32],
-    /// The Drive's name, if this Mac opens the Drive.
     pub name: Option<String>,
-    /// What the Agent may do with it.
     pub access: DriveAccess,
 }
 
-/// An Agent, as its Admin sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Agent {
-    /// The Agent's ID.
     pub id: [u8; 16],
-    /// The Workspace it belongs to.
     pub workspace_id: String,
-    /// What the Admin called it.
     pub name: String,
-    /// Its Drives, in the order it was given them.
     pub drives: Vec<AgentDrive>,
-    /// When it was made.
     pub created_at: SystemTime,
-    /// When it last called the Coordinator, to the minute, or `None` if it never has.
     pub last_connected_at: Option<SystemTime>,
 }
 
@@ -240,21 +165,13 @@ impl Agent {
     }
 }
 
-/// A new Agent, and its token, which exists only here: show it to the Admin once.
+/// A new Agent and its token, which is kept nowhere: show it to the Admin once
 #[derive(Debug, Clone)]
 pub struct CreatedAgent {
-    /// The Agent.
     pub agent: Agent,
-    /// Its token.
     pub token: AgentToken,
 }
 
-/// Checks a name can be an Agent's name: 1 to 64 characters, with no control characters and
-/// no space at either end.
-///
-/// # Errors
-///
-/// Returns an [`AgentError::InvalidName`] saying what is wrong with the name.
 pub fn check_name(name: &str) -> Result<()> {
     let problem = if name.is_empty() {
         Some(NameProblem::Empty)
@@ -277,17 +194,8 @@ pub fn check_name(name: &str) -> Result<()> {
     }
 }
 
-/// Makes an Agent called `name` that uses each of `choices`, a Drive ID and its access. The
-/// Drives must be of one Workspace the account is an Admin of, and this Mac must open them.
-/// An Agent of a shared Workspace signs in with a Clerk API key whose subject is the
-/// Workspace's Organization.
-///
-/// # Errors
-///
-/// Returns an [`AgentError`] for a bad name, no Drives, a Drive this Mac doesn't open or
-/// Drives in several Workspaces, [`WorkspaceError::NotAdmin`] if the account is no Admin of
-/// their Workspace, or an error if the Coordinator or the secret store fails. Nothing is made
-/// then.
+/// Makes an Agent for `choices`, Drives this Mac opens in one Workspace the account is an
+/// Admin of. Nothing is made if a check fails
 pub fn create(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
@@ -357,15 +265,8 @@ pub fn create(
     })
 }
 
-/// The Agents of every Workspace the account is an Admin of, its personal one first, with
-/// the names of the Drives this Mac opens.
-///
-/// # Errors
-///
-/// Returns an error if the Coordinator or the secret store fails.
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Vec<Agent>> {
     let (user_id, mine) = drives::list_for_account(directory, keys)?;
-    // The personal Workspace's ID is the account's, and the account is its Admin.
     let shared = mine
         .workspaces
         .iter()
@@ -383,11 +284,7 @@ pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<Vec<Age
     Ok(agents)
 }
 
-/// Removes the Agent `agent_id` of `workspace_id`. Its API key is revoked at once.
-///
-/// # Errors
-///
-/// Returns an error if the Workspace has no such Agent or the Coordinator fails.
+/// Removes the Agent. Its API key is revoked at once, so its token stops working on its next call
 pub fn remove(
     directory: &dyn DriveDirectory,
     workspace_id: &str,
@@ -396,16 +293,11 @@ pub fn remove(
     directory.remove_agent(workspace_id, agent_id)
 }
 
-/// The Coordinator, as an Agent reaches it: the Drives it was made for, and their Heads.
 pub trait AgentDirectory: HeadDirectory {
-    /// The Agent's ID, and the Drives it was made for, with their sealed keys and Heads.
-    /// Fails with [`CoordinatorError::NotSignedIn`] once the Agent is removed.
     fn drives(&self) -> Result<AgentDriveListing>;
 }
 
-/// The Coordinator of one network, signed in with an Agent token's API key.
 pub struct AgentConnection {
-    // The client is async; the Drive calls are not. This runtime only runs its calls.
     runtime: tokio::runtime::Runtime,
     client: CoordinatorClient,
 }
@@ -419,11 +311,6 @@ impl std::fmt::Debug for AgentConnection {
 }
 
 impl AgentConnection {
-    /// Signs in to `services`' Coordinator with `token`'s API key.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the runtime can't start.
     pub fn connect(services: &Services, token: &AgentToken) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -481,13 +368,6 @@ impl HeadDirectory for AgentConnection {
     }
 }
 
-/// The Drives `token`'s Agent was made for, opened with its secret key.
-///
-/// # Errors
-///
-/// Returns [`AgentError::TokenRefused`] if the Coordinator refuses the token, as once the
-/// Agent is removed, [`AgentError::KeyDoesNotOpen`] if a Drive's key doesn't open with it,
-/// or an error if the Coordinator fails.
 pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<NamedDrive>> {
     let listing = directory.drives().map_err(refused)?;
     let opener = KeyOpener::agent(Arc::clone(&token.secret_key));
@@ -516,12 +396,6 @@ pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<
         .collect()
 }
 
-/// `token`'s Agent's Drive called `name`, ready to mount.
-///
-/// # Errors
-///
-/// Returns [`AgentError::NoSuchDrive`] if the Agent has no Drive of that name, or the errors
-/// of [`drives`].
 pub fn open(directory: &dyn AgentDirectory, token: &AgentToken, name: &str) -> Result<NamedDrive> {
     let mut all = drives(directory, token)?;
     match all.iter().position(|d| d.name == name) {
@@ -538,7 +412,6 @@ pub fn open(directory: &dyn AgentDirectory, token: &AgentToken, name: &str) -> R
     }
 }
 
-/// [`AgentError::TokenRefused`] for the Coordinator turning the token away.
 fn refused(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<CoordinatorError>() {
         Some(CoordinatorError::NotSignedIn(_)) => error.context(AgentError::TokenRefused),

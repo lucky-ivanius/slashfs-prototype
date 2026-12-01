@@ -2,8 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// loginwindow's Quit Apple Event carries one of six reasons, which map to three requests
-/// (SPEC §5.7).
 struct LogoutRequestTests {
     @Test(arguments: [
         ("logo", LogoutRequest.logOut), ("rlgo", .logOut),
@@ -20,8 +18,6 @@ struct LogoutRequestTests {
     }
 }
 
-/// While anything is Pending, the app stops a logout, restart or shutdown, and waits with
-/// no time limit until every Drive has uploaded what it had left (SPEC §5.7, §5.8).
 @MainActor
 struct MenuModelLogoutTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -34,7 +30,6 @@ struct MenuModelLogoutTests {
         client.have([Self.work, Self.photos])
     }
 
-    /// A signed-in model with both Drives mounted and nothing left to upload.
     func uploaded() async throws -> MenuModel {
         let model = MenuModel(
             client: client, toggles: toggles, progress: MemoryOnboarding(),
@@ -47,15 +42,12 @@ struct MenuModelLogoutTests {
         return model
     }
 
-    /// A signed-in model with Work uploading 12.4 MB and Photos all uploaded.
     func uploading() async throws -> MenuModel {
         let model = try await uploaded()
         client.report("work", .mounted, pendingBytes: 12_400_000, pending: true)
         try await waitUntil { model.showsBadge }
         return model
     }
-
-    // MARK: Nothing left to upload
 
     @Test func aLogoutWithNothingLeftToUploadGoesOnAndQuitsByTheDeadline() async throws {
         let model = try await uploaded()
@@ -69,9 +61,6 @@ struct MenuModelLogoutTests {
         #expect(model.uploadWaitWindowRequests == 0)
     }
 
-    // MARK: Stopping the request
-
-    /// What the wait shows for each request.
     nonisolated struct Words: Sendable, CustomTestStringConvertible {
         let request: LogoutRequest
         let title: String
@@ -160,12 +149,9 @@ struct MenuModelLogoutTests {
         #expect(client.unmountAlls == 1)
     }
 
-    // MARK: Going on anyway
-
     @Test func logOutAnywayGivesUpOnWhatIsLeftWithinMomentsEvenOffline() async throws {
         let model = try await uploading()
         client.holdUnmountingAll()
-        // Offline, the Client may be slow to finish unmounting.
         client.holdUnmountingAllAfterDiscarding()
         #expect(model.answer(.logOut) == .stop)
         try await waitUntil { client.isUnmountingAll }
@@ -179,8 +165,6 @@ struct MenuModelLogoutTests {
         #expect(model.uploadWait == nil)
         client.letUnmountingAllFinish()
     }
-
-    // MARK: SIGTERM
 
     @Test func aSIGTERMDuringAStoppedWaitGivesTheDrivesTheDeadlineAndKeepsTheWords() async throws {
         let model = try await uploading()
@@ -196,8 +180,6 @@ struct MenuModelLogoutTests {
         await quitting.value
         #expect(client.unmountAlls == 1)
     }
-
-    // MARK: Joining other waits
 
     @Test func aLogoutDuringAQuitWaitTakesOverTheWords() async throws {
         let model = try await uploading()
@@ -247,8 +229,6 @@ struct MenuModelLogoutTests {
         #expect(client.mounts.count == 2, "nothing mounts again after signing out")
     }
 
-    // MARK: The Dock icon
-
     @Test func theDockIconShowsWhileAnythingIsNotYetUploadedAndGoesOnceTheWaitEnds() async throws {
         let model = try await uploaded()
         #expect(!model.needsDockIcon)
@@ -266,7 +246,6 @@ struct MenuModelLogoutTests {
     }
 }
 
-/// The reason code a four-character string spells, as an Apple Event carries it.
 func fourCharCode(_ code: String) -> OSType {
     code.utf8.reduce(0) { $0 << 8 | OSType($1) }
 }

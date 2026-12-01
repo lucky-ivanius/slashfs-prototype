@@ -1,7 +1,3 @@
-//! Agents through `slashfs-client`'s public API (SPEC §5.6, ADR-0018): an Admin makes one
-//! for chosen Drives, the token mounts them in a sandbox, and removing the Agent cuts it off.
-//! It runs against the in-memory Coordinator, the fake mount adapter and an in-RAM 0G.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -19,7 +15,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 use slashfs_core::{CommitConfig, Head};
 
-/// Mount timings fast enough for tests. Commits start 20 ms after the last change.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -41,8 +36,6 @@ fn quick() -> Timings {
     }
 }
 
-/// One machine, a Mac or a sandbox: its mount table, its status sockets and a folder to
-/// mount in.
 struct Machine {
     env: Arc<MountEnv<Arc<FakeMounts>>>,
     mounts: Arc<FakeMounts>,
@@ -72,7 +65,6 @@ impl Machine {
         self.home.path().join("slashfs").join(name)
     }
 
-    /// Mounts `drive` through `directory`, a person's or an Agent's.
     fn mount(
         &self,
         storage: &Arc<FakeStorage>,
@@ -96,7 +88,6 @@ impl Machine {
     }
 }
 
-/// An Admin's account with Drives "Notes" and "Secret", on one Coordinator and one 0G.
 struct World {
     storage: Arc<FakeStorage>,
     directory: Arc<FakeDirectory>,
@@ -120,7 +111,6 @@ impl World {
         }
     }
 
-    /// Makes an Agent for `choices`, as "New Agent…" in the app does, and returns its token.
     fn make_agent(&self, choices: &[(&NamedDrive, DriveAccess)]) -> AgentToken {
         let choices: Vec<_> = choices.iter().map(|(d, a)| (d.drive.id, *a)).collect();
         agents::create(self.directory.as_ref(), &self.keys, "CI sandbox", &choices)
@@ -128,15 +118,12 @@ impl World {
             .token
     }
 
-    /// The Coordinator as the sandbox reaches it, with only the token's text, as
-    /// `SLASHFS_AGENT_TOKEN` gives it.
     fn sandbox(&self, token: &AgentToken) -> (AgentToken, Arc<dyn AgentDirectory>) {
         let token = AgentToken::parse(&token.expose()).unwrap();
         let directory = Arc::new(self.directory.as_agent(token.api_key()));
         (token, directory)
     }
 
-    /// The content of `name` in `drive` at its Head now, as the Admin's Mac reads it.
     fn read(&self, drive: &NamedDrive, name: &str) -> Vec<u8> {
         let head = self.head(drive).expect("the Drive has a Head");
         slashfs_core::cat(self.storage.as_ref(), &drive.drive, head, name).unwrap()
@@ -465,8 +452,6 @@ fn a_token_whose_key_was_sealed_to_someone_else_does_not_open_its_drives() {
     let world = World::new();
     let made = world.make_agent(&[(&world.notes, DriveAccess::ReadWrite)]);
     let other = world.make_agent(&[(&world.notes, DriveAccess::ReadWrite)]);
-    // The first Agent's API key with the second Agent's secret key: the token is
-    // `sfagent1_` and the secret key followed by the API key, in URL-safe base64.
     let body = |token: &AgentToken| {
         URL_SAFE_NO_PAD
             .decode(token.expose().trim_start_matches("sfagent1_"))

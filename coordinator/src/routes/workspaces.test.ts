@@ -12,7 +12,6 @@ import {
 import { FakeClerk } from "../test/clerk.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -30,14 +29,12 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user no other test has used, so each test starts with a fresh account. */
 async function newUser(): Promise<{ userId: string; authorization: string }> {
   users += 1;
   const userId = `user_workspaces${users}`;
   return { userId, authorization: await bearer(userId) };
 }
 
-/** A Drive ID only this file uses. */
 function id(n: number): ReturnType<typeof driveId> {
   return driveId(0x9000 + n);
 }
@@ -243,7 +240,6 @@ describe("Drives in a Workspace", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: "workspace_not_found" });
     expect(await json(call("GET", "/v1/drives", alice))).toMatchObject({ drives: [] });
-    // The ID is still free: nothing was made under it.
     await createDrive(alice.authorization, id(3));
   });
 

@@ -1,30 +1,15 @@
-//! Drive Keys sealed to an Agent (SPEC §5.1, ADR-0018).
-//!
-//! An Agent has an X25519 key pair of its own, which the Admin's Mac makes. The Mac seals
-//! each chosen Drive's Drive Key, with the Drive's name, to the Agent's public key with HPKE
-//! (RFC 9180) in base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305.
-//! The HPKE `info` names the Drive and its Drive Key Generation, so a sealed key opens only
-//! for the Drive and generation it was sealed for, and the Coordinator can't pass one
-//! Drive's key off as another's.
-//!
-//! A sealed key is HPKE's 32-byte encapsulated key followed by the ciphertext
-//! ([`super::hpke`]).
-
 use rand::RngCore;
 
 use super::hpke::{open, seal};
 use super::{DriveKey, UnwrappedDriveKey};
 use crate::error::{Error, Result};
 
-/// What every Agent's HPKE `info` starts with.
 const INFO_AGENT_DRIVE_KEY: &[u8] = b"slashfs/v1/agent-drive-key";
 
-/// An Agent's X25519 secret key, which opens the Drive Keys sealed to it. It lives in the
-/// Agent token and nowhere else. Its `Debug` output leaves the key out.
+/// An Agent's X25519 secret key. It lives only in the Agent token, and `Debug` leaves it out
 pub struct AgentSecretKey([u8; 32]);
 
 impl AgentSecretKey {
-    /// Generates a fresh random key, for a new Agent.
     #[must_use]
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
@@ -32,32 +17,22 @@ impl AgentSecretKey {
         Self(bytes)
     }
 
-    /// Builds the key from raw bytes, as the Agent token holds them.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// The raw key bytes, for the Agent token.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
 
-    /// The public half, which Drive Keys are sealed to and the Coordinator keeps.
     #[must_use]
     pub fn public_key(&self) -> [u8; 32] {
         let secret = x25519_dalek::StaticSecret::from(self.0);
         x25519_dalek::PublicKey::from(&secret).to_bytes()
     }
 
-    /// Opens what [`seal_drive_key`] sealed to this key's public half for `drive_id` at
-    /// `generation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Decrypt`] if `sealed` was sealed to another key, for another Drive
-    /// or generation, or has been changed.
     pub fn open_drive_key(
         &self,
         drive_id: &[u8; 32],
@@ -79,12 +54,8 @@ impl std::fmt::Debug for AgentSecretKey {
     }
 }
 
-/// Seals a Drive Key, and the Drive's name, to an Agent's public key, for `drive_id` at
-/// `generation`.
-///
-/// # Errors
-///
-/// Returns [`Error::Encrypt`] if `public_key` is not a usable X25519 key.
+/// Seals a Drive Key and the Drive's name to an Agent's public key with HPKE. It opens only for
+/// `drive_id` at `generation`
 pub fn seal_drive_key(
     public_key: &[u8; 32],
     drive_id: &[u8; 32],
@@ -99,7 +70,6 @@ pub fn seal_drive_key(
     seal(public_key, &info(drive_id, generation), &plain, &mut rng)
 }
 
-/// The HPKE `info` for one Drive at one generation.
 fn info(drive_id: &[u8; 32], generation: u32) -> Vec<u8> {
     let mut info = Vec::with_capacity(INFO_AGENT_DRIVE_KEY.len() + 32 + 4);
     info.extend_from_slice(INFO_AGENT_DRIVE_KEY);

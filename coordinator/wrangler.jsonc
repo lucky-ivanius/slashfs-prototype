@@ -1,28 +1,12 @@
-// Two Cloudflare environments, one per 0G network (SPEC §2):
-//   - top level: the dev Worker, on the Galileo testnet. `vp dev` and `deploy:dev` use it.
-//   - "production": the alpha Worker, on 0G mainnet. Only `deploy:production` selects it,
-//     through CLOUDFLARE_ENV at build time (the Vite plugin applies environments then).
-// `vars`, `durable_objects` and `secrets` do not inherit, so each environment lists all of
-// its own. Secrets never go here: see .dev.vars.example.
+// Top level is the Galileo dev Worker, `env.production` the mainnet one. `vars`,
+// `durable_objects` and `secrets` don't inherit, so each environment lists its own.
 //
-// Clerk (SPEC §4.2), one instance per environment. From the Clerk Dashboard:
-//   - CLERK_PUBLISHABLE_KEY: Configure > API keys. Public, so it lives here.
-//   - CLERK_SECRET_KEY: same page. A secret: see .dev.vars.example.
-//   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `slashfs` CLI app >
-//     Client ID. The CLI signs in through that app; the Coordinator refuses tokens from others.
-//   - API keys must be on (Configure > API keys): Agents sign in with keys the Coordinator
-//     makes through CLERK_SECRET_KEY (ADR-0018).
-//   - Organizations must be on (Configure > Organizations): shared Workspaces are Clerk
-//     Organizations (ADR-0016). "Allow user-created organizations" decides whether accounts
-//     may make one: on for the dev instance, off for the alpha (#14).
-//   - Members join by Clerk's Organization invitations (ADR-0022), which Clerk emails: keep
-//     its "Invitation" email template on (Customization > Emails).
-//   - A webhook endpoint (Configure > Webhooks) at `<Worker URL>/v1/webhooks/clerk`, sending
-//     `organizationMembership.deleted`, so a Member removed in Clerk loses access at once
-//     (ADR-0017), and `organizationMembership.created`, so a Member who accepts an invitation
-//     reaches the Workspace at once (ADR-0022). Its signing secret is
-//     CLERK_WEBHOOK_SIGNING_SECRET, a secret.
-// Production values are placeholders until the production Clerk instance exists.
+// Clerk setup, one instance per environment:
+//   - CLERK_OAUTH_CLIENT_ID: Configure > OAuth applications > the `slashfs` CLI app
+//   - Turn on API keys (Agents sign in with them) and Organizations (shared Workspaces)
+//   - Keep the "Invitation" email template on (Customization > Emails)
+//   - Webhook at `<Worker URL>/v1/webhooks/clerk` for `organizationMembership.created`
+//     and `organizationMembership.deleted`
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "slashfs-coordinator-dev",
@@ -36,39 +20,24 @@
     "ZG_CHAIN_ID": "16602",
     "ZG_EVM_RPC": "https://evmrpc-testnet.0g.ai",
     "ZG_INDEXER_RPC": "https://indexer-storage-testnet-turbo.0g.ai",
-    // The Flow contract the storage nodes follow (their `zgs_getStatus` networkIdentity).
     "ZG_FLOW_CONTRACT": "0x22e03a6a89b950f1c82ec5e74f8eca321a105296",
     "CLERK_PUBLISHABLE_KEY": "pk_test_dWx0aW1hdGUtbGFjZXdpbmctNzQ4NS5jbGVyay5hY2NvdW50cy5kZXYk",
     "CLERK_OAUTH_CLIENT_ID": "uUuvXGTAvTQrknxs",
   },
   "secrets": {
-    // SPONSOR_PRIVATE_KEY: the sponsor wallet that pays for every 0G transaction.
-    // CLERK_SECRET_KEY: lets the Coordinator fetch the Clerk instance's token-signing keys.
-    // CLERK_WEBHOOK_SIGNING_SECRET: checks the webhooks Clerk sends (`whsec_…`).
     "required": ["SPONSOR_PRIVATE_KEY", "CLERK_SECRET_KEY", "CLERK_WEBHOOK_SIGNING_SECRET"],
   },
   "durable_objects": {
     "bindings": [
-      // One instance: hands out sponsor-wallet nonces one transaction at a time.
       { "name": "SPONSOR_WALLET", "class_name": "SponsorWallet" },
-      // One instance per Clerk user: the bytes they have uploaded.
       { "name": "USER_USAGE", "class_name": "UserUsage" },
-      // One instance per Drive ID: its Workspace, wrapped Drive Key and Head.
       { "name": "DRIVE_STATE", "class_name": "DriveState" },
-      // One instance per Workspace ID: its wrapped Workspace Key, generation and Drive IDs.
       { "name": "WORKSPACE_STATE", "class_name": "WorkspaceState" },
-      // One instance per Clerk user: their account's public key.
       { "name": "ACCOUNT_STATE", "class_name": "AccountState" },
-      // One instance per Agent API key, named by its SHA-256: what Clerk said about it,
-      // kept for 5 minutes.
       { "name": "AGENT_KEY", "class_name": "AgentKey" },
-      // One instance per Clerk user: the shared Workspaces Clerk says they belong to, kept
-      // for 5 minutes.
       { "name": "MEMBERSHIP_CACHE", "class_name": "MembershipCache" },
     ],
   },
-  // The Durable Object classes, declared by state rather than as a list of migrations.
-  // Named environments inherit this block, and each keeps its own namespaces.
   "exports": {
     "SponsorWallet": { "type": "durable-object", "storage": "sqlite" },
     "UserUsage": { "type": "durable-object", "storage": "sqlite" },

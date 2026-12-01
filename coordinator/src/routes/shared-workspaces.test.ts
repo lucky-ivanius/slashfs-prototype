@@ -6,7 +6,6 @@ import { call, driveId, head, personalWorkspace, publicKey, wrappedKey } from ".
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 import { addMember } from "../test/workspaces.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -31,10 +30,6 @@ afterEach(() => {
 type Account = { userId: string; email: string; authorization: string };
 
 let users = 0;
-/**
- * A Clerk user no other test has used, signed up with an email address, and set up with a
- * public key unless `setUp` is false.
- */
 async function newAccount(options: { setUp?: boolean } = {}): Promise<Account> {
   users += 1;
   const userId = `user_shared${users}`;
@@ -51,12 +46,10 @@ async function newAccount(options: { setUp?: boolean } = {}): Promise<Account> {
   return { userId, email, authorization };
 }
 
-/** Stand-in bytes for a Workspace Key sealed to a Member with HPKE. The Coordinator can't open it. */
 function sealedKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(80)}`;
 }
 
-/** Makes a shared Workspace whose Admin is `admin`, sets it up, and returns its ID. */
 async function sharedWorkspace(admin: Account, name = "Acme"): Promise<string> {
   const made = await call("POST", "/v1/workspaces", { ...admin, body: { name } });
   expect(made.status).toBe(201);
@@ -70,7 +63,6 @@ async function sharedWorkspace(admin: Account, name = "Acme"): Promise<string> {
 }
 
 let drives = 0;
-/** Creates a Drive in `workspaceId`, as `account` does, and returns its ID. */
 async function newDrive(account: Account, workspaceId: string): Promise<Hex> {
   drives += 1;
   const id = driveId(0x5a00 + drives);
@@ -325,7 +317,6 @@ describe("while Clerk is down", () => {
     const shared = await newDrive(alice, workspaceId);
     await personalWorkspace(alice.authorization);
     const personal = await newDrive(alice, alice.userId);
-    // Clerk's kept answer runs out, and Clerk fails from now on.
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
     clerk.failWith = 500;
     const lookups = clerk.membershipLookups;

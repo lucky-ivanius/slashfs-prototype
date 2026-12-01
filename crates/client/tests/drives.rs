@@ -1,6 +1,3 @@
-//! Making, opening and recovering Drives by name, against the in-memory Coordinator and secret
-//! store.
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -16,17 +13,14 @@ use slashfs_core::crypto::{KeyBinding, MasterKey, WorkspaceKey};
 use slashfs_core::manifest::Location;
 use slashfs_core::storage::TxSeq;
 
-/// The Master Keys of a Mac that has none yet.
 fn new_mac() -> MasterKeys {
     Arc::new(MemorySecrets::default()).master_keys()
 }
 
-/// The Master Key `keys` keeps for the account [`FakeDirectory::default`] signs in as.
 fn stored(keys: &MasterKeys) -> Option<[u8; 32]> {
     keys.load(TEST_USER).unwrap().map(|key| key.to_bytes())
 }
 
-/// The Recovery Key of the Master Key `keys` keeps for [`TEST_USER`].
 fn recovery_key_of(keys: &MasterKeys) -> RecoveryKey {
     RecoveryKey::of(&keys.load(TEST_USER).unwrap().expect("a Master Key"))
 }
@@ -45,13 +39,11 @@ fn message(result: Result<impl std::fmt::Debug>) -> String {
     format!("{:#}", result.unwrap_err())
 }
 
-/// Where the personal Workspace of [`TEST_USER`] keeps its keys, at its first generation.
 const PERSONAL: KeyBinding<'static> = KeyBinding {
     workspace_id: TEST_USER,
     generation: 1,
 };
 
-/// The Workspace Key of `directory`'s personal Workspace, unwrapped with `master`.
 fn workspace_key(directory: &FakeDirectory, master: &MasterKey) -> WorkspaceKey {
     let workspaces = directory.workspaces();
     master
@@ -90,8 +82,6 @@ fn a_drive_key_the_coordinator_hands_out_for_another_drive_does_not_open() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
     let made = init(&directory, &keys, "Drive").unwrap();
     let real = directory.drives()[0].clone();
-    // The same wrapped key, passed off as another Drive's, and as a Drive of another
-    // Workspace.
     directory.plant(DriveRecord {
         drive_id: [9; 32],
         ..real.clone()
@@ -111,8 +101,6 @@ fn a_drive_key_the_coordinator_hands_out_for_another_drive_does_not_open() {
 
 #[test]
 fn a_mac_that_sets_up_an_account_another_mac_set_up_first_is_told_to_recover() {
-    // Two Macs set up a new account at once, each with a Master Key of its own. The other
-    // Mac's public key reached the Coordinator first.
     let directory = FakeDirectory::default();
     let other = MasterKey::generate().account_public_key();
     directory.set_account_key(&other).unwrap();
@@ -125,7 +113,6 @@ fn a_mac_that_sets_up_an_account_another_mac_set_up_first_is_told_to_recover() {
         matches!(error, DriveError::NeedsRecoveryKey { .. }),
         "{error:?}"
     );
-    // The Master Key it made opens nothing, so it isn't kept, or shown as a Recovery Key.
     assert_eq!(stored(&keys), None);
     assert_eq!(recovery::recovery_key(&directory, &keys).unwrap(), None);
     assert_eq!(directory.account_key(), Some(other));
@@ -458,7 +445,6 @@ fn a_recovery_key_for_another_master_key_is_refused_and_nothing_is_saved() {
     assert_eq!(directory.workspaces(), workspaces);
 }
 
-/// The error of a `recover` that refused the text as not a Recovery Key.
 fn recovery_key_error(result: Result<impl std::fmt::Debug>) -> RecoveryKeyError {
     result
         .unwrap_err()
@@ -474,7 +460,6 @@ fn a_wrong_word_or_a_bad_checksum_is_refused_and_stores_nothing() {
     let mut words = key.words().to_vec();
     words[4] = "notaword".to_string();
     let code = key.code();
-    // One character of the code changed, so its checksum no longer matches.
     let last = code.chars().last().unwrap();
     let typo = format!(
         "{}{}",
@@ -516,8 +501,6 @@ fn recovering_an_account_with_no_drives_says_to_run_init() {
 
     assert!(err.contains("slashfs init"), "{err}");
 }
-
-// The app tells these failures apart by their `DriveError`, and words them itself.
 
 fn drive_error(result: Result<impl std::fmt::Debug>) -> DriveError {
     result

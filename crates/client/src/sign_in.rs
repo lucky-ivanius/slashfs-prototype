@@ -1,17 +1,3 @@
-//! Signing in with Clerk (SPEC §4.2), and the access token every Coordinator call carries.
-//!
-//! A [`SignIn`] runs OAuth 2.0 Authorization Code with PKCE against the Clerk instance's
-//! OAuth application, a public client. It listens for the redirect on a one-shot listener at
-//! `http://127.0.0.1:<random port>/callback`, and gives the front end Clerk's sign-in page to
-//! show in the system browser. Once the browser comes back, it exchanges the code for an
-//! access token and a refresh token, and reads the account's profile to name it. A front end
-//! can cancel it while it waits, and it gives up after five minutes; either way nothing is
-//! left listening. [`login`] does all of that in one call, for a terminal.
-//!
-//! The session (the tokens, when the access token expires, and the [`Account`]) is kept in
-//! a [`SecretStore`], one per Clerk app. No Drive data is involved. When the access token is
-//! about to expire, [`access_token`] refreshes it. [`sign_out`] deletes the session.
-
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -27,34 +13,21 @@ use sha2::{Digest, Sha256};
 
 use crate::secrets::{SecretKind, SecretStore};
 
-/// How long a sign-in waits for the browser to come back.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How often a waiting sign-in looks for the browser, and for a cancel.
 const CALLBACK_POLL: Duration = Duration::from_millis(50);
 
-/// Refresh an access token this long before it expires, so a call never carries one that
-/// lapses on the way.
 const REFRESH_MARGIN_SECS: u64 = 120;
 
-/// `offline_access` is what makes Clerk issue a refresh token, and `profile` what lets the
-/// sign-in read the account's name. They are the scopes the slashfs OAuth application
-/// allows.
 const SCOPES: &str = "offline_access profile";
 
-/// A Clerk instance's OAuth application, which `slashfs` signs in through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClerkApp {
-    /// The instance's Frontend API URL, which issues the tokens.
     pub issuer: String,
-    /// The OAuth application's client ID.
     pub client_id: String,
 }
 
 impl ClerkApp {
-    /// The account the app's secrets are kept under in a [`SecretStore`]: its session, and
-    /// with a user ID after it, each Master Key. A session belongs to one app on one
-    /// instance.
     pub(crate) fn account(&self) -> String {
         format!("{} {}", self.issuer.trim_end_matches('/'), self.client_id)
     }
@@ -64,48 +37,33 @@ impl ClerkApp {
     }
 }
 
-/// A signed-in session. Its `Debug` output leaves the tokens out.
+/// A Clerk sign-in session, kept in the [`SecretStore`]. Its `Debug` output leaves the tokens out
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
-    /// The bearer token the Coordinator checks.
     pub access_token: String,
-    /// Gets a new access token without signing in again.
     pub refresh_token: Option<String>,
-    /// When the access token expires, in seconds since the Unix epoch.
+    /// When the access token expires, in seconds since the Unix epoch
     pub expires_at: u64,
-    /// Who signed in. Sessions kept before accounts were recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<Account>,
 }
 
-/// Who is signed in, as their Clerk profile names them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
-    /// The account's name. `None` if the profile has none, or the sign-in couldn't read
-    /// it.
     pub name: Option<String>,
 }
 
-/// Why a [`SignIn`] ended without signing in. The messages are for a terminal; a UI
-/// words the cases itself.
 #[derive(Debug, thiserror::Error)]
 pub enum SignInError {
-    /// The front end cancelled it.
     #[error("sign-in was cancelled")]
     Cancelled,
-    /// The browser didn't come back in time. Clerk turns an account that isn't invited
-    /// away on its own sign-in page and never redirects back, so that ends here too.
     #[error(
         "sign-in timed out: nobody finished signing in in the browser. If your account \
          isn't on the invite list, the sign-in page won't let you finish"
     )]
     TimedOut,
-    /// The browser came back with an error, such as the user declining access. It holds
-    /// Clerk's description.
     #[error("sign-in did not complete: {0}")]
     Declined(String),
-    /// Anything else: a redirect that doesn't match, Clerk refusing the code or being
-    /// unreachable, or the store failing.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -118,7 +76,6 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// `app`'s session in `secrets`, if there is one.
 pub(crate) fn load_session(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Session>> {
     let Some(bytes) = secrets.load(SecretKind::Session, &app.account())? else {
         return Ok(None);
@@ -128,7 +85,6 @@ pub(crate) fn load_session(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<
     Ok(Some(session))
 }
 
-/// Keeps `session` as `app`'s session in `secrets`.
 pub(crate) fn save_session(
     app: &ClerkApp,
     secrets: &dyn SecretStore,
@@ -138,8 +94,6 @@ pub(crate) fn save_session(
     secrets.save(SecretKind::Session, &app.account(), &bytes)
 }
 
-/// A sign-in in progress: a listener waiting for the browser to come back from Clerk's
-/// sign-in page. Dropping it stops listening.
 pub struct SignIn {
     app: ClerkApp,
     listener: TcpListener,
@@ -160,13 +114,8 @@ impl std::fmt::Debug for SignIn {
 }
 
 impl SignIn {
-    /// Starts signing in to `app`: listens for the browser's redirect, and makes the
-    /// sign-in page's URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if it can't listen on the loopback interface, or the issuer is not
-    /// a URL.
+    /// Starts an OAuth sign-in with PKCE, listening on a loopback port for the browser's redirect.
+    /// The front end opens [`url`](Self::url) itself
     pub fn start(app: &ClerkApp) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").context("listening for the sign-in")?;
         let redirect_uri = format!(
@@ -199,38 +148,24 @@ impl SignIn {
         })
     }
 
-    /// Clerk's sign-in page, for the front end to show in the system browser.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// Waits `timeout` for the browser instead of five minutes.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// A handle that cancels this sign-in from another thread.
     #[must_use]
     pub fn canceller(&self) -> CancelSignIn {
         CancelSignIn(Arc::clone(&self.cancelled))
     }
 
-    /// Waits for the browser to come back, then exchanges the code for a session, keeps
-    /// it in `secrets`, and returns who signed in. The listener has stopped by the time it
-    /// returns, whatever the outcome.
-    ///
-    /// An account whose profile can't be read still signs in, with no name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SignInError::Cancelled`] once [`CancelSignIn::cancel`] is called,
-    /// [`SignInError::TimedOut`] if the browser does not come back in time,
-    /// [`SignInError::Declined`] if it comes back with an error, and
-    /// [`SignInError::Failed`] if the redirect does not match this sign-in, Clerk refuses
-    /// the code, or the session cannot be kept.
+    /// Blocks until the browser redirects back, the timeout passes or the sign-in is cancelled,
+    /// then keeps the new session in `secrets`
     pub fn finish(self, secrets: &dyn SecretStore) -> Result<Account, SignInError> {
         let Self {
             app,
@@ -291,27 +226,15 @@ impl SignIn {
     }
 }
 
-/// Cancels the [`SignIn`] it came from.
 #[derive(Clone, Debug)]
 pub struct CancelSignIn(Arc<AtomicBool>);
 
 impl CancelSignIn {
-    /// Makes the sign-in stop waiting and return [`SignInError::Cancelled`] within a moment.
-    /// Once it has kept a session, cancelling does nothing.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 }
 
-/// Signs in through the browser and keeps the session in `secrets`.
-///
-/// `open` is handed the sign-in URL; it should show it to the user in the system browser.
-///
-/// # Errors
-///
-/// Returns an error if the browser does not come back within five minutes, the user
-/// declines, the redirect does not match this sign-in, Clerk refuses the code, or the
-/// session cannot be kept.
 pub fn login(
     app: &ClerkApp,
     secrets: &dyn SecretStore,
@@ -323,33 +246,16 @@ pub fn login(
     Ok(())
 }
 
-/// Who is signed in to `app`, if anyone. It reads only `secrets`.
-///
-/// # Errors
-///
-/// Returns an error if the store fails or the session it keeps is unreadable.
 pub fn account(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<Option<Account>> {
     Ok(load_session(app, secrets)?.map(|session| session.account.unwrap_or_default()))
 }
 
-/// Signs out of `app`: deletes its session from `secrets`. The account's Master Key stays,
-/// so signing back in needs no Recovery Key. Nothing deletes the Master Key: the macOS app
-/// syncs it through iCloud Keychain, where deleting it would delete it on every Mac
-/// (ADR-0019).
-///
-/// # Errors
-///
-/// Returns an error if the store can't be written.
 pub fn sign_out(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<()> {
     secrets.delete(SecretKind::Session, &app.account())
 }
 
-/// The access token for `app`, refreshed first if it is about to expire.
-///
-/// # Errors
-///
-/// Returns an error telling the user to run `slashfs login` if there is no session or it
-/// can no longer be refreshed, or if the store fails.
+/// The session's access token. Within two minutes of expiry it refreshes the token with Clerk
+/// and saves the new session first
 pub fn access_token(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<String> {
     let session = load_session(app, secrets)?
         .ok_or_else(|| anyhow!("you are not signed in; run `slashfs login`"))?;
@@ -380,15 +286,12 @@ pub fn access_token(app: &ClerkApp, secrets: &dyn SecretStore) -> Result<String>
     Ok(session.access_token)
 }
 
-/// The access token for one Clerk app, taken from a [`SecretStore`] before every Coordinator
-/// call and refreshed when it is about to expire. A mount lives longer than a token.
 pub struct SessionToken {
     app: ClerkApp,
     secrets: Arc<dyn SecretStore>,
 }
 
 impl SessionToken {
-    /// The tokens of `app`'s session in `secrets`.
     #[must_use]
     pub fn new(app: ClerkApp, secrets: Arc<dyn SecretStore>) -> Self {
         Self { app, secrets }
@@ -417,19 +320,16 @@ struct TokenResponse {
 }
 
 impl TokenResponse {
-    /// Keeps `previous_refresh` when Clerk does not rotate the refresh token.
     fn into_session(self, previous_refresh: Option<String>, now: u64) -> Session {
         Session {
             access_token: self.access_token,
             refresh_token: self.refresh_token.or(previous_refresh),
-            // Clerk's OAuth access tokens last a day; assume an hour if it doesn't say.
             expires_at: now + self.expires_in.unwrap_or(3600),
             account: None,
         }
     }
 }
 
-/// Clerk turned a token request down (a bad or revoked code or refresh token).
 #[derive(Debug, thiserror::Error)]
 #[error("Clerk refused the sign-in: {0}")]
 struct Refused(String);
@@ -462,14 +362,12 @@ fn token_request(app: &ClerkApp, form: &[(&str, &str)]) -> Result<TokenResponse>
     bail!("Clerk could not complete the sign-in ({status}): {reason}")
 }
 
-/// The parts of Clerk's userinfo answer that name the account.
 #[derive(Deserialize)]
 struct UserInfo {
     name: Option<String>,
     preferred_username: Option<String>,
 }
 
-/// The signed-in account, from Clerk's userinfo endpoint.
 fn read_account(app: &ClerkApp, access_token: &str) -> Result<Account> {
     let url = app.endpoint("/oauth/userinfo");
     let info: UserInfo = reqwest::blocking::Client::new()
@@ -487,7 +385,6 @@ fn read_account(app: &ClerkApp, access_token: &str) -> Result<Account> {
     })
 }
 
-/// Waits for the browser's redirect to `/callback` and returns its connection and query.
 fn wait_for_callback(
     listener: &TcpListener,
     timeout: Duration,
@@ -510,7 +407,6 @@ fn wait_for_callback(
                     continue;
                 };
                 if url.path() != "/callback" {
-                    // Browsers also ask for /favicon.ico and the like.
                     let _ = stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                     );
@@ -530,7 +426,6 @@ fn wait_for_callback(
     }
 }
 
-/// The target of an HTTP request (`/callback?code=...`), with its headers read off.
 fn request_target(stream: &TcpStream) -> Option<String> {
     stream.set_nonblocking(false).ok()?;
     stream
@@ -558,7 +453,6 @@ fn answer_browser(mut stream: TcpStream, signed_in: bool) {
     let body = format!(
         "<!doctype html><meta charset=utf-8><title>slashfs</title><p style=\"font: 16px system-ui; margin: 3em\">{message}</p>"
     );
-    // The front end reports the outcome either way, so a closed tab is not an error.
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

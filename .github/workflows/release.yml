@@ -1,9 +1,5 @@
 name: release
 
-# The Linux CLI for Agents (SPEC §4.1, §10): static binaries for x86_64 and arm64 Linux,
-# published on GitHub Releases. A `v<version>` tag builds them for 0G mainnet and publishes
-# them. A run by hand from the Actions tab builds them for the network it is given and
-# keeps them as workflow artifacts only, for trying a development build on Galileo.
 on:
   push:
     tags: ["v*"]
@@ -25,8 +21,6 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        # musl links statically, so one binary runs on any distribution. Zig cross-links
-        # arm64 from the x86_64 runner, aws-lc's C code included.
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     env:
       NETWORK: ${{ github.event_name == 'push' && 'mainnet' || inputs.network }}

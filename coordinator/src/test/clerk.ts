@@ -1,19 +1,3 @@
-/**
- * A stand-in for the parts of Clerk's Backend API the Coordinator calls: API keys, which it
- * makes, verifies and revokes Agents' keys through (ADR-0018), and users, Organizations and
- * their memberships, which say who is a Member of each shared Workspace (ADR-0016). It
- * answers in Clerk's shapes, so the Coordinator's real `@clerk/backend` client talks to it.
- *
- * Organization invitations (ADR-0022) are kept as Clerk keeps them: a user sees the pending
- * ones sent to their verified email addresses. Each has a `url`, the link Clerk's email
- * carries. A request to it with {@link ACCEPTING_USER} as a header is that user opening the
- * link and accepting in Clerk's hosted pages.
- *
- * A user the fake hasn't heard of exists, belongs to no Organization and may create them, so
- * tests that never think about Organizations need set nothing up.
- */
-
-/** One API key, as the fake keeps it. */
 export type FakeKey = {
   id: string;
   secret: string;
@@ -24,19 +8,15 @@ export type FakeKey = {
   revoked: boolean;
 };
 
-/** One Organization member's role. Clerk's two default roles. */
 export type FakeRole = "org:admin" | "org:member";
 
-/** One Organization, as the fake keeps it. */
 export type FakeOrganization = {
   id: string;
   name: string;
   createdBy: string | null;
-  /** Its members' roles, by Clerk user ID. */
   members: Map<string, FakeRole>;
 };
 
-/** One Organization invitation, as the fake keeps it. */
 export type FakeInvitation = {
   id: string;
   organizationId: string;
@@ -46,27 +26,20 @@ export type FakeInvitation = {
   createdAt: number;
 };
 
-/** One user, as the fake keeps it. */
 export type FakeUser = {
   id: string;
   email: string;
-  /** Whether Clerk verified `email`. Restricted sign-up verifies it at sign-up. */
   emailVerified: boolean;
   firstName: string | null;
   lastName: string | null;
-  /** Whether the user may create Organizations: Clerk's "Allow user-created organizations". */
   createOrganizationEnabled: boolean;
 };
 
-/** Where the fake's invitation links point. */
 const ACCEPT = "https://accounts.clerk.test/accept-invitation";
 
-/** The header naming who opens an invitation link, as their Clerk session would. */
 export const ACCEPTING_USER = "x-fake-clerk-user";
 
-/** Clerk serves API keys without the API version in the path. */
 const API_KEYS = "https://api.clerk.com/api_keys";
-/** Clerk serves users and Organizations under its API version. */
 const USERS = "https://api.clerk.com/v1/users";
 const ORGANIZATIONS = "https://api.clerk.com/v1/organizations";
 
@@ -75,14 +48,10 @@ export class FakeClerk {
   readonly organizations: FakeOrganization[] = [];
   readonly users = new Map<string, FakeUser>();
   readonly invitations: FakeInvitation[] = [];
-  /** How many times the Coordinator asked to verify a key. */
   verifications = 0;
-  /** How many times the Coordinator asked for a user's Organization memberships. */
   membershipLookups = 0;
-  /** When set, every call fails with this HTTP status. */
   failWith: number | null = null;
 
-  /** Forgets every key, Organization, user and count, and stops failing. */
   reset(): void {
     this.keys.length = 0;
     this.organizations.length = 0;
@@ -93,15 +62,10 @@ export class FakeClerk {
     this.failWith = null;
   }
 
-  /**
-   * Makes a key outside the Coordinator, as a user can through Clerk's Frontend API, and
-   * returns its secret.
-   */
   userMadeKey(subject: string, claims: Record<string, unknown> | null = null): string {
     return this.#add({ name: "my own key", subject, claims, createdBy: subject }).secret;
   }
 
-  /** Signs `id` up with `email`, as Clerk would at their first sign-in. */
   addUser(
     id: string,
     email: string,
@@ -122,10 +86,6 @@ export class FakeClerk {
     });
   }
 
-  /**
-   * Makes an Organization outside the Coordinator, as Clerk's dashboard can, with `admins`
-   * and `members`, and returns it.
-   */
   addOrganization(
     name: string,
     roles: { admins?: string[]; members?: string[] } = {},
@@ -140,27 +100,20 @@ export class FakeClerk {
     return organization;
   }
 
-  /**
-   * Invites `email` to the Organization `organizationId` outside the Coordinator, as Clerk's
-   * dashboard can, with none of the Coordinator's metadata.
-   */
   invite(organizationId: string, email: string): FakeInvitation {
     return this.#invite(organizationId, email, {});
   }
 
-  /** The invitations to `organizationId` with `status`. */
   invitationsTo(organizationId: string, status: FakeInvitation["status"] = "pending") {
     return this.invitations.filter(
       (i) => i.organizationId === organizationId && i.status === status,
     );
   }
 
-  /** Takes `userId` out of the Organization `organizationId`, as Clerk's dashboard can. */
   removeMember(organizationId: string, userId: string): void {
     this.organizations.find((o) => o.id === organizationId)?.members.delete(userId);
   }
 
-  /** Wraps a `fetch` so that the Clerk endpoints the Coordinator calls answer from this fake. */
   wrap(next: typeof fetch): typeof fetch {
     return async (input, init) => {
       const request = new Request(input, init);
@@ -179,10 +132,6 @@ export class FakeClerk {
     };
   }
 
-  /**
-   * Accepts the invitation the link names, for the user the request names, as Clerk's hosted
-   * pages do once they sign in: only a pending one to their verified email address.
-   */
   #acceptLink(request: Request, url: URL): Response {
     const userId = request.headers.get(ACCEPTING_USER);
     const invitation = this.invitations.find((i) => i.id === url.searchParams.get("ticket"));
@@ -292,7 +241,6 @@ export class FakeClerk {
       const createdBy = typeof body.created_by === "string" ? body.created_by : null;
       const organization = this.#organization(String(body.name), createdBy);
       if (createdBy !== null) {
-        // Clerk makes the creator the Organization's first Admin.
         organization.members.set(createdBy, "org:admin");
       }
       return json(200, organizationJson(organization));
@@ -355,7 +303,6 @@ export class FakeClerk {
     return notInFake(method, `/v1/organizations${path}`);
   }
 
-  /** The user `id`, made up with the defaults if the fake hasn't heard of them. */
   #user(id: string): FakeUser {
     const known = this.users.get(id);
     if (known !== undefined) {
@@ -395,7 +342,6 @@ export class FakeClerk {
       email: email.toLowerCase(),
       status: "pending",
       privateMetadata,
-      // Strictly increasing, so the newest is always last.
       createdAt: Date.now() + this.invitations.length,
     };
     this.invitations.push(invitation);

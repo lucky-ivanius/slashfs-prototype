@@ -1,8 +1,6 @@
 import LocalAuthentication
 import SlashfsKit
 
-/// Asks for the Mac's login password or Touch ID before the Recovery Key shows (SPEC §5.8).
-/// macOS words the prompt as "“slashfs” is trying to <reason>."
 @MainActor
 final class DeviceOwnerCheck: OwnerCheck {
     func confirm(reason: String) async throws -> Bool {

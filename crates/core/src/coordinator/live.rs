@@ -1,33 +1,3 @@
-//! Live Sync: the WebSocket on which a Drive's Durable Object pushes each Head move to a
-//! mount (SPEC §5.6).
-//!
-//! The socket is `GET /v1/drives/<Drive ID>/live`, with the sign-in token as a bearer token.
-//! The Durable Object first says what the Head is now, then sends every move, in the order
-//! the Head moved:
-//!
-//! ```json
-//! { "type": "current", "head": { "txSeq": 41, "offset": 0, "length": 120 } }
-//! { "type": "head", "head": { "txSeq": 42, "offset": 0, "length": 120 } }
-//! ```
-//!
-//! It also says the Drive's Drive Key Generation, after the Head when the socket opens and
-//! again whenever it changes or the Drive comes to need a new one (ADR-0017):
-//!
-//! ```json
-//! { "type": "generation", "generation": 2, "needsGeneration": false }
-//! ```
-//!
-//! When the caller is removed from the Drive's Workspace, a Member or an Agent, it hears
-//! `{ "type": "removed" }`, or only the close code [`REMOVED_CLOSE_CODE`], and nothing more
-//! (ADR-0017): both are [`Heard::Removed`].
-//!
-//! `{ "type": "ask" }` asks what the Head is now, and the answer comes in that same order.
-//! [`LiveSync`] turns these into [`Heard`]s for a [`DriveView`](crate::view::DriveView).
-//!
-//! The client pings after [`PING_EVERY`] without a word, and counts the connection as lost
-//! if nothing answers within [`PING_PATIENCE`]. Cloudflare answers pings without waking the
-//! Durable Object.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,21 +14,17 @@ use super::{CoordinatorClient, CoordinatorError, DRIVE_TIMEOUT, HeadBody, hex_by
 use crate::engine::Head;
 use crate::view::Heard;
 
-/// How long the connection may go without a word before the client pings.
 const PING_EVERY: Duration = Duration::from_secs(20);
 
-/// How long a ping may go unanswered before the connection counts as lost.
 const PING_PATIENCE: Duration = Duration::from_secs(10);
 
-/// The close code the Durable Object closes a removed caller's socket with.
 pub const REMOVED_CLOSE_CODE: u16 = 4001;
 
-/// One Live Sync connection to a Drive's Durable Object. See the module docs.
+/// A Live Sync connection, on which a Drive's Durable Object pushes each Head move in order.
+/// It pings after 20 s of silence and counts as lost if no answer comes within 10 s
 pub struct LiveSync {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    /// When anything last came in.
     last_heard: Instant,
-    /// When the unanswered ping went out, if one did.
     pinged: Option<Instant>,
 }
 
@@ -69,13 +35,7 @@ impl std::fmt::Debug for LiveSync {
 }
 
 impl CoordinatorClient {
-    /// Opens Live Sync for Drive `drive_id`. The first thing it hears is
-    /// [`Heard::Current`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::NotSignedIn`] or [`CoordinatorError::DriveNotFound`] if
-    /// the Coordinator refuses, or [`CoordinatorError::LiveSync`] if it can't be reached.
+    /// Opens Live Sync for Drive `drive_id`. The first thing it hears is [`Heard::Current`]
     pub async fn live_sync(&self, drive_id: &[u8; 32]) -> Result<LiveSync, CoordinatorError> {
         let url = live_url(&self.base_url, drive_id)?;
         let mut request = url.as_str().into_client_request().map_err(lost)?;
@@ -108,13 +68,8 @@ impl CoordinatorClient {
 }
 
 impl LiveSync {
-    /// What the Durable Object says next, waiting up to `wait`. `Ok(None)` if it said
-    /// nothing in that time. Keeps the connection alive meanwhile.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::LiveSync`] once the connection is lost or closed, and
-    /// [`CoordinatorError::BadResponse`] for a message this client can't read.
+    /// Waits up to `wait` for the next message, and returns `Ok(None)` if none came. Keeps the
+    /// connection alive meanwhile
     pub async fn next(&mut self, wait: Duration) -> Result<Option<Heard>, CoordinatorError> {
         let until = Instant::now() + wait;
         loop {
@@ -168,11 +123,7 @@ impl LiveSync {
     }
 
     /// Asks what the Head is now. The answer comes from [`next`](Self::next) as
-    /// [`Heard::Current`], after everything the Durable Object said before it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::LiveSync`] if the connection is lost.
+    /// [`Heard::Current`], after everything said before it
     pub async fn ask_current(&mut self) -> Result<(), CoordinatorError> {
         self.socket
             .send(Message::text(r#"{"type":"ask"}"#))
@@ -181,7 +132,6 @@ impl LiveSync {
     }
 }
 
-/// `ws` or `wss` for the Coordinator at `base_url`.
 fn live_url(base_url: &str, drive_id: &[u8; 32]) -> Result<String, CoordinatorError> {
     let path = format!("/v1/drives/{}/live", hex_bytes(drive_id));
     if let Some(rest) = base_url.strip_prefix("https://") {
@@ -195,8 +145,6 @@ fn live_url(base_url: &str, drive_id: &[u8; 32]) -> Result<String, CoordinatorEr
     }
 }
 
-/// TLS as the rest of the client has it: rustls with aws-lc-rs, checking certificates the
-/// way the platform does.
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, CoordinatorError> {
     use rustls_platform_verifier::BuilderVerifierExt;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -227,12 +175,10 @@ enum LiveBody {
         needs_generation: bool,
     },
     Removed,
-    /// A message a later Coordinator sends that this client doesn't know.
     #[serde(other)]
     Other,
 }
 
-/// What a Live Sync message says, or `None` for a message this client doesn't know.
 fn parse(text: &str) -> Result<Option<Heard>, CoordinatorError> {
     let body: LiveBody = serde_json::from_str(text)
         .map_err(|e| CoordinatorError::BadResponse(format!("a Live Sync message: {e}")))?;
@@ -275,8 +221,6 @@ mod tests {
         }
     }
 
-    /// A Coordinator on a local port that accepts one Live Sync socket and hands it to
-    /// `serve`, once the request had the right path and token.
     async fn coordinator<F, Fut>(serve: F) -> String
     where
         F: FnOnce(WebSocketStream<TcpStream>) -> Fut + Send + 'static,
@@ -330,7 +274,6 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            // Wait for the client to hang up.
             while socket.next().await.is_some() {}
         })
         .await;

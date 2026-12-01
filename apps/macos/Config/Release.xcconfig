@@ -1,6 +1,3 @@
-// How the Release build is signed: with a team and the keychain access group, since it keeps
-// its secrets only in the data protection keychain (ADR-0013). Config/Local.xcconfig, which
-// git ignores, sets the team.
 CODE_SIGN_STYLE = Automatic
 CODE_SIGN_ENTITLEMENTS = slashfs/slashfs.entitlements
 

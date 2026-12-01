@@ -1,10 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "Agents…" opens, for an Admin (SPEC §5.8, ADR-0018): each Agent with its Drives,
-/// their access and when it last connected, with Remove. "New Agent…" picks a name, Drives and
-/// access, then shows the Agent's token once, with Copy. While the token shows, the window
-/// stays out of screenshots and screen sharing, and the model forgets it when the window closes.
 struct AgentsView: View {
     static let windowID = "agents"
 
@@ -41,7 +37,6 @@ struct AgentsView: View {
     }
 }
 
-/// The Agents, newest first, each with Remove, and "New Agent…".
 private struct AgentList: View {
     let model: MenuModel
     @Binding var isMakingAgent: Bool
@@ -121,7 +116,6 @@ private struct AgentList: View {
     }
 }
 
-/// One Agent: its name, its Drives and their access, and when it last connected.
 private struct AgentRow: View {
     let model: MenuModel
     let agent: AgentInfo
@@ -154,12 +148,10 @@ private struct AgentRow: View {
     }
 }
 
-/// "New Agent…": a name, then each Drive with what the Agent may do with it.
 private struct NewAgentPane: View {
     let model: MenuModel
     @Binding var isShown: Bool
 
-    /// Each Drive's choice, by Drive ID. A Drive with none is not the Agent's.
     @State private var access: [String: AgentAccess] = [:]
     @State private var name = ""
     @FocusState private var isFocused: Bool
@@ -255,7 +247,6 @@ private struct NewAgentPane: View {
     }
 }
 
-/// The new Agent's token, shown this once, with Copy.
 private struct TokenPane: View {
     let model: MenuModel
     let made: CreatedAgent

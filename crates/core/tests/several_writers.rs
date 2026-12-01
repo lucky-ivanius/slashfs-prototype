@@ -1,8 +1,3 @@
-//! Tests for several writers on one Drive (issue #79, SPEC §5.6, ADR-0014). Each writer
-//! mounts the Drive through its own view and Committer, against one in-RAM fake 0G and a
-//! fake Coordinator that moves the Head by compare-and-swap only, as the Drive's Durable
-//! Object does. A Commit that loses the swap merges path by path and tries again.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,11 +7,9 @@ use slashfs_core::{
     CommitConfig, Committer, Drive, Error, Head, HeadStore, Result, SourceDir, land, seed,
 };
 
-/// The Drive's Durable Object: its Head, moved by compare-and-swap.
 #[derive(Default)]
 struct Coordinator {
     head: Mutex<Option<Head>>,
-    /// How many swaps lost because another writer moved the Head first.
     lost: Mutex<usize>,
 }
 
@@ -50,13 +43,11 @@ impl HeadStore for Coordinator {
     }
 }
 
-/// One writer with the Drive mounted.
 struct Writer {
     view: Arc<DriveView<FakeStorage>>,
     committer: Committer<FakeStorage>,
 }
 
-/// A Drive, its 0G and its Coordinator.
 struct Fixture {
     store: Arc<FakeStorage>,
     coordinator: Arc<Coordinator>,
@@ -72,7 +63,6 @@ impl Fixture {
         }
     }
 
-    /// Mounts the Drive as of the Head the Coordinator has now, as a mount does.
     fn mount(&self) -> Writer {
         let view = Arc::new(DriveView::new(
             Arc::clone(&self.store),
@@ -93,8 +83,6 @@ impl Fixture {
         Writer { view, committer }
     }
 
-    /// Mounts the Drive afresh and lists every file and folder in it, with each file's
-    /// content.
     fn contents(&self) -> Vec<(String, Option<Vec<u8>>)> {
         let reader = self.mount();
         let mut out = Vec::new();
@@ -105,14 +93,11 @@ impl Fixture {
 }
 
 impl Writer {
-    /// The node at slash-separated `path`.
     fn node(&self, path: &str) -> NodeId {
         path.split('/')
             .fold(ROOT, |dir, name| self.view.lookup(dir, name).unwrap())
     }
 
-    /// Saves `content` as the whole of file `path`, making it if needed. Its folder must
-    /// exist.
     fn save(&self, path: &str, content: &[u8]) {
         let (dir, name) = match path.rsplit_once('/') {
             Some((dir, name)) => (self.node(dir), name),
@@ -143,7 +128,6 @@ impl Writer {
         self.view.rename(ROOT, from, ROOT, to).unwrap();
     }
 
-    /// Waits until everything saved here is Committed.
     fn commit(&self) {
         assert!(
             self.view.wait_until_committed(Duration::from_secs(10)),
@@ -184,7 +168,6 @@ fn folder(path: &str) -> (String, Option<Vec<u8>>) {
     (path.to_string(), None)
 }
 
-/// A Drive that already holds `files`, Committed from one writer that has unmounted.
 fn drive_with(files: &[(&str, &[u8])]) -> Fixture {
     let fixture = Fixture::new();
     let writer = fixture.mount();
@@ -394,8 +377,6 @@ fn a_writer_that_merged_keeps_the_other_writers_changes_in_its_next_commits() {
     a.commit();
     b.save("b.txt", b"B");
     b.commit();
-    // B's view still shows the Head it mounted plus its own change; its next Commit must
-    // not undo A's.
     b.save("b2.txt", b"B again");
     b.commit();
     a.save("a2.txt", b"A again");

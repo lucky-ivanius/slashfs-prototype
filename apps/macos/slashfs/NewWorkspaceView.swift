@@ -1,8 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "New Workspace…" opens: a name, then Create. The Workspace shows in the menu
-/// with no Drives yet, and its maker is its Admin (SPEC §5.8, ADR-0016).
 struct NewWorkspaceView: View {
     static let windowID = "new-workspace"
 

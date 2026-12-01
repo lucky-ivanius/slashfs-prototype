@@ -1,22 +1,3 @@
-//! `slashfs mount`, `slashfs unmount` and `slashfs status` (issues #6, #9 and #85): the
-//! terminal's side of [`slashfs_client::mount`], over loopback NFS on macOS (ADR-0001) and
-//! FUSE on Linux.
-//!
-//! `mount` mounts the Drive and serves it in the foreground until it is unmounted, by
-//! `slashfs unmount`, `umount`, Finder's Eject button, or Ctrl-C here. Once the Drive is
-//! unmounted, the mount Commits everything still Pending before it exits, and `unmount`
-//! waits for that. A second Ctrl-C gives up on what is Pending. This module turns the
-//! mount's events into messages on stderr, and its errors into ones that name `slashfs`
-//! commands, or, when FUSE can't mount, say what the machine is missing.
-//!
-//! The Drive is named: its Head comes from the Coordinator and its Drive Key from the
-//! Keychain's Master Key (issue #8) or the Agent token. Several Macs and sandboxes may mount
-//! and write to one Drive at once (SPEC §5.6).
-//!
-//! With `SLASHFS_AGENT_TOKEN` set, `mount` signs in as that Agent instead (ADR-0018): it
-//! touches no Keychain, keeps the token in RAM, and mounts only the Agent's Drives, a
-//! read-only Agent's read-only. On Linux the token is the only way to sign in.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -43,30 +24,17 @@ use crate::drives;
 use crate::keychain::Keychain;
 use crate::status::{self, human_bytes};
 
-/// This device, as messages name it.
 #[cfg(target_os = "macos")]
 const HERE: &str = "this Mac";
 #[cfg(target_os = "linux")]
 const HERE: &str = "this machine";
 
-/// What serves a mounted Drive, as messages name it.
 #[cfg(target_os = "macos")]
 const SERVER: &str = "the NFS server";
 #[cfg(target_os = "linux")]
 const SERVER: &str = "the FUSE file system";
 
-/// Mounts the Drive called `name` as of its Head and serves it until it is unmounted,
-/// then Commits whatever is still Pending. The Head comes from the Coordinator and the Drive
-/// Key from the Keychain's Master Key or the Agent token. A Drive with no Commit yet mounts
-/// empty. Others may write to the Drive at the same time; Live Sync shows what they Commit.
-///
-/// # Errors
-///
-/// Returns an error if the name is not valid, the mountpoint is not an empty folder or
-/// already has something mounted on it, the Drive is already mounted on this device, the
-/// user is not signed in or has no such Drive, the Coordinator or 0G cannot be reached, the
-/// mount fails (on Linux, saying what FUSE is missing), the server stops while mounted, or
-/// changes could not be Committed before quitting.
+/// Mounts the Drive and blocks until it is unmounted, then Commits whatever is still Pending
 pub fn mount(
     name: &str,
     workspace: Option<&str>,
@@ -75,8 +43,6 @@ pub fn mount(
 ) -> Result<()> {
     check_name(name)?;
     let env = Arc::new(platform::mount_env()?);
-    // A mountpoint given, and what the sandbox lacks, are checked first: that needs nothing
-    // from the network.
     let given = mountpoint
         .map(|path| mount::prepare_mountpoint(&env.adapter, &path))
         .transpose()?;
@@ -92,14 +58,11 @@ pub fn mount(
             mount::prepare_mountpoint(&env.adapter, &path)?
         }
     };
-    // The mount checks again, but this way nothing connects to 0G for nothing.
     if mount::is_mounted_here(&env, &target.drive.id) {
         return Err(already_mounted(name));
     }
     let read_only = target.access == DriveAccess::ReadOnly;
     let store = slashfs_client::network::connect(network, access)?;
-    // Before mounting: a signal that killed the process once the Drive is mounted would
-    // leave a hard mount on a dead server.
     let signals = Signals::listen()?;
     let handle = mount::start(
         &env,
@@ -113,9 +76,6 @@ pub fn mount(
     handle.wait().map_err(|e| explain(name, e))
 }
 
-/// The Drive called `name`, in `workspace` if it is given, with the Coordinator connection
-/// that keeps its Head and how 0G is reached: as the Agent in `SLASHFS_AGENT_TOKEN` if it is
-/// set, and otherwise, on macOS, as the user signed in with the Keychain.
 fn open_drive(
     network: Network,
     workspace: Option<&str>,
@@ -127,7 +87,6 @@ fn open_drive(
     let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
     let target = agents::open(&connection, &token, name)
         .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
-    // An Agent's Drives are all in one Workspace, which it knows by ID only.
     if let Some(wanted) = workspace {
         ensure!(
             target.workspace_id == wanted,
@@ -138,7 +97,6 @@ fn open_drive(
     Ok((Arc::new(connection), target, Access::Agent(token)))
 }
 
-/// The Drive called `name` of the user signed in with `slashfs login`.
 #[cfg(target_os = "macos")]
 fn open_signed_in(
     network: Network,
@@ -154,7 +112,6 @@ fn open_signed_in(
     ))
 }
 
-/// On Linux only Agents sign in, so without a token there is nobody to mount as.
 #[cfg(target_os = "linux")]
 fn open_signed_in(
     _network: Network,
@@ -164,7 +121,6 @@ fn open_signed_in(
     Err(sandbox::no_token())
 }
 
-/// The process's Ctrl-C and SIGTERM, listened for.
 struct Signals {
     runtime: tokio::runtime::Runtime,
     interrupt: Signal,
@@ -172,7 +128,7 @@ struct Signals {
 }
 
 impl Signals {
-    /// Starts listening, so neither signal kills the process from now on.
+    /// Starts listening, so neither signal kills the process from now on
     fn listen() -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -189,9 +145,8 @@ impl Signals {
         })
     }
 
-    /// From now on, on a thread of its own, turns each signal into what it asks of the
-    /// mount: Ctrl-C stops a mount that is starting, unmounts the Drive, and then gives up on
-    /// what is Pending. SIGTERM only stops or unmounts.
+    /// Ctrl-C stops a starting mount, unmounts, then gives up on Pending. SIGTERM only stops or
+    /// unmounts
     fn forward_to(self, control: MountControl, mountpoint: PathBuf) -> Result<()> {
         let Self {
             runtime,
@@ -216,7 +171,6 @@ impl Signals {
     }
 }
 
-/// What a Ctrl-C (or, if not `ctrl_c`, a SIGTERM) asks of the mount now.
 fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
     match control.phase() {
         MountPhase::Starting => control.cancel(),
@@ -234,7 +188,6 @@ fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
     }
 }
 
-/// Tells the user, on stderr, what happens to the mount of Drive `name`.
 fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 'static {
     let name = name.to_string();
     move |event| match event {
@@ -281,7 +234,6 @@ fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 's
     }
 }
 
-/// `err` from the mount of Drive `name`, in the words the CLI uses.
 fn explain(name: &str, err: anyhow::Error) -> anyhow::Error {
     if let Some(lost) = err.downcast_ref::<ChangesLost>() {
         return match &lost.reason {
@@ -319,7 +271,6 @@ fn already_mounted(name: &str) -> anyhow::Error {
     anyhow!("Drive {name:?} is already mounted on {HERE}; see `slashfs status`")
 }
 
-/// How `pending_bytes` of lost changes are named.
 fn lost_changes(pending_bytes: u64) -> String {
     match pending_bytes {
         0 => "changes to file names or folders".to_string(),
@@ -327,16 +278,13 @@ fn lost_changes(pending_bytes: u64) -> String {
     }
 }
 
-/// What the Linux CLI checks of the sandbox before it signs in, and how it words what is
-/// missing.
 #[cfg(target_os = "linux")]
 mod sandbox {
     use anyhow::{Error, Result, anyhow};
     use slashfs_client::agents::{AGENT_TOKEN_ENV, AgentToken};
     use slashfs_client::linux::{self, FuseUnavailable, Missing};
 
-    /// Checks, in order, for an Agent token, for FUSE and for CA certificates, none of
-    /// which needs the network.
+    /// Checks for an Agent token, FUSE and CA certificates, without touching the network
     pub fn check() -> Result<()> {
         if AgentToken::from_env()?.is_none() {
             return Err(no_token());
@@ -350,7 +298,6 @@ mod sandbox {
         })
     }
 
-    /// There is no Agent token to sign in with.
     pub fn no_token() -> Error {
         anyhow!(
             "set {AGENT_TOKEN_ENV} to the Agent's token to mount its Drives; on Linux, slashfs \
@@ -359,7 +306,6 @@ mod sandbox {
         )
     }
 
-    /// What to do when FUSE can't mount here.
     pub fn no_fuse(unavailable: &FuseUnavailable) -> anyhow::Error {
         const DOCKER: &str = "In Docker, run the container with `--device /dev/fuse --cap-add \
                               SYS_ADMIN`";
@@ -389,14 +335,8 @@ mod sandbox {
     }
 }
 
-/// Unmounts the Drive at `mountpoint`, or every mounted Drive when it is `None`, and waits
-/// until each has Committed what it had Pending.
-///
-/// # Errors
-///
-/// Returns an error if no Drive is mounted there (or at all), the unmount fails, for
-/// example because files are open on the Drive and `force` is off, or the Drive's server
-/// stopped with changes not Committed.
+/// Unmounts the Drive at `mountpoint`, or every mounted Drive, and waits until each has
+/// Committed what it had Pending
 pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
     let env = platform::mount_env()?;
     let targets = match mountpoint {
@@ -436,12 +376,6 @@ pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Shows, for every mounted Drive, how much is Pending and when it last Committed. Needs
-/// no sign-in: it asks the mounts on this device.
-///
-/// # Errors
-///
-/// Returns an error if the mount table cannot be read.
 pub fn status() -> Result<()> {
     let env = platform::mount_env()?;
     let mounted = mount::mounted_drives(&env)?;

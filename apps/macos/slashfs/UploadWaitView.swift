@@ -1,10 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window Quit, Sign Out and a stopped logout, restart or shutdown show
-/// while every Drive uploads what it had left: each Drive with what it has left, and a way to
-/// go on anyway after a warning. It has no Cancel, since loginwindow keeps a stopped request
-/// in flight until the app quits. It closes itself once the wait is over (SPEC §5.7, §5.8).
 struct UploadWaitView: View {
     static let windowID = "upload-wait"
 
@@ -56,7 +52,6 @@ struct UploadWaitView: View {
             Text(warning.message)
         }
         .onAppear {
-            // A window macOS restored at launch has no wait to show.
             if model.uploadWait == nil { dismissWindow(id: Self.windowID) }
         }
         .onChange(of: model.uploadWait == nil) { _, isOver in
@@ -65,8 +60,6 @@ struct UploadWaitView: View {
     }
 }
 
-/// One Drive: a spinner while it uploads, a check once it has nothing left, and what it
-/// has left at the trailing edge.
 private struct UploadWaitRowView: View {
     let row: UploadWaitRow
 

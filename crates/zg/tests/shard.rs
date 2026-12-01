@@ -1,5 +1,3 @@
-//! Shard configs and covering sets, against the 0G SDK's `common/shard.rs` behaviour.
-
 use serde_json::json;
 use slashfs_zg::{ShardConfig, ShardedNode, ShardedNodes, check_replica, select};
 
@@ -50,7 +48,6 @@ fn the_next_segment_of_a_shard_is_the_first_one_it_holds_from_there_on() {
 #[test]
 fn the_next_segment_saturates_instead_of_overflowing() {
     assert_eq!(config(3, 4).next_segment_index(u64::MAX - 1), u64::MAX);
-    // An invalid config holds no segment, and must not underflow.
     assert_eq!(config(5, 4).next_segment_index(0), u64::MAX);
 }
 
@@ -85,13 +82,10 @@ fn check_replica_needs_every_shard_held_often_enough() {
     ));
     assert!(check_replica(&[], 0));
     assert!(!check_replica(&[], 1));
-    // A quarter and the other half leave segments 2 mod 4 bare.
     assert!(!check_replica(&[config(0, 4), config(1, 2)], 1));
-    // Invalid configs count for nothing.
     assert!(!check_replica(&[config(0, 3)], 1));
 }
 
-/// The 0G SDK's own `test_select`.
 #[test]
 fn select_picks_what_the_sdk_picks() {
     let mut nodes = vec![
@@ -117,7 +111,6 @@ fn select_picks_what_the_sdk_picks() {
 
 #[test]
 fn select_never_picks_an_invalid_config() {
-    // Zero shards sorts first.
     let nodes = [node(0, 0), node(1, 0)];
     assert_eq!(select(&nodes, 1).unwrap(), [node(1, 0)]);
 }

@@ -1,140 +1,89 @@
-//! The engine's error type (err-thiserror-lib).
-
-/// A result from the slashfs engine.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Something the engine could not do.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A Chunk or Manifest node could not be sealed.
     #[error("encryption failed")]
     Encrypt,
 
-    /// A Chunk or Manifest node failed to decrypt: it was truncated or a byte changed
-    /// (ADR-0002). This is the clear error the acceptance criteria require. A wrapped
-    /// Drive Key fails the same way when the Master Key is the wrong one.
     #[error("decryption failed: ciphertext was truncated or tampered with")]
     Decrypt,
 
-    /// A Manifest node could not be (de)serialized.
     #[error("manifest node is malformed")]
     Manifest(#[source] Box<bincode::ErrorKind>),
 
-    /// A Manifest reference points before the first Pack on 0G. Only a malformed node can
-    /// hold one.
     #[error("manifest reference points {packs_back} Pack(s) before Pack {}", holder.0)]
     InvalidRef {
-        /// The Pack the reference was read from.
         holder: crate::storage::TxSeq,
-        /// How many Packs back it pointed.
         packs_back: u64,
     },
 
-    /// A path component was looked up but does not exist in the Manifest.
     #[error("path not found: {0}")]
     NotFound(String),
 
-    /// A path named a folder where a file was expected, or the reverse.
     #[error("path is not a {expected}: {path}")]
     WrongKind {
-        /// What the caller expected ("file" or "directory").
         expected: &'static str,
-        /// The path that was the wrong kind.
         path: String,
     },
 
-    /// A read asked for bytes beyond the end of a file.
     #[error("read range [{offset}, {end}) is outside the {size}-byte file")]
-    RangeOutOfBounds {
-        /// The requested start offset.
-        offset: u64,
-        /// The requested end offset (exclusive).
-        end: u64,
-        /// The file's size in bytes.
-        size: u64,
-    },
+    RangeOutOfBounds { offset: u64, end: u64, size: u64 },
 
-    /// The storage backend could not serve or accept data.
     #[error("storage error: {0}")]
     Storage(String),
 
-    /// 0G did not deliver a Chunk or Manifest node before the reader's deadline
-    /// (SPEC §5.4: 4 s, then `EIO`). The fetch carries on and fills the cache if it
-    /// finishes later.
+    /// 0G missed the reader's deadline. The fetch carries on and fills the cache if it lands later
     #[error("timed out waiting for 0G")]
     Timeout,
 
-    /// A mount asked for a node number the Drive view never handed out, or one whose file
-    /// or folder has since been removed.
     #[error("unknown node {0}")]
     UnknownNode(u64),
 
-    /// A folder already has a child with the name a new file or folder was given.
     #[error("already exists: {0}")]
     Exists(String),
 
-    /// A folder that still has children was asked to be removed or replaced.
     #[error("folder is not empty: {0}")]
     NotEmpty(String),
 
-    /// A name cannot name a file or folder: it is empty, `.` or `..`, or holds `/` or NUL.
     #[error("not a valid name: {0:?}")]
     InvalidName(String),
 
-    /// A name is longer than [`MAX_NAME_BYTES`](crate::view::MAX_NAME_BYTES).
     #[error("name is too long")]
     NameTooLong,
 
-    /// A folder was asked to move into itself or into one of its own sub-folders, or the
-    /// root was asked to move.
     #[error("a folder cannot move into itself")]
     InvalidMove,
 
-    /// A write or size change would take a file past the largest size a Drive holds.
     #[error("file would be too large")]
     TooLarge,
 
-    /// The Drive's Head is no longer the one a Head move expected (SPEC §4.2): another
-    /// writer moved it. A Commit merges with theirs and tries again (SPEC §5.6); this
-    /// reaches a caller only when other writers kept moving it through every merge.
+    /// Another writer moved the Head. A Commit merges and retries, so this reaches a caller only
+    /// when the Head kept moving through every merge
     #[error("the Drive's Head moved since this Commit started")]
     HeadMoved {
-        /// Where the Head is now.
         current: Option<crate::engine::Head>,
     },
 
-    /// The Drive has a newer Drive Key Generation than the one something was sealed with
-    /// (ADR-0017). The Coordinator refuses a Head move sealed with an older one, and a
-    /// Commit seals its Pending data again under the newest and tries again; a Head rebuilt
-    /// from the chain is refused if its root was sealed with an older one.
     #[error("the Drive has a newer Drive Key Generation than this was sealed with")]
     OldGeneration,
 
-    /// A write was waiting for room in a full Pending buffer, but no Commit can ever free
-    /// any, because the view is shutting down (SPEC §5.5.2).
+    /// A write waited for room in a full Pending buffer, but the view is shutting down
     #[error("the Drive can take no more writes")]
     WritesStopped,
 
-    /// The Drive is mounted read-only, as for a read-only Agent (ADR-0018), so nothing in it
-    /// can change. A mount answers `EROFS`.
     #[error("the Drive is read-only")]
     ReadOnly,
 
-    /// The Coordinator could not move the Head, for a reason other than [`Error::HeadMoved`].
     #[error("could not move the Drive's Head")]
     Coordinator(#[source] Box<dyn std::error::Error + Send + Sync>),
 
-    /// Something that should be impossible happened inside the engine.
     #[error("internal error: {0}")]
     Internal(&'static str),
 
-    /// A source directory could not be read while seeding.
     #[error("reading source {path}")]
     Source {
-        /// The path that could not be read.
         path: String,
-        /// The underlying I/O error.
         #[source]
         source: std::io::Error,
     },

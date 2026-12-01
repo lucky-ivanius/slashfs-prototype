@@ -1,9 +1,7 @@
 import AppKit
 
-/// The general pasteboard, as Copy fills it with the Recovery Key.
 enum Pasteboard {
-    /// Puts `text` on the pasteboard, marked concealed so that clipboard managers that honour
-    /// the marker keep no history of it.
+    /// Marks the text concealed, so clipboard managers that honour the marker keep no history of it
     static func copyConcealed(_ text: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()

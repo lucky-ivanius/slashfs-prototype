@@ -1,6 +1,3 @@
-//! Tests for the NFS adapter (issues #6 and #9). They call the `NFSFileSystem` methods
-//! directly, with no socket and no mount, against a Drive seeded into the in-RAM fake 0G.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,7 +9,6 @@ use slashfs_core::view::{DriveView, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, Drive, Head, HeadStore, SourceDir, seed};
 use slashfs_nfs::DriveFs;
 
-/// The fake 0G, with a switch that makes every read hang for longer than the deadline.
 #[derive(Default)]
 struct Store {
     inner: FakeStorage,
@@ -43,7 +39,6 @@ fn drive() -> (Arc<Store>, DriveFs<Store>) {
     (store, fs)
 }
 
-/// [`drive`], with the view the file system serves.
 fn drive_and_view() -> (Arc<Store>, Arc<DriveView<Store>>, DriveFs<Store>) {
     let mut docs = SourceDir::new();
     docs.insert_file("notes.txt", b"notes".to_vec());
@@ -69,7 +64,6 @@ fn drive_and_view() -> (Arc<Store>, Arc<DriveView<Store>>, DriveFs<Store>) {
     (store, Arc::clone(&view), DriveFs::new(view))
 }
 
-/// The error code of a failed call, since `nfsserve`'s enums have no `PartialEq`.
 fn err<T>(result: Result<T, nfsstat3>) -> Option<u32> {
     result.err().map(|s| s as u32)
 }
@@ -108,8 +102,6 @@ async fn a_file_can_be_looked_up_and_read() {
 
 #[tokio::test]
 async fn files_and_folders_report_zero_bytes_used_on_disk() {
-    // Finder's "on disk" figure for an NFS file is the server's `used` value. A Drive
-    // stores nothing on the Mac's disk, so it is 0 whatever the file's size (SPEC §8).
     let (_, fs) = drive();
     let hello = fs.lookup(fs.root_dir(), &name("hello.txt")).await.unwrap();
 
@@ -195,7 +187,6 @@ async fn a_new_file_is_created_written_and_read_back_before_any_commit() {
 
 #[tokio::test]
 async fn overwriting_a_file_cuts_it_to_zero_then_writes_the_new_bytes() {
-    // What `open(O_TRUNC)` and a write look like over NFS: SETATTR size 0, then WRITE.
     let (_, fs) = drive();
     let hello = fs.lookup(fs.root_dir(), &name("hello.txt")).await.unwrap();
 
@@ -345,10 +336,6 @@ async fn a_folder_lists_in_pages() {
 
 #[tokio::test]
 async fn a_listing_leaves_out_the_appledouble_file_of_a_file_or_folder_next_to_it() {
-    // macOS keeps a file's extended attributes (Finder tags, `com.apple.provenance`) in a
-    // `._<name>` file next to it on NFS. On a local disk they are invisible, so a listing
-    // leaves them out while the file they belong to is there. An orphan stays listed: the
-    // kernel has to see it to clean it up before it removes the folder.
     let (_, fs) = drive();
     let root = fs.root_dir();
     let docs = fs.lookup(root, &name("docs")).await.unwrap();
@@ -392,7 +379,6 @@ async fn a_listing_leaves_out_the_appledouble_file_of_a_file_or_folder_next_to_i
     }
     assert_eq!(listed(docs).await, ["notes.txt"]);
 
-    // The kernel still finds them by name.
     assert_eq!(fs.lookup(docs, &name("._notes.txt")).await.ok(), Some(tags));
     assert_eq!(
         fs.read(tags, 0, 100).await.unwrap(),
@@ -420,7 +406,6 @@ async fn listing_pages_skip_hidden_appledouble_files_without_losing_entries() {
         }
         after = *seen.last().unwrap();
     }
-    // docs, hello.txt and file-0 to file-4.
     assert_eq!(seen.len(), 7, "{seen:?}");
 }
 
@@ -445,7 +430,6 @@ async fn a_read_0g_does_not_answer_in_time_fails_with_an_io_error() {
     assert!(started.elapsed() < Duration::from_millis(800));
 }
 
-/// The Drive's Head as its Durable Object keeps it: moved only by compare-and-swap.
 #[derive(Default)]
 struct Heads(std::sync::Mutex<Option<Head>>);
 
@@ -477,8 +461,6 @@ impl HeadStore for Heads {
 
 #[tokio::test]
 async fn a_full_buffer_holds_the_write_reply_back_and_then_answers_it_normally() {
-    // SPEC §5.5.2: a full Pending buffer delays the WRITE reply. It never answers
-    // JUKEBOX or NOSPC, so the caller just sees `write()` take longer.
     let store = Arc::new(Store::default());
     let config = ReaderConfig {
         pending_cap: 256 * 1024,
@@ -514,7 +496,6 @@ async fn a_full_buffer_holds_the_write_reply_back_and_then_answers_it_normally()
         "the reply is held back: neither an error nor a result yet"
     );
 
-    // The uploader starts, a Commit lands, and the held reply is released.
     let committer = Committer::start(
         Arc::clone(&view),
         Arc::new(Heads::default()),

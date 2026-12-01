@@ -1,16 +1,3 @@
-//! The Linux implementations of the platform pieces a mount needs, for the CLI in an
-//! Agent's sandbox (SPEC §4.1).
-//!
-//! - [`FuseMounts`] serves a Drive over FUSE 3 and mounts it, through `slashfs-fuse`. When
-//!   the machine lacks something FUSE needs, mounting fails with a [`FuseUnavailable`]
-//!   saying what.
-//! - [`AvailableMemory`] turns the memory the sandbox has left into a pressure level.
-//! - [`mount_env`] puts them together, with the status sockets in the user's runtime folder
-//!   and each view sized for the RAM the sandbox may use.
-//!
-//! There is no secret store: on Linux the Agent token comes from `SLASHFS_AGENT_TOKEN` and
-//! stays in RAM ([`crate::agents`]).
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,22 +14,13 @@ use crate::mount::{
     MountAdapter, MountEnv, MountedAt, MountedDrive, ServedMount, Serving, Timings,
 };
 
-/// The open files a mount asks for, as on macOS: a busy mount's connections to 0G come
-/// close to the usual soft limit of 1,024.
 const OPEN_FILES_WANTED: libc::rlim_t = 10_240;
 
-/// Below this share of its RAM left, a sandbox counts as under memory-pressure WARN.
 const WARN_BELOW_PERCENT: u64 = 15;
-/// Below this share, CRITICAL.
 const CRITICAL_BELOW_PERCENT: u64 = 5;
 
-/// What a mount needs on Linux: [`FuseMounts`], [`AvailableMemory`], the status sockets in
-/// [`status_dir`], and each view's read cache and Pending cap sized for the RAM the sandbox
-/// may use (SPEC §5.4, §5.5). It also raises this process's open-file limit.
-///
-/// # Errors
-///
-/// Returns an error if the RAM size can't be read.
+/// What a mount needs on Linux, with each view sized for the RAM the sandbox may use. Also
+/// raises this process's open-file limit
 pub fn mount_env() -> Result<MountEnv<FuseMounts>> {
     raise_open_file_limit();
     let ram = total_ram()?;
@@ -59,18 +37,12 @@ pub fn mount_env() -> Result<MountEnv<FuseMounts>> {
     })
 }
 
-/// Whether this machine has the FUSE device every mount needs, so a front end can say what
-/// is missing before it signs in. A mount may still be refused for want of permission.
-///
-/// # Errors
-///
-/// Returns what is missing if `/dev/fuse` is missing or can't be opened.
+/// Whether `/dev/fuse` is there and opens, so a front end can say what is missing before it
+/// signs in. A mount may still be refused for want of permission
 pub fn check_fuse() -> Result<(), FuseUnavailable> {
     mount::check_device()
 }
 
-/// Where Linux distributions keep their CA certificates: the files and folder that
-/// `rustls-platform-verifier` reads, through `openssl-probe`, on Linux.
 const CA_CERTIFICATES: [&str; 7] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -81,19 +53,10 @@ const CA_CERTIFICATES: [&str; 7] = [
     "/etc/ssl/certs",
 ];
 
-/// This machine has no CA certificates, so no TLS connection can be checked: the
-/// Coordinator, Clerk and 0G can't be reached. Minimal images such as `debian:slim` have
-/// none until the `ca-certificates` package is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this machine has no CA certificates to check TLS connections with")]
 pub struct NoCaCertificates;
 
-/// Whether this machine has CA certificates where TLS looks for them, so a front end can say
-/// so before any connection fails.
-///
-/// # Errors
-///
-/// Returns [`NoCaCertificates`] if it has none.
 pub fn check_ca_certificates() -> Result<(), NoCaCertificates> {
     let from_env = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
         .into_iter()
@@ -107,7 +70,6 @@ pub fn check_ca_certificates() -> Result<(), NoCaCertificates> {
     }
 }
 
-/// Whether `place` is a file of certificates or a folder with any in it.
 fn has_certificates(place: &Path) -> bool {
     match std::fs::metadata(place) {
         Ok(m) if m.is_file() => m.len() > 0,
@@ -116,9 +78,6 @@ fn has_certificates(place: &Path) -> bool {
     }
 }
 
-/// Where the mounts' status sockets go: `$XDG_RUNTIME_DIR/slashfs`, the user's private
-/// runtime folder, or `/tmp/slashfs-<uid>` in a sandbox that has none. The mount makes the
-/// folder only its user can open.
 #[must_use]
 pub fn status_dir() -> PathBuf {
     status_dir_in(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
@@ -135,12 +94,7 @@ fn status_dir_in(runtime_dir: Option<PathBuf>) -> PathBuf {
     }
 }
 
-/// The RAM this process may use: the machine's, or its cgroup's limit if that is lower, as
-/// a sandbox's usually is.
-///
-/// # Errors
-///
-/// Returns an error if `/proc/meminfo` can't be read.
+/// The RAM this process may use: the machine's, or its cgroup's limit if that is lower
 pub fn total_ram() -> Result<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
     let machine =
@@ -150,7 +104,6 @@ pub fn total_ram() -> Result<u64> {
         .map_or(machine, |limit| limit.min(machine)))
 }
 
-/// The value of `field` in `/proc/meminfo`'s text, in bytes.
 fn meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {
     meminfo.lines().find_map(|line| {
         let rest = line.strip_prefix(field)?.strip_prefix(':')?;
@@ -159,11 +112,9 @@ fn meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {
     })
 }
 
-/// This process's cgroup v2 folder, where its memory limit and use are kept.
 struct Cgroup(PathBuf);
 
 impl Cgroup {
-    /// The cgroup this process is in, if the machine has cgroup v2.
     fn own() -> Option<Self> {
         let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
         let relative = membership.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -175,12 +126,10 @@ impl Cgroup {
         std::fs::read_to_string(self.0.join(file)).ok()
     }
 
-    /// The cgroup's memory limit, or `None` if it has none (`max`).
     fn limit(&self) -> Option<u64> {
         self.read("memory.max")?.trim().parse().ok()
     }
 
-    /// What is left under the limit, and the limit.
     fn available(&self) -> Option<(u64, u64)> {
         let limit = self.limit()?;
         let current: u64 = self.read("memory.current")?.trim().parse().ok()?;
@@ -189,8 +138,6 @@ impl Cgroup {
     }
 }
 
-/// What a cgroup with `limit` that uses `current` has left. Its inactive file cache counts
-/// as left: the kernel drops it before it runs out.
 fn cgroup_available(limit: u64, current: u64, memory_stat: &str) -> u64 {
     let reclaimable = memory_stat
         .lines()
@@ -199,7 +146,6 @@ fn cgroup_available(limit: u64, current: u64, memory_stat: &str) -> u64 {
     limit.saturating_sub(current.saturating_sub(reclaimable))
 }
 
-/// The memory-pressure level of `available` bytes left of `total`.
 fn pressure_of(available: u64, total: u64) -> MemoryPressure {
     if total == 0 {
         return MemoryPressure::Normal;
@@ -214,9 +160,8 @@ fn pressure_of(available: u64, total: u64) -> MemoryPressure {
     }
 }
 
-/// Linux has no single pressure level like macOS's, so this reads how much memory is left:
-/// under the cgroup's limit if it has one, as a sandbox usually does, or else the machine's
-/// `MemAvailable`. Under 15 % left is WARN, and under 5 % CRITICAL.
+/// Memory pressure from the memory left, under the cgroup's limit if it has one or else
+/// `MemAvailable`. Under 15 % left is WARN, under 5 % CRITICAL
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AvailableMemory;
 
@@ -232,8 +177,6 @@ impl MemoryPressureSignal for AvailableMemory {
     }
 }
 
-/// Raises the soft limit on open files towards [`OPEN_FILES_WANTED`]. Failing to only risks
-/// `EMFILE` later, so it is a warning, not an error.
 fn raise_open_file_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -255,12 +198,9 @@ fn raise_open_file_limit() {
     }
 }
 
-/// Drives served and mounted over FUSE 3.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FuseMounts;
 
-/// A Drive [`FuseMounts`] serves. Dropping it unmounts the Drive if it still is, and ends
-/// the FUSE session.
 #[derive(Debug)]
 pub struct FuseServed(mount::Served);
 

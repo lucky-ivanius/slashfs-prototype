@@ -1,9 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "New Drive…" opens: a name, and the Workspace once the account belongs to a
-/// shared one, then Create. The Drive starts toggled on and opens in Finder once it is
-/// mounted (SPEC §5.8).
 struct NewDriveView: View {
     static let windowID = "new-drive"
 

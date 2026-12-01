@@ -1,7 +1,3 @@
-//! Keeping several Drives mounted at once, by Drive ID, as an app does, through
-//! `slashfs-client`'s public API. It runs against the fake mount adapter, the in-memory
-//! Coordinator and an in-RAM 0G, so nothing mounts for real.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +17,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::storage::{Storage, TxSeq};
 use slashfs_core::view::ReaderConfig;
 
-/// Mount timings fast enough for tests. Commits start 50 ms after the last change.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -43,7 +38,6 @@ fn quick() -> Timings {
     }
 }
 
-/// The in-RAM 0G, which can be cut off.
 #[derive(Default)]
 struct Net {
     store: FakeStorage,
@@ -51,7 +45,6 @@ struct Net {
 }
 
 impl Net {
-    /// Cuts 0G off: every Commit fails from now on, so what is Pending stays Pending.
     fn go_down(&self) {
         self.down.store(true, Ordering::SeqCst);
     }
@@ -74,7 +67,6 @@ impl Storage for Net {
     }
 }
 
-/// One Mac with one account's Drives, on one Coordinator and one 0G.
 struct Mac {
     mounts: Mounts<Arc<FakeMounts>>,
     table: Arc<FakeMounts>,
@@ -94,7 +86,6 @@ impl Mac {
         )
     }
 
-    /// Another Mac signed in to the same account, with the same Master Key.
     fn another(&self) -> Self {
         Self::on(
             Arc::clone(&self.directory),
@@ -171,7 +162,6 @@ impl Mac {
     }
 }
 
-/// Waits up to 5 s for `done`.
 fn eventually(what: &str, done: impl Fn() -> bool) {
     let give_up = Instant::now() + Duration::from_secs(5);
     while !done() {

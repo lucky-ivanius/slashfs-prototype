@@ -1,23 +1,3 @@
-/**
- * Agents (SPEC §5.6, ADR-0018): programs an Admin sets up to use some of a Workspace's
- * Drives, each read-only or read-write, with credentials of their own.
- *
- * An Admin's Mac makes the Agent's X25519 key pair and seals each chosen Drive Key to it.
- * {@link createAgent} makes the Agent's Clerk API key, keeps the Agent in its Workspace's
- * {@link WorkspaceState} and gives each Drive's {@link DriveState} its grant. The app puts
- * the API key and the Agent's private key in the Agent token, which it shows once.
- *
- * An Agent calls with its API key as the bearer token. {@link agentCaller} accepts it only
- * if Clerk verified it, it carries the Agent claim, it is the key made for the Agent the
- * claim names, and that Agent is still in its Workspace. Clerk's answer is kept for 5
- * minutes in the key's {@link AgentKey}. {@link removeAgent} revokes the key, forgets that
- * answer and takes the Agent's grants away, so its token stops working at once. It also
- * marks each of the Agent's Drives as needing a new Drive Key Generation, so nothing
- * Committed afterwards opens with the key it had (ADR-0017).
- *
- * An Agent of a Workspace the caller isn't an Admin of answers like one that doesn't exist.
- */
-
 import type { Hex } from "viem";
 import { bytesToHex, sha256, stringToBytes } from "viem";
 
@@ -30,14 +10,11 @@ import { CoordinatorError, agentNotSignedIn } from "../lib/errors.ts";
 import type { Caller } from "../types.ts";
 import { requireAdmin, workspaceNotFound } from "./membership.ts";
 
-/** A new Agent, and the API key it signs in with, which is shown only now. */
 export type CreatedAgent = { agent: AgentSummary; apiKey: string };
 
 /**
- * The Agent whose API key `secret` is, as it calls now.
- *
- * @throws {CoordinatorError} 401 `not_signed_in` if Clerk refuses the key, it isn't an
- *   Agent's, or its Agent was removed; 502 `clerk_failed` if Clerk can't be asked.
+ * Accepts the key only if Clerk verifies it and it is the key made for the Agent its claim names.
+ * Clerk's answer is cached for `AGENT_KEY_CACHE_MS`
  */
 export async function agentCaller(env: CloudflareBindings, secret: string): Promise<Caller> {
   const now = Date.now();
@@ -48,8 +25,6 @@ export async function agentCaller(env: CloudflareBindings, secret: string): Prom
     if (key === null) {
       throw agentNotSignedIn("the Agent token is not valid, or its Agent was removed");
     }
-    // Users can make their own API keys through Clerk's Frontend API, so a key is an
-    // Agent's only with the claim the Coordinator puts on it, for the Workspace it names.
     if (key.claim === null || key.subject !== key.claim.workspaceId) {
       throw agentNotSignedIn("this API key was not made for a slashfs Agent");
     }
@@ -60,8 +35,6 @@ export async function agentCaller(env: CloudflareBindings, secret: string): Prom
     verified.agentId as Hex,
     now,
   );
-  // The claim alone could be copied onto a user's own key: only the key made for the Agent
-  // signs it in.
   if (agent === null || agent.apiKeyId !== verified.apiKeyId) {
     throw agentNotSignedIn("the Agent token is not valid, or its Agent was removed");
   }
@@ -73,12 +46,6 @@ export async function agentCaller(env: CloudflareBindings, secret: string): Prom
   };
 }
 
-/**
- * The Agents of `workspaceId`, for its Admin `userId`.
- *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member; 403
- *   `not_admin` if they are a Member but not an Admin.
- */
 export async function listAgents(
   env: CloudflareBindings,
   userId: string,
@@ -89,16 +56,7 @@ export async function listAgents(
   return agents.map(summary);
 }
 
-/**
- * Makes an Agent of `workspaceId`, for its Admin `userId`, with its Clerk API key and a
- * grant on each Drive it is made for.
- *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member or it
- *   isn't set up; 403 `not_admin` if they are a Member but not an Admin; 404 `drive_not_found` if a Drive isn't the Workspace's; 409
- *   `old_generation` if a key was sealed for another generation than its Drive's; 403
- *   `too_many_agents` if the Workspace is full; 502 `clerk_failed` if Clerk fails. Nothing is
- *   left behind when it throws.
- */
+/** Nothing is left behind when it throws */
 export async function createAgent(
   env: CloudflareBindings,
   userId: string,
@@ -113,7 +71,6 @@ export async function createAgent(
   if (!(await workspace.hasRoomForAgent())) {
     throw tooManyAgents();
   }
-  // Every Drive is checked before Clerk is asked for a key, so a bad request costs nothing.
   const drives = await Promise.all(
     request.drives.map(async (grant) => ({
       grant,
@@ -183,7 +140,6 @@ export async function createAgent(
       }
     }
   } catch (error) {
-    // Undone in full, so a failed creation leaves no Agent and no working key.
     await takeApart(env, agent);
     await revokeAgentKey(env, agent.apiKeyId).catch((revokeError: unknown) => {
       console.error("revoking the API key of an Agent that failed to be made failed", revokeError);
@@ -194,14 +150,8 @@ export async function createAgent(
 }
 
 /**
- * Removes the Agent `agentId` of `workspaceId`, for its Admin `userId`: revokes its API key,
- * forgets Clerk's answer about it and takes away its grants, so its token stops working at
- * once. Each of its Drives then needs a new Drive Key Generation, which Live Sync tells their
- * mounts.
- *
- * @throws {CoordinatorError} 404 `workspace_not_found` if `userId` is not its Member; 403
- *   `not_admin` if they are a Member but not an Admin; 404 `agent_not_found` if it has no such Agent; 502 `clerk_failed` if Clerk can't revoke the
- *   key, and then nothing changed.
+ * Revokes the key first, so a Clerk failure changes nothing. Each of the Agent's Drives then
+ * needs a new Drive Key Generation
  */
 export async function removeAgent(
   env: CloudflareBindings,
@@ -220,7 +170,6 @@ export async function removeAgent(
       `the Workspace has no Agent with ID ${agentId}`,
     );
   }
-  // Revoked first: if Clerk fails, the Agent is still listed, and removing it again retries.
   await revokeAgentKey(env, agent.apiKeyId);
   const remaining = agents
     .filter((a) => a.agentId !== agentId)
@@ -228,18 +177,11 @@ export async function removeAgent(
   await takeApart(env, agent, remaining);
 }
 
-/**
- * Takes `agent` out of its Workspace, its Drives and the key cache. With `remaining`, the
- * Workspace's other Agents, it was in use, so each of its Drives needs a new Drive Key
- * Generation; without, it never was, as when making it failed.
- */
 async function takeApart(
   env: CloudflareBindings,
   agent: AgentRecord,
   remaining?: { agentId: Hex; publicKey: Hex }[],
 ): Promise<void> {
-  // The Drives first and the Workspace last: if a Drive fails, the Agent is still listed,
-  // and removing it again marks every Drive that still needs it.
   await Promise.all(
     agent.drives.map(({ driveId }) => {
       const drive = env.DRIVE_STATE.getByName(driveId);
@@ -252,12 +194,10 @@ async function takeApart(
   await env.WORKSPACE_STATE.getByName(agent.workspaceId).removeAgent(agent.agentId);
 }
 
-/** What an Admin sees of an Agent: everything but its key's ID and hash. */
 function summary({ apiKeyId: _id, keyHash: _hash, ...agent }: AgentRecord): AgentSummary {
   return agent;
 }
 
-/** The SHA-256 of an API key's secret, which names its cache entry. */
 function keyHash(secret: string): Hex {
   return sha256(stringToBytes(secret));
 }

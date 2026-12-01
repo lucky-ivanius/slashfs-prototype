@@ -1,6 +1,3 @@
-//! Segment uploads built from a file and its tree: the bytes the 0G SDK's uploader
-//! sends, with proofs a storage node accepts.
-
 mod common;
 
 use common::sample;
@@ -8,9 +5,6 @@ use slashfs_zg::{
     Error, MerkleTree, SECTOR_SIZE, SEGMENT_SIZE, SegmentWithProof, data_segments, segment_range,
 };
 
-/// Sizes that hit every cut: under a sector, one sector, one segment, one segment and a
-/// byte, multi-segment sizes that aren't powers of two, and one whose padding adds a
-/// segment with no data.
 const SIZES: [usize; 8] = [
     1,
     SECTOR_SIZE,
@@ -58,7 +52,6 @@ fn only_the_last_segment_is_short() {
     let segments = segments(&file, &tree);
     assert_eq!(segments.len(), 26);
     assert!(segments[..25].iter().all(|s| s.data.len() == SEGMENT_SIZE));
-    // 1000 bytes are 4 sectors.
     assert_eq!(segments[25].data.len(), 4 * SECTOR_SIZE);
     assert!(segments[25].data[1000..].iter().all(|&b| b == 0));
 }
@@ -78,7 +71,6 @@ fn every_segment_carries_a_proof_a_storage_node_accepts() {
 
 #[test]
 fn padding_only_segments_are_never_built() {
-    // 16 segments and a byte pad to 18 segments, but only 17 hold data.
     let file = sample(16 * SEGMENT_SIZE + 1);
     let tree = MerkleTree::new(&file).unwrap();
     assert_eq!(tree.num_segments(), 18);
@@ -91,7 +83,6 @@ fn padding_only_segments_are_never_built() {
             segments: 17
         })
     ));
-    // The last data segment is one sector, and the node pads the rest of it.
     let last = SegmentWithProof::new(&file, &tree, 16).unwrap();
     assert_eq!(last.data.len(), SECTOR_SIZE);
     last.validate().unwrap();
@@ -144,7 +135,6 @@ fn a_node_turns_down_a_segment_whose_data_or_proof_was_changed() {
     short_lemma.proof.lemma.pop();
     rejected(short_lemma);
 
-    // A one-segment proof must name the file's root too.
     let small = sample(10);
     let small_tree = MerkleTree::new(&small).unwrap();
     let mut forged = SegmentWithProof::new(&small, &small_tree, 0).unwrap();
@@ -170,14 +160,12 @@ fn a_segment_past_the_file_is_out_of_range() {
 
 #[test]
 fn segment_range_is_the_flow_segments_a_file_spans() {
-    // The SDK's `segment_range` gives the same first segment and `end - 1` as its last.
     assert_eq!(
         segment_range(3 * 1024, 25 * SEGMENT_SIZE as u64 + 1000),
         3..29
     );
     assert_eq!(segment_range(3 * 1024, SEGMENT_SIZE as u64), 3..4);
     assert_eq!(segment_range(1000, 100), 0..1);
-    // Two sectors either side of a segment boundary.
     assert_eq!(segment_range(1023, 512), 0..2);
     assert_eq!(segment_range(2048, 0), 2..2);
 }

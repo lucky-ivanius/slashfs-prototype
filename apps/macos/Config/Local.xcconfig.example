@@ -1,9 +1,6 @@
-// Optional. Copy to Local.xcconfig (ignored by git) to sign with your Apple Developer team,
-// so the Debug build keeps its session in the data protection keychain as Release does.
-// Without it, Debug builds are signed ad hoc and use the login keychain.
-//
-// Your team ID is under Membership details at developer.apple.com/account. Xcode then makes
-// the development provisioning profile the keychain access group needs.
+// Optional. Copy to Local.xcconfig to sign Debug builds with your team, so they use the
+// data protection keychain like Release. Team ID is under Membership details at
+// developer.apple.com/account
 DEVELOPMENT_TEAM = ABCDE12345
 CODE_SIGN_STYLE = Automatic
 CODE_SIGN_IDENTITY = Apple Development

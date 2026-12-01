@@ -1,10 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The Settings window: who this Mac is signed in as, "Show Recovery Key", Launch at login,
-/// and About (SPEC §5.7, §5.8). There is no "Remove This Mac…": iCloud Keychain syncs the
-/// Master Key, so deleting it here would delete it on every Mac (ADR-0019). Each setting is
-/// a hairline row, so the update setting joins as a row of its own.
 struct SettingsView: View {
     let model: MenuModel
 
@@ -57,14 +53,12 @@ struct SettingsView: View {
         .foregroundStyle(Brand.ink)
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
-        // The user may have changed it in System Settings meanwhile.
         .onAppear {
             model.refreshLaunchAtLogin()
             Task { await model.refreshRecoveryKeyReminder() }
         }
     }
 
-    /// This build's version, such as "Version 0.1.0 (1)".
     private static var version: String {
         let info = Bundle.main.infoDictionary ?? [:]
         return MenuModel.version(
@@ -73,8 +67,6 @@ struct SettingsView: View {
     }
 }
 
-/// A problem under a setting, from the model's lines: what went wrong, then the detail. No
-/// lines show nothing.
 private struct ProblemLines: View {
     let lines: [String]
 
@@ -86,7 +78,6 @@ private struct ProblemLines: View {
     }
 }
 
-/// A setting: a hairline above, its title and detail, and its control at the trailing edge.
 private struct SettingsRow<Control: View, Leading: View>: View {
     let title: String
     let detail: String

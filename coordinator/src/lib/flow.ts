@@ -1,8 +1,3 @@
-/**
- * The parts of 0G's Flow and Market contracts the Coordinator uses: building a Commit's
- * `batchSubmit` call and reading the `Submit` events back from its receipt (SPEC §4.2, §7).
- */
-
 import {
   type Address,
   type Hex,
@@ -26,10 +21,7 @@ export const flowAbi = parseAbi([
 
 export const marketAbi = parseAbi(["function pricePerSector() view returns (uint256)"]);
 
-/**
- * The calldata for one Commit: every Pack in one `batchSubmit` (ADR-0004). The Coordinator sets
- * `tags` to the Drive ID and `submitter` to the sponsor wallet; the client sets neither.
- */
+/** Sets `tags` to the Drive ID and `submitter` to the sponsor wallet. The client sets neither */
 export function batchSubmitCalldata(request: CommitRequest, sponsor: Address): Hex {
   return encodeFunctionData({
     abi: flowAbi,
@@ -48,13 +40,8 @@ export function batchSubmitCalldata(request: CommitRequest, sponsor: Address): H
 }
 
 /**
- * Reads each Pack's sequence number from a Commit's receipt logs, in submission order.
- *
- * Only `Submit` events from the Flow contract and the sponsor wallet count. Each must carry
- * the Drive ID and the nodes the client sent, in order, so a sequence number is never handed
- * back for someone else's Pack.
- *
- * @throws {Error} if the events do not line up one-to-one with the request's Packs.
+ * Counts only the sponsor's `Submit` events from the Flow contract that match the request's Packs,
+ * so a sequence number is never handed back for someone else's Pack
  */
 export function submissionIndexes(
   logs: readonly Log[],

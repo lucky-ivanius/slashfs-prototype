@@ -1,25 +1,4 @@
-//! The `MountAdapter` for macOS (SPEC §4.1, ADR-0001): a loopback NFSv3 server, built on
-//! `nfsserve`, that serves a Drive from `slashfs-core` and is mounted with `mount_nfs`.
-//!
-//! [`DriveFs`] answers NFS calls from a [`DriveView`]. Reads, writes, new files and
-//! folders, size changes, renames and removals all go to the view. A WRITE is answered
-//! as `FILE_SYNC` as soon as its bytes are sealed in RAM (ADR-0005); the Drive's
-//! Committer carries them to 0G a few seconds later. A read-only view, a read-only
-//! Agent's, has every change answered `NFS3ERR_ROFS`, which apps see as `EROFS`.
-//! [`mount`] holds the `mount_nfs` and `umount` side, and exists on macOS only; elsewhere
-//! the crate is just the file system, which its tests still cover.
-//!
-//! macOS keeps extended attributes, Finder tags among them, in `._` AppleDouble files,
-//! which are stored like any other file. A listing leaves out the ones that belong to a
-//! file listed beside them, as a local disk would, by `slashfs-core`'s rule (SPEC §5.5,
-//! ADR-0010).
-//!
-//! View calls block, sometimes for up to the view's 4 s deadline, so each one runs on
-//! Tokio's blocking pool and never stalls the server's other connections. A view
-//! timeout becomes `NFS3ERR_IO`, which apps see as `EIO`, well before macOS would mark
-//! the server "not responding" (SPEC §5.4).
-//!
-//! Logs never name files (SPEC §10).
+//! A loopback NFSv3 server that serves a Drive, the `MountAdapter` for macOS
 
 #[cfg(target_os = "macos")]
 pub mod mount;
@@ -36,18 +15,14 @@ use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use slashfs_core::view::{Attr, DriveView, MAX_FILE_SIZE, NodeKind, without_attached_appledouble};
 use slashfs_core::{Error, Storage};
 
-/// The read size the server advertises in FSINFO. `nfsserve`'s default of 124 KiB caps
-/// the macOS client's reads below the `rsize` mount option (ADR-0001).
+/// The FSINFO read size, in bytes. `nfsserve`'s default caps macOS reads below `rsize`
 pub const READ_SIZE: u32 = 1024 * 1024;
 
-/// The write size the server advertises. Writes of 512 KiB or more stall the macOS
-/// client for up to 30 s when replies are delayed (ADR-0001).
+/// The FSINFO write size, in bytes. Writes of 512 KiB or more stall the macOS client
 pub const WRITE_SIZE: u32 = 256 * 1024;
 
-/// The `fsid` every node reports: "slashfs" in ASCII.
 const FSID: u64 = 0x0073_6c61_7368_6673;
 
-/// An `nfsserve` file system that serves one Drive.
 pub struct DriveFs<S> {
     view: Arc<DriveView<S>>,
     uid: u32,
@@ -55,7 +30,6 @@ pub struct DriveFs<S> {
 }
 
 impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
-    /// Serves the Drive behind `view`. Files belong to the user running the server.
     #[must_use]
     pub fn new(view: Arc<DriveView<S>>) -> Self {
         // SAFETY: getuid and getgid cannot fail and touch no memory.
@@ -63,7 +37,7 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         Self { view, uid, gid }
     }
 
-    /// Runs a view call on the blocking pool and maps its error to an NFS status.
+    /// Runs a blocking view call on Tokio's blocking pool and maps its error to an NFS status
     async fn call<T: Send + 'static>(
         &self,
         op: &'static str,
@@ -74,7 +48,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(status_for(op, &err)),
             Err(_) => {
-                // The panic message is not logged: it could hold a file name.
                 tracing::error!(op, "view call panicked");
                 Err(nfsstat3::NFS3ERR_IO)
             }
@@ -94,8 +67,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             uid: self.uid,
             gid: self.gid,
             size,
-            // Disk space used on this Mac: none, since Drive data lives only in RAM. Finder
-            // shows it as "on disk"; `stat`'s block count ignores it (SPEC §8).
             used: 0,
             rdev: specdata3::default(),
             fsid: FSID,
@@ -106,8 +77,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         }
     }
 
-    /// Applies the size and modification time an NFS call asks for, if any. Owners and
-    /// modes are not kept: every file belongs to the user running the server.
     async fn apply(&self, op: &'static str, id: fileid3, attr: &sattr3) -> Result<Attr, nfsstat3> {
         let size = match attr.size {
             set_size3::size(size) => Some(size),
@@ -122,7 +91,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
     }
 }
 
-/// An NFS timestamp for `time`.
 fn nfs_time(time: SystemTime) -> nfstime3 {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     nfstime3 {
@@ -131,13 +99,11 @@ fn nfs_time(time: SystemTime) -> nfstime3 {
     }
 }
 
-/// The time an NFS timestamp names.
 fn system_time(time: nfstime3) -> SystemTime {
     UNIX_EPOCH + Duration::new(u64::from(time.seconds), time.nseconds.min(999_999_999))
 }
 
-/// The NFS status for a view error. Failures that are not the caller's fault are logged,
-/// without the file name the error may carry.
+/// Maps a view error to an NFS status, logging failures without the file name
 fn status_for(op: &str, err: &Error) -> nfsstat3 {
     match err {
         Error::NotFound(_) => nfsstat3::NFS3ERR_NOENT,
@@ -163,8 +129,6 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
             nfsstat3::NFS3ERR_IO
         }
         Error::WritesStopped => {
-            // The only case where a full buffer is not simply waited out: no Commit can
-            // ever make room, so waiting would hang the app for good.
             tracing::warn!(op, "the Pending buffer is full and no Commit can free it");
             nfsstat3::NFS3ERR_IO
         }
@@ -175,7 +139,6 @@ fn status_for(op: &str, err: &Error) -> nfsstat3 {
     }
 }
 
-/// A short, name-free description of an error for logs.
 fn err_kind(err: &Error) -> &'static str {
     match err {
         Error::Manifest(_) => "malformed Manifest node",
@@ -186,14 +149,10 @@ fn err_kind(err: &Error) -> &'static str {
     }
 }
 
-/// A name from the wire as UTF-8, to look up. Manifest names are always UTF-8, so a name
-/// that is not cannot exist in the Drive.
 fn utf8(name: &filename3) -> Result<String, nfsstat3> {
     String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_NOENT)
 }
 
-/// A name from the wire as UTF-8, for a new file or folder. Manifest names are UTF-8, so
-/// one that is not cannot be stored.
 fn new_name(name: &filename3) -> Result<String, nfsstat3> {
     String::from_utf8(name.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)
 }
@@ -201,8 +160,6 @@ fn new_name(name: &filename3) -> Result<String, nfsstat3> {
 #[async_trait]
 impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
     fn capabilities(&self) -> VFSCapabilities {
-        // A read-only Agent's Drive: the server answers every change `NFS3ERR_ROFS`, which
-        // apps see as `EROFS` (ADR-0018).
         if self.view.is_read_only() {
             VFSCapabilities::ReadOnly
         } else {
@@ -318,7 +275,6 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
         let listing = self.call("readdir", move |r| r.list(dirid)).await?;
-        // Entries come ordered by node number, which doubles as the paging cookie.
         let mut rest = without_attached_appledouble(listing)
             .filter(|e| e.attr.id > start_after)
             .peekable();
@@ -342,12 +298,10 @@ impl<S: Storage + Send + Sync + 'static> NFSFileSystem for DriveFs<S> {
         _symlink: &nfspath3,
         _attr: &sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        // Drives hold no symlinks (the Manifest has no kind for them).
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
     async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
-        // Drives hold no symlinks.
         Err(nfsstat3::NFS3ERR_INVAL)
     }
 

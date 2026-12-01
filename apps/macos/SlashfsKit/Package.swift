@@ -2,11 +2,6 @@
 
 import PackageDescription
 
-// The app's logic, below its SwiftUI views:
-// - SlashfsFFI: the Swift bindings to slashfs-ffi and the XCFramework they call, both
-//   written by scripts/build-rust.sh and not committed.
-// - SlashfsKit: the `SlashfsClient` protocol the generated `Client` conforms to, and the
-//   menu model, which depends only on that protocol so its tests can use a fake.
 let package = Package(
     name: "SlashfsKit",
     platforms: [.macOS(.v14)],
@@ -19,7 +14,6 @@ let package = Package(
             name: "SlashfsFFI",
             dependencies: ["SlashfsFFIRust"],
             linkerSettings: [
-                // What the Rust code calls: the Keychain and TLS certificate checks.
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
             ]

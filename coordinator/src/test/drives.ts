@@ -1,24 +1,16 @@
-/** Calls to the Drive routes, and the values they carry, for tests. */
-
 import { exports } from "cloudflare:workers";
 import type { Hex } from "viem";
 
 import { isObject } from "../lib/validate.ts";
 
-/** A Drive ID made from `n`. Tests pick numbers no other test in the file uses. */
 export function driveId(n: number): Hex {
   return `0x${n.toString(16).padStart(64, "0")}`;
 }
 
-/**
- * Stand-in bytes for a Drive Key wrapped under a Workspace Key. The Coordinator can't open it and
- * never tries, so any bytes of a plausible size do.
- */
 export function wrappedKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(96)}`;
 }
 
-/** A Head pointing at a root folder node in the Pack with sequence number `txSeq`. */
 export function head(txSeq: number, offset = 0, length = 120) {
   return { txSeq, offset, length };
 }
@@ -42,23 +34,14 @@ export function call(
   });
 }
 
-/**
- * Stand-in bytes for a Workspace Key wrapped under a Master Key: a nonce, the key and a tag.
- * The Coordinator can't open it either.
- */
 export function wrappedWorkspaceKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(72)}`;
 }
 
-/** Stand-in bytes for an account's X25519 public key. */
 export function publicKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(32)}`;
 }
 
-/**
- * Sets up the signed-in caller's personal Workspace, unless a test did already, and returns
- * its ID. Fails the test if the Coordinator refuses.
- */
 export async function personalWorkspace(authorization: string): Promise<string> {
   const response = await call("PUT", "/v1/workspaces/personal", {
     authorization,
@@ -73,10 +56,6 @@ export async function personalWorkspace(authorization: string): Promise<string> 
   return workspace.workspaceId;
 }
 
-/**
- * Creates a Drive in the signed-in caller's personal Workspace, setting that up first if
- * needed, and fails the test if the Coordinator refuses.
- */
 export async function createDrive(
   authorization: string,
   id: Hex,

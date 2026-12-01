@@ -1,5 +1,3 @@
-//! `IndexerClient` against a fake indexer and fake storage nodes.
-
 mod common;
 
 use common::{answer, hash, hash_hex, only_call};
@@ -18,7 +16,6 @@ fn record(url: &str, shard_id: u64, num_shard: u64) -> Value {
 #[tokio::test]
 async fn shard_nodes_are_listed_with_no_params_and_a_null_list_is_empty() {
     let mut server = mockito::Server::new_async().await;
-    // The Go indexer encodes an empty slice as null.
     let (_mock, calls) = answer(
         &mut server,
         "indexer_getShardedNodes",
@@ -87,7 +84,6 @@ async fn file_locations_are_asked_for_by_hex_root() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].url, "http://node-a:5678");
 
-    // A client for a located node keeps the indexer's shard config.
     let client = indexer.storage_node(&found[0]).unwrap();
     assert_eq!(client.url(), "http://node-a:5678");
     assert_eq!(client.shard_config(), ShardConfig::default());
@@ -106,11 +102,8 @@ async fn an_unknown_file_has_no_locations() {
     assert_eq!(indexer.get_file_locations(&hash(1)).await.unwrap(), None);
 }
 
-/// A fake storage node that reports `shard` (`{"result": …}` or `{"error": …}`) as its
-/// shard config.
 async fn storage_node(shard: Value) -> mockito::ServerGuard {
     let mut server = mockito::Server::new_async().await;
-    // The server keeps the mock after the handle is dropped.
     answer(&mut server, "zgs_getShardConfig", shard).await;
     server
 }
@@ -121,7 +114,6 @@ fn config(shard_id: u64, num_shard: u64) -> Value {
 
 #[tokio::test]
 async fn upload_nodes_cover_every_shard_with_the_configs_the_nodes_report() {
-    // The indexer's configs are stale: each node reports its current one.
     let half0 = storage_node(config(0, 2)).await;
     let half1 = storage_node(config(1, 2)).await;
     let broken = storage_node(json!({ "error": { "code": -32603, "message": "down" } })).await;
@@ -174,7 +166,6 @@ async fn too_few_usable_nodes_or_too_few_shards_fail_to_select() {
     .await;
     let indexer = IndexerClient::new(&server.url()).unwrap();
 
-    // Two nodes, both of shard 0 of 2: nothing holds the odd segments.
     assert!(matches!(
         indexer.select_nodes(1, &[]).await,
         Err(Error::ShardsNotCovered {

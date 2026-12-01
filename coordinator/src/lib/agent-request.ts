@@ -1,33 +1,13 @@
-/**
- * The bodies of the Agent routes (SPEC §4.2, §5.6, ADR-0018).
- *
- * An Admin creates an Agent with a name, the X25519 public key their Mac made for it, and,
- * for each chosen Drive of the Workspace, its access and its Drive Key sealed to that key
- * with HPKE, for the Drive's current Drive Key Generation:
- *
- * ```json
- * { "name": "CI sandbox", "publicKey": "0x<32 bytes>",
- *   "drives": [{ "driveId": "0x<32 bytes>", "access": "read_write", "generation": 1,
- *                "sealedKey": "0x<80 to 512 bytes>" }] }
- * ```
- *
- * The Coordinator can't open `sealedKey` and never tries. An Agent ID is 16 random bytes of
- * 0x-prefixed hex, which the Coordinator picks.
- */
-
 import type { Hex } from "viem";
 
 import { parseDriveId } from "./drive-request.ts";
 import { badRequest, isBytes32, isHexBytes, isObject, isPlainName } from "./validate.ts";
 
-/** What an Agent may do with one of its Drives. */
 export type AgentAccess = "read_write" | "read_only";
 
-/** One Drive an Agent is made for, with its Drive Key sealed to the Agent. */
 export type AgentDriveGrant = {
   driveId: Hex;
   access: AgentAccess;
-  /** The Drive Key Generation `sealedKey` holds, from 1. */
   generation: number;
   sealedKey: Hex;
 };
@@ -38,26 +18,14 @@ export type CreateAgentRequest = {
   drives: AgentDriveGrant[];
 };
 
-/** The longest Agent name, in characters. */
 export const MAX_AGENT_NAME_CHARS = 64;
 
-/** The most Drives one Agent may use: every Drive of a full Workspace. */
 export const MAX_AGENT_DRIVES = 100;
 
-/**
- * The smallest sealed key: HPKE's 32-byte encapsulated key, the 32-byte Drive Key and a
- * 16-byte tag. It also seals the Drive's name, so most are longer.
- */
 const SEALED_KEY_MIN_BYTES = 80;
 
-/** Room for a key and a long Drive name, with plenty to spare. */
 const SEALED_KEY_MAX_BYTES = 512;
 
-/**
- * Validates an Agent ID from a path, and returns it in lowercase.
- *
- * @throws {CoordinatorError} 400 if it is not 16 bytes of 0x-prefixed hex.
- */
 export function parseAgentId(value: unknown): Hex {
   if (!isHexBytes(value, 16, 16)) {
     throw badRequest("agentId must be 16 bytes of 0x-prefixed hex");
@@ -65,7 +33,6 @@ export function parseAgentId(value: unknown): Hex {
   return value.toLowerCase() as Hex;
 }
 
-/** @throws {CoordinatorError} 400 naming the first problem found. */
 export function parseCreateAgent(body: unknown): CreateAgentRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
@@ -112,12 +79,7 @@ function parseGrant(value: unknown): AgentDriveGrant {
   };
 }
 
-/**
- * Validates a Drive Key sealed to an Agent, which the Coordinator can't open, and returns it
- * in lowercase.
- *
- * @throws {CoordinatorError} 400 if it is not hex of a plausible size.
- */
+/** Checks only the size of a key sealed with HPKE, which the Coordinator can't open */
 export function parseSealedKey(value: unknown): Hex {
   if (!isHexBytes(value, SEALED_KEY_MIN_BYTES, SEALED_KEY_MAX_BYTES)) {
     throw badRequest(

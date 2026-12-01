@@ -1,10 +1,6 @@
 import SlashfsKit
 import SwiftUI
 
-/// The window "Invite Member…" opens, for an Admin: the Workspace, when they are an Admin of
-/// several, and the email to invite. It says first that a Member who accepts will see the
-/// Drives' past versions too. It confirms every invitation the same way, whether or not
-/// anyone uses slashfs with that email (SPEC §5.8, ADR-0016, ADR-0017, ADR-0022).
 struct InviteMemberView: View {
     static let windowID = "invite-member"
 
@@ -86,7 +82,6 @@ struct InviteMemberView: View {
         guard !model.isInvitingMember else { return }
         Task {
             if await model.inviteMember(email: email, to: workspaceID) {
-                // Ready for the next one, with the last one's confirmation showing.
                 email = ""
             }
         }

@@ -15,7 +15,6 @@ import {
   sharedWorkspace,
 } from "../test/workspaces.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -39,7 +38,6 @@ async function json(response: Response | Promise<Response>): Promise<unknown> {
   return (await response).json();
 }
 
-/** Alice, an Admin called "Alice Admin", and her shared Workspace "Acme". */
 async function admin() {
   const alice = await newAccount(clerk, "inviter", {
     user: { firstName: "Alice", lastName: "Admin" },
@@ -69,7 +67,6 @@ describe("inviting an email address", () => {
       { status: 204, body: "" },
       { status: 204, body: "" },
     ]);
-    // Clerk holds each one, and nobody joins without accepting.
     expect(clerk.invitationsTo(workspaceId).map((i) => i.email)).toEqual([
       "nobody@example.com",
       notSetUp.email,
@@ -239,7 +236,6 @@ describe("accepting an invitation", () => {
     const { alice, workspaceId } = await admin();
     const bob = await newAccount(clerk, "invitee");
     await invite(alice, workspaceId, bob.email);
-    // Bob's answer from Clerk is kept from before he accepted; Clerk's webhook drops it.
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
 
     await accept(bob, workspaceId);
@@ -391,7 +387,6 @@ describe("Clerk's organizationMembership.created webhook", () => {
     await fetch(`https://accounts.clerk.test/accept-invitation?ticket=${invitation?.id}`, {
       headers: { [ACCEPTING_USER]: bob.userId },
     });
-    // Without the webhook, what Clerk said about Bob is kept for 5 minutes.
     expect(await json(call("GET", "/v1/workspaces", bob))).toMatchObject({ workspaces: [] });
 
     const told = await sendWebhook(membershipCreated(workspaceId, bob.userId));

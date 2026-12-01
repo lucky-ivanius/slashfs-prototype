@@ -1,5 +1,3 @@
-# The macOS app's Xcode project. Generate it with `xcodegen generate` from apps/macos/, after
-# scripts/build-rust.sh; the generated slashfs.xcodeproj is not committed.
 name: slashfs
 
 options:
@@ -12,7 +10,6 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    # Apple Silicon only (SPEC §3).
     ARCHS: arm64
 
 packages:
@@ -28,8 +25,6 @@ targets:
     dependencies:
       - package: SlashfsKit
     postCompileScripts:
-      # The login job's plist (SPEC §5.7), named and labelled after this configuration's
-      # bundle ID, before the bundle is signed.
       - name: Write the login job plist
         script: |
           set -eu
@@ -44,7 +39,6 @@ targets:
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(PRODUCT_BUNDLE_IDENTIFIER).agent.plist
     configFiles:
-      # How each configuration is signed; Config/Local.xcconfig, if it exists, adds a team.
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
     settings:
@@ -52,14 +46,11 @@ targets:
         PRODUCT_NAME: slashfs
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: slashfs
-        # A menu bar app: no Dock icon and no main menu.
         INFOPLIST_KEY_LSUIElement: YES
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         ENABLE_HARDENED_RUNTIME: YES
-        # Signing is set in Config/, so that Config/Local.xcconfig can change it.
       configs:
-        # The network is fixed per build (ADR-0013): Debug is Galileo, Release mainnet.
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: com.slashfs.app.dev
         Release:

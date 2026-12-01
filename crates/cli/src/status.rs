@@ -1,12 +1,8 @@
-//! How `slashfs status` words a mount's [`DriveStatus`] (SPEC §5.5), and the byte and
-//! duration formats every message uses.
-
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use slashfs_client::mount::DriveStatus;
 
-/// `status` as `slashfs status` shows it, under a heading naming the mountpoint.
 pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> String {
     let read_only = if status.read_only { " (read-only)" } else { "" };
     let mut out = format!(
@@ -45,7 +41,6 @@ pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> Str
     out
 }
 
-/// `n` bytes, rounded for people.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if n < 1024 {
@@ -64,7 +59,6 @@ pub fn human_bytes(n: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// `d`, rounded for people.
 pub fn human_duration(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {

@@ -1,45 +1,3 @@
-//! The Coordinator client (SPEC §4.2).
-//!
-//! The Coordinator pays for every 0G transaction, so the client holds no wallet. For each
-//! Commit the client sends the Drive ID and each Pack's `length` and Merkle `nodes`, which
-//! only the client can compute because the Coordinator never sees Pack bytes. The Coordinator
-//! builds the Flow submissions, sends them in one `batchSubmit` from the sponsor wallet,
-//! and answers with the transaction hash and each Pack's sequence number, read from the
-//! transaction's `Submit` events. The client never parses a receipt.
-//!
-//! The Coordinator also keeps each account's public key, each Workspace's state and each
-//! Drive's state (SPEC §4.2, ADR-0016). [`CoordinatorClient::set_account_key`] stores the
-//! account's X25519 public key. [`CoordinatorClient::get_account`] reads it back, with how
-//! many devices have opened the account's Drives and whether the user copied their
-//! Recovery Key, which [`CoordinatorClient::record_device`] and
-//! [`CoordinatorClient::mark_recovery_key_copied`] record (SPEC §5.8).
-//! [`CoordinatorClient::list_workspaces`] reads the user's Workspaces, each with its
-//! Workspace Key as the Coordinator keeps it for them, and
-//! [`CoordinatorClient::create_personal_workspace`] sets up their personal one. Shared
-//! Workspaces are Clerk Organizations, made and joined through the calls in `workspaces`
-//! ([`CoordinatorClient::create_shared_workspace`], [`CoordinatorClient::add_member`]). A
-//! Drive's
-//! state is its Drive Key wrapped under its Workspace Key, and its Head.
-//! [`CoordinatorClient::list_drives`] reads the Drives of the user's Workspaces,
-//! [`CoordinatorClient::get_drive`] reads one, [`CoordinatorClient::create_drive`] makes one,
-//! and [`CoordinatorClient::move_head`] moves a Head by compare-and-swap. Several writers may
-//! move one Drive's Head; the one whose swap loses merges and tries again (SPEC §5.6). Only
-//! the Members of a Drive's Workspace can see or change it.
-//!
-//! Every call carries the user's Clerk sign-in token (from `slashfs login`) as a bearer
-//! token. The client asks an [`AccessToken`] for it before each call, so a client that
-//! lives for hours, like a mount's, keeps working as tokens expire. Getting and refreshing
-//! the token is the [`AccessToken`]'s job.
-//!
-//! An Admin's Client makes, lists and removes a Workspace's Agents
-//! ([`CoordinatorClient::create_agent`], [`CoordinatorClient::list_agents`],
-//! [`CoordinatorClient::remove_agent`]). An Agent's Client signs in with the Agent's Clerk
-//! API key in place of a sign-in token, and reads the Drives it was made for with
-//! [`CoordinatorClient::list_agent_drives`] (ADR-0018).
-//!
-//! [`CoordinatorClient::live_sync`] opens Live Sync, the WebSocket on which a Drive's
-//! Durable Object pushes each Head move to a mount (SPEC §5.6, [`LiveSync`]).
-
 mod agents;
 mod live;
 mod workspaces;
@@ -62,23 +20,18 @@ use crate::engine::Head;
 use crate::manifest::Location;
 use crate::storage::TxSeq;
 
-/// How long one Commit call may take. The Coordinator waits up to 60 s for the receipt.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long a call about a Drive's state may take. Each is a few Durable Object reads.
 const DRIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One subtree root of a Pack's 0G Merkle tree, covering 2^`height` sectors (SPEC §7).
+/// One subtree root of a Pack's 0G Merkle tree, covering 2^`height` 256-byte sectors
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionNode {
-    /// The subtree's Merkle root.
     pub root: [u8; 32],
-    /// The subtree's height: it covers 2^`height` 256-byte sectors.
     pub height: u32,
 }
 
 impl From<&slashfs_zg::SubmissionNode> for SubmissionNode {
-    /// A node of the Pack's tree as `slashfs-zg` computes it, in the Coordinator's terms.
     fn from(node: &slashfs_zg::SubmissionNode) -> Self {
         Self {
             root: node.root,
@@ -87,314 +40,190 @@ impl From<&slashfs_zg::SubmissionNode> for SubmissionNode {
     }
 }
 
-/// What the Coordinator needs to know about one Pack: its size and its Merkle `nodes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackSubmission {
-    /// The Pack's size in bytes.
     pub length: u64,
-    /// The Pack's subtree roots, tallest first.
     pub nodes: Vec<SubmissionNode>,
 }
 
-/// Where a Commit landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitReceipt {
-    /// The Commit's Flow transaction, `0x`-prefixed hex.
     pub tx_hash: String,
-    /// Each Pack's sequence number, in the order the Packs were sent.
     pub tx_seqs: Vec<TxSeq>,
 }
 
-/// A Drive as the Coordinator keeps it for the Members of its Workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveRecord {
-    /// The ID of the Workspace the Drive belongs to.
     pub workspace_id: String,
-    /// The Drive ID.
     pub drive_id: [u8; 32],
-    /// The Drive Key Generation `wrapped_key` holds, from 1.
     pub generation: u32,
-    /// The generation of the Workspace Key `wrapped_key` is wrapped under, from 1. Only a
-    /// shared Workspace has more than one (ADR-0017).
     pub workspace_generation: u32,
-    /// The Drive Key, with the Drive's name, wrapped under the Workspace Key, as a Member's
-    /// Mac sealed it.
     pub wrapped_key: Vec<u8>,
-    /// Each earlier Drive Key, encrypted under the Drive Key of the generation after it,
-    /// oldest first (ADR-0017). Empty at the first generation.
     pub previous_keys: Vec<Vec<u8>>,
-    /// Whether someone lost access to the Drive since `generation` was made, so a Member's
-    /// app should make the next one.
     pub needs_generation: bool,
-    /// The Agents the next generation must be sealed to, while `needs_generation`.
     pub agents: Vec<DriveAgent>,
-    /// The Head, or `None` before the Drive's first Commit.
     pub head: Option<Head>,
 }
 
-/// An Agent that uses a Drive, which a new Drive Key Generation is sealed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriveAgent {
-    /// The Agent's ID.
     pub agent_id: [u8; 16],
-    /// The X25519 public key its Drive Keys are sealed to.
     pub public_key: [u8; 32],
 }
 
-/// A new Drive Key Generation for a Drive, as a Member's app makes it (ADR-0017).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewGeneration {
-    /// The new generation: the Drive's current one plus 1.
     pub generation: u32,
-    /// The generation of the Workspace Key `wrapped_key` is wrapped under: the Workspace's
-    /// newest.
     pub workspace_generation: u32,
-    /// The new Drive Key, with the Drive's name, wrapped under the Workspace Key for it.
     pub wrapped_key: Vec<u8>,
-    /// The Drive's previous Drive Key, encrypted under the new one.
     pub previous_key: Vec<u8>,
-    /// The new Drive Key sealed to each of the Drive's Agents, with HPKE.
     pub agents: Vec<SealedForAgent>,
 }
 
-/// A new Drive Key sealed to one Agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedForAgent {
-    /// The Agent's ID.
     pub agent_id: [u8; 16],
-    /// The Drive Key, with the Drive's name, sealed to the Agent's public key.
     pub sealed_key: Vec<u8>,
 }
 
-/// A Drive to create, with no Head yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDrive {
-    /// The ID of the Workspace to create it in.
     pub workspace_id: String,
-    /// The new Drive's ID.
     pub drive_id: [u8; 32],
-    /// The Workspace Key's current generation, which `wrapped_key` was wrapped under. The
-    /// Drive starts at the first Drive Key Generation.
     pub generation: u32,
-    /// The Drive Key, with the Drive's name, wrapped under the Workspace Key.
     pub wrapped_key: Vec<u8>,
 }
 
-/// The Drives of the signed-in user's Workspaces, as the Coordinator lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveListing {
-    /// The user's Clerk user ID, which names their account.
     pub user_id: String,
-    /// Every Drive in their Workspaces.
     pub drives: Vec<DriveRecord>,
 }
 
-/// A Workspace as the Coordinator keeps it for one of its Members (ADR-0016).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
-    /// The Workspace ID: the account's Clerk user ID for a personal Workspace, the Clerk
-    /// Organization's ID for a shared one.
     pub workspace_id: String,
-    /// Whether it is the user's personal Workspace.
     pub personal: bool,
-    /// The shared Workspace's name, as its Clerk Organization has it. `None` for the personal
-    /// Workspace.
     pub name: Option<String>,
-    /// Whether the user is one of its Admins, who add its Members and Agents. The user is
-    /// the Admin of their personal Workspace.
     pub admin: bool,
-    /// The current generation of the Workspace Key, from 1.
     pub generation: u32,
-    /// The Workspace Key as this account opens it: wrapped under the Master Key in the
-    /// personal Workspace, sealed to the account's public key in a shared one. `None` in a
-    /// shared Workspace until an Admin seals the current generation to the account.
+    /// The Workspace Key as this account opens it. `None` in a shared Workspace until an Admin
+    /// seals the current generation to the account
     pub key: Option<Vec<u8>>,
-    /// Each earlier Workspace Key, encrypted under the Workspace Key of the generation after
-    /// it, oldest first (ADR-0017). Empty at the first generation.
     pub previous_keys: Vec<Vec<u8>>,
-    /// Whether a Member was removed since `generation` was made, so a Member's app should
-    /// make the next one.
     pub needs_generation: bool,
-    /// The Members the next generation must be sealed to, while `needs_generation`.
     pub members: Vec<WorkspaceMember>,
-    /// For an Admin of a shared Workspace, the Members who joined and wait for an Admin's
-    /// app to seal the Workspace Key to them (ADR-0022). Empty while `needs_generation`.
     pub new_members: Vec<WorkspaceMember>,
 }
 
-/// A Member of a shared Workspace, which a new Workspace Key is sealed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceMember {
-    /// The Member's Clerk user ID.
     pub user_id: String,
-    /// The X25519 public key of their account.
     pub public_key: [u8; 32],
 }
 
-/// A new generation of a shared Workspace's Workspace Key, as a Member's app makes it once a
-/// Member was removed (ADR-0017).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewWorkspaceGeneration {
-    /// The new generation: the Workspace's current one plus 1.
     pub generation: u32,
-    /// The Workspace's previous Workspace Key, encrypted under the new one.
     pub previous_key: Vec<u8>,
-    /// The new Workspace Key sealed to each remaining Member, with HPKE.
     pub members: Vec<SealedForMember>,
 }
 
-/// A new Workspace Key sealed to one Member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedForMember {
-    /// The Member's Clerk user ID.
     pub user_id: String,
-    /// The Workspace Key sealed to their account's public key.
     pub sealed_key: Vec<u8>,
 }
 
-/// The signed-in user's Workspaces that are set up, as the Coordinator lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceListing {
-    /// The user's Clerk user ID, which names their account.
     pub user_id: String,
-    /// Every Workspace they are a Member of that is set up, the personal one first.
     pub workspaces: Vec<WorkspaceRecord>,
-    /// Whether Clerk lets the user make shared Workspaces. The alpha turns this off.
     pub can_create_workspaces: bool,
 }
 
-/// The signed-in account, as the Coordinator keeps it (SPEC §4.2, §5.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
-    /// The account's Clerk user ID.
     pub user_id: String,
-    /// The account's X25519 public key, or `None` before a device set the account up.
     pub public_key: Option<[u8; 32]>,
-    /// How many devices have opened the account's Drives, by their random device IDs.
     pub devices: u32,
-    /// Whether the user has copied their Recovery Key on any device.
     pub recovery_key_copied: bool,
 }
 
-/// Why the Coordinator refused or failed a call.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CoordinatorError {
-    /// The sign-in token is missing, expired or not accepted. The message says to run
-    /// `slashfs login`.
     #[error("the Coordinator did not accept your sign-in: {0}")]
     NotSignedIn(String),
 
-    /// The user's account has no Drive with this ID. A Drive another account owns looks
-    /// the same.
+    /// The user reaches no Drive with this ID. A Drive another account owns looks the same
     #[error("{0}")]
     DriveNotFound(String),
 
-    /// A new Drive's ID is already in use.
     #[error("{0}")]
     DriveExists(String),
 
-    /// The user's personal Workspace was set up already, with another Workspace Key.
     #[error("{0}")]
     WorkspaceExists(String),
 
-    /// The account was set up already with another Master Key, whose public key the
-    /// Coordinator keeps.
     #[error("{0}")]
     AccountKeyExists(String),
 
-    /// The Head is no longer the one the Commit started from, so it was not moved.
     #[error("the Drive's Head moved since this Commit started")]
-    HeadMoved {
-        /// Where the Head is now.
-        current: Option<Head>,
-    },
+    HeadMoved { current: Option<Head> },
 
-    /// The Coordinator refused or failed the call for another reason.
     #[error("the Coordinator refused the call (HTTP {status}): {message}")]
-    Refused {
-        /// The HTTP status.
-        status: u16,
-        /// The Coordinator's explanation.
-        message: String,
-    },
+    Refused { status: u16, message: String },
 
-    /// The Coordinator could not be reached, or did not answer in time.
     #[error("could not reach the Coordinator at {url}")]
     Unreachable {
-        /// The URL that was called.
         url: String,
-        /// What went wrong.
         #[source]
         source: reqwest::Error,
     },
 
-    /// The Coordinator answered with something this client cannot read.
     #[error("the Coordinator sent an answer slashfs cannot read: {0}")]
     BadResponse(String),
 
-    /// The caller is a read-only Agent, which can't change the Drive (ADR-0018).
     #[error("{0}")]
     ReadOnly(String),
 
-    /// The Drive is at another Drive Key Generation than the call was for (ADR-0017): a
-    /// Head move was sealed with an older one, or another app made the new generation first.
     #[error("{0}")]
     OldGeneration(String),
 
-    /// A new Drive Key Generation was not sealed to exactly the Drive's Agents: one was added
-    /// or removed since the Drive was read.
     #[error("{0}")]
     AgentsChanged(String),
 
-    /// A new Workspace Key was not sealed to exactly the Workspace's Members: one was added
-    /// or removed since the Workspace was read.
     #[error("{0}")]
     MembersChanged(String),
 
-    /// The Workspace has no Agent with this ID.
     #[error("{0}")]
     AgentNotFound(String),
 
-    /// The user is no Member of this Workspace, or it isn't set up. A Workspace another
-    /// account belongs to looks the same.
+    /// The user is no Member of this Workspace, or it isn't set up. Another account's Workspace
+    /// looks the same
     #[error("{0}")]
     WorkspaceNotFound(String),
 
-    /// The user is a Member of the Workspace but not one of its Admins, who alone add its
-    /// Members and Agents.
     #[error("{0}")]
     NotAdmin(String),
 
-    /// Clerk doesn't let the user make shared Workspaces, as in the alpha.
     #[error("{0}")]
     WorkspacesOff(String),
 
-    /// Clerk doesn't count the account as a Member of the Workspace, as before it accepts an
-    /// invitation, so no Workspace Key is sealed to it.
     #[error("{0}")]
     MemberNotFound(String),
 
-    /// The Live Sync connection could not open, or it was lost (SPEC §5.6).
     #[error("the Live Sync connection to the Coordinator failed: {0}")]
     LiveSync(String),
 }
 
-/// Where a [`CoordinatorClient`] gets the user's sign-in token, once per call.
-///
-/// It is called on a thread that may block, so it may read the Keychain or refresh the
-/// token over the network.
+/// Gives a [`CoordinatorClient`] the sign-in token before each call. It runs on a blocking
+/// thread, so it may read the Keychain or refresh the token over the network
 pub trait AccessToken: Send + Sync {
-    /// A sign-in token that is good for at least one call.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message telling the user how to sign in again if there is no usable
-    /// token.
     fn access_token(&self) -> Result<String, String>;
 }
 
-/// A token that never changes, for a client used only briefly.
 struct FixedToken(String);
 
 impl AccessToken for FixedToken {
@@ -403,7 +232,6 @@ impl AccessToken for FixedToken {
     }
 }
 
-/// Talks to the Coordinator on behalf of one signed-in user.
 #[derive(Clone)]
 pub struct CoordinatorClient {
     http: reqwest::Client,
@@ -413,7 +241,6 @@ pub struct CoordinatorClient {
 
 impl std::fmt::Debug for CoordinatorClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print the token.
         f.debug_struct("CoordinatorClient")
             .field("base_url", &self.base_url)
             .finish_non_exhaustive()
@@ -421,15 +248,13 @@ impl std::fmt::Debug for CoordinatorClient {
 }
 
 impl CoordinatorClient {
-    /// A client for the Coordinator at `base_url`, signed in with `access_token` for as long
-    /// as it lasts.
+    /// A client with a fixed `access_token`, for brief use. A long-lived client should use
+    /// [`with_token`](Self::with_token) so the token can be refreshed
     #[must_use]
     pub fn new(base_url: &str, access_token: String) -> Self {
         Self::with_token(base_url, Arc::new(FixedToken(access_token)))
     }
 
-    /// A client for the Coordinator at `base_url` that asks `token` for the sign-in token
-    /// before each call.
     #[must_use]
     pub fn with_token(base_url: &str, token: Arc<dyn AccessToken>) -> Self {
         Self {
@@ -439,13 +264,8 @@ impl CoordinatorClient {
         }
     }
 
-    /// Asks the Coordinator to submit one Commit's Packs, and returns the transaction hash and
-    /// each Pack's sequence number.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the user is not signed in, does not own the Drive, the
-    /// Coordinator cannot be reached, or the submission fails.
+    /// Asks the Coordinator to submit one Commit's Packs to 0G in a single transaction that it
+    /// pays for
     pub async fn submit_commit(
         &self,
         drive_id: &[u8; 32],
@@ -477,12 +297,6 @@ impl CoordinatorClient {
         })
     }
 
-    /// Every Drive in the user's Workspaces, and which account they are signed in as.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the user is not signed in, the Coordinator cannot be
-    /// reached, or its answer is malformed.
     pub async fn list_drives(&self) -> Result<DriveListing, CoordinatorError> {
         let listed: DriveList = self
             .call(Method::GET, "/v1/drives", None::<&()>, DRIVE_TIMEOUT)
@@ -497,13 +311,6 @@ impl CoordinatorClient {
         })
     }
 
-    /// Creates a Drive in one of the user's Workspaces, with its Drive Key wrapped under the
-    /// Workspace Key. It has no Head until its first Commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::DriveExists`] if the ID is taken, or another
-    /// [`CoordinatorError`] if the call fails.
     pub async fn create_drive(&self, drive: &NewDrive) -> Result<DriveRecord, CoordinatorError> {
         let body = NewDriveBody {
             workspace_id: &drive.workspace_id,
@@ -517,13 +324,6 @@ impl CoordinatorClient {
         created.parse()
     }
 
-    /// Every Workspace the user is a Member of that is set up, and which account they are
-    /// signed in as.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the user is not signed in, the Coordinator cannot be
-    /// reached, or its answer is malformed.
     pub async fn list_workspaces(&self) -> Result<WorkspaceListing, CoordinatorError> {
         let listed: WorkspaceList = self
             .call(Method::GET, "/v1/workspaces", None::<&()>, DRIVE_TIMEOUT)
@@ -539,13 +339,8 @@ impl CoordinatorClient {
         })
     }
 
-    /// Sets up the user's personal Workspace, at the first Drive Key Generation, with its
-    /// Workspace Key wrapped under their Master Key. The same key again changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::WorkspaceExists`] if it was set up with another key, or
-    /// another [`CoordinatorError`] if the call fails.
+    /// Sets up the user's personal Workspace with its Workspace Key wrapped under their Master
+    /// Key. The same key again changes nothing
     pub async fn create_personal_workspace(
         &self,
         wrapped_key: &[u8],
@@ -564,13 +359,8 @@ impl CoordinatorClient {
         created.parse()
     }
 
-    /// Stores the account's X25519 public key, at its first sign-in with a Master Key. The
-    /// same key again changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::AccountKeyExists`] if the account was set up with another
-    /// Master Key, or another [`CoordinatorError`] if the call fails.
+    /// Stores the account's X25519 public key. The same key again changes nothing; another key
+    /// fails with [`CoordinatorError::AccountKeyExists`]
     pub async fn set_account_key(&self, public_key: &[u8; 32]) -> Result<(), CoordinatorError> {
         let body = AccountKey {
             public_key: hex_bytes(public_key),
@@ -581,12 +371,6 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// The signed-in account: its public key, how many devices have opened its Drives and
-    /// whether the user copied their Recovery Key.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
     pub async fn get_account(&self) -> Result<AccountRecord, CoordinatorError> {
         let account: AccountBody = self
             .call(Method::GET, "/v1/account", None::<&()>, DRIVE_TIMEOUT)
@@ -594,12 +378,8 @@ impl CoordinatorClient {
         account.parse()
     }
 
-    /// Records that the device with random ID `device_id` opened one of the account's
-    /// Drives. Recording a device again changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
+    /// Records that the device with random ID `device_id` opened one of the account's Drives.
+    /// Recording it again changes nothing
     pub async fn record_device(
         &self,
         device_id: &[u8; 16],
@@ -611,11 +391,6 @@ impl CoordinatorClient {
         account.parse()
     }
 
-    /// Records that the user copied their Recovery Key. Recording it again changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
     pub async fn mark_recovery_key_copied(&self) -> Result<AccountRecord, CoordinatorError> {
         let account: AccountBody = self
             .call(
@@ -628,12 +403,6 @@ impl CoordinatorClient {
         account.parse()
     }
 
-    /// One Drive of the user's Workspaces, with its Head now.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::DriveNotFound`] if the user reaches no such Drive, or
-    /// another [`CoordinatorError`] if the call fails or its answer is malformed.
     pub async fn get_drive(&self, drive_id: &[u8; 32]) -> Result<DriveRecord, CoordinatorError> {
         let path = format!("/v1/drives/{}", hex_bytes(drive_id));
         let drive: DriveBody = self
@@ -642,16 +411,8 @@ impl CoordinatorClient {
         drive.parse()
     }
 
-    /// Moves the Drive's Head to `head`, if it is still `expected`, the Head the Commit
-    /// started from (`None` before the Drive's first Commit). `generation` is the Drive Key
-    /// Generation the Commit was sealed with.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::HeadMoved`], with the current Head, if the Head moved in
-    /// the meantime; [`CoordinatorError::OldGeneration`] if the Drive is at another
-    /// generation; [`CoordinatorError::DriveNotFound`] if the user owns no such Drive; or
-    /// another [`CoordinatorError`] if the call fails.
+    /// Moves the Drive's Head to `head` only if it is still `expected`, by compare-and-swap.
+    /// Otherwise fails with [`CoordinatorError::HeadMoved`], which carries the current Head
     pub async fn move_head(
         &self,
         drive_id: &[u8; 32],
@@ -671,14 +432,8 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// Stores the next Drive Key Generation of a Drive that needs one, if the Drive is still
-    /// at the generation before it (ADR-0017). Only a Member makes one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::OldGeneration`] if another app made it first, or the
-    /// Drive needs none; [`CoordinatorError::AgentsChanged`] if the Drive's Agents are not
-    /// the ones it was sealed to; or another [`CoordinatorError`] if the call fails.
+    /// Stores the Drive's next Drive Key Generation if the Drive is still at the one before it.
+    /// Fails if another app made it first or the Drive's Agents changed since it was read
     pub async fn add_generation(
         &self,
         drive_id: &[u8; 32],
@@ -705,8 +460,6 @@ impl CoordinatorClient {
         drive.parse()
     }
 
-    /// Calls the Coordinator and reads its JSON answer, turning a refusal into a
-    /// [`CoordinatorError`].
     async fn call<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
@@ -718,8 +471,6 @@ impl CoordinatorClient {
         serde_json::from_str(&text).map_err(|e| CoordinatorError::BadResponse(e.to_string()))
     }
 
-    /// Calls the Coordinator and returns the text of a successful answer, turning a refusal
-    /// into a [`CoordinatorError`].
     async fn send<B: Serialize>(
         &self,
         method: Method,
@@ -750,9 +501,7 @@ impl CoordinatorClient {
         Err(refusal(status, &text))
     }
 
-    /// The sign-in token for one call.
     async fn access_token(&self) -> Result<String, CoordinatorError> {
-        // The token source may block on the Keychain or a refresh.
         let token = Arc::clone(&self.token);
         tokio::task::spawn_blocking(move || token.access_token())
             .await
@@ -763,9 +512,7 @@ impl CoordinatorClient {
     }
 }
 
-/// The error for a Coordinator answer that is not a success.
 fn refusal(status: reqwest::StatusCode, text: &str) -> CoordinatorError {
-    // The Coordinator names each refusal with a stable code; the status alone is ambiguous.
     let refusal = serde_json::from_str::<ErrorResponse>(text).unwrap_or(ErrorResponse {
         error: String::new(),
         message: status.to_string(),
@@ -826,7 +573,6 @@ struct CommitResponse {
 struct ErrorResponse {
     error: String,
     message: String,
-    /// The current Head, on a `head_moved` refusal.
     #[serde(default)]
     head: Option<HeadBody>,
 }
@@ -889,8 +635,6 @@ struct WorkspaceList {
     can_create_workspaces: bool,
 }
 
-/// A Workspace on the wire. A personal one has `wrappedKey`; a shared one has `sealedKey`,
-/// null until an Admin seals it to the caller.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceBody {
@@ -898,8 +642,6 @@ struct WorkspaceBody {
     personal: bool,
     #[serde(default)]
     name: Option<String>,
-    /// A Coordinator made before shared Workspaces sends none: every Workspace was the
-    /// caller's own.
     #[serde(default = "default_admin")]
     admin: bool,
     generation: u32,
@@ -982,8 +724,6 @@ struct DriveBody {
     workspace_id: String,
     drive_id: String,
     generation: u32,
-    /// A Coordinator made before Members could be removed sends none: every Drive Key was
-    /// wrapped under the Workspace's first Workspace Key.
     #[serde(default = "first_generation")]
     workspace_generation: u32,
     wrapped_key: String,
@@ -1031,12 +771,10 @@ impl DriveBody {
     }
 }
 
-/// The previous keys of a Drive's chain, from hex.
 fn parse_previous_keys(keys: &[String]) -> Result<Vec<Vec<u8>>, CoordinatorError> {
     keys.iter().map(|k| from_hex(k)).collect()
 }
 
-/// `N` bytes of 0x-prefixed hex, naming `what` if they aren't.
 fn fixed<const N: usize>(text: &str, what: &str) -> Result<[u8; N], CoordinatorError> {
     from_hex(text)?
         .try_into()
@@ -1073,7 +811,6 @@ struct MovedHead {
     head: HeadBody,
 }
 
-/// A Head on the wire: `{ "txSeq": 42, "offset": 0, "length": 120 }`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HeadBody {
@@ -1210,8 +947,6 @@ mod tests {
         assert!(err.to_string().contains("slashfs login"), "{err}");
     }
 
-    /// Hands out `token-1`, `token-2`, ... one per call, as tokens refreshed over a long
-    /// mount would be.
     #[derive(Default)]
     struct Rotating(std::sync::atomic::AtomicUsize);
 
