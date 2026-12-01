@@ -3,15 +3,13 @@ use slashfs_client::Network;
 use slashfs_client::keys::MasterKeys;
 use slashfs_core::Head;
 
-use crate::keychain::Keychain;
-
 pub use slashfs_client::drives::{
-    CoordinatorDirectory, DEFAULT_DRIVE_NAME, DriveDirectory, NamedDrive, check_name, init, open,
-    open_in, recover,
+    CoordinatorDirectory, DEFAULT_DRIVE_NAME, NamedDrive, check_name, init, open_in, recover,
 };
 
+/// Signs in as the account, refusing while an Agent token is set
 pub fn signed_in(network: Network) -> Result<(CoordinatorDirectory, MasterKeys)> {
-    slashfs_client::drives::signed_in(network, Keychain::shared())
+    slashfs_client::drives::signed_in(network, crate::signed_in::account()?)
 }
 
 pub fn open_signed_in(network: Network, workspace: Option<&str>, name: &str) -> Result<NamedDrive> {

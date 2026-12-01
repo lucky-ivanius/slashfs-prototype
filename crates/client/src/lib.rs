@@ -16,6 +16,7 @@ pub mod network;
 pub mod records;
 pub mod recovery;
 pub mod secrets;
+pub mod seed;
 pub mod sign_in;
 pub mod testing;
 pub mod workspaces;

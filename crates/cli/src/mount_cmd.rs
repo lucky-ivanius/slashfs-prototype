@@ -4,8 +4,8 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use slashfs_client::Network;
-use slashfs_client::agents::{self, AgentConnection, AgentToken};
-use slashfs_client::drives::{HeadDirectory, NamedDrive, check_name};
+use slashfs_client::agents::{self, AgentConnection};
+use slashfs_client::drives::{self, HeadDirectory, NamedDrive, check_name};
 #[cfg(target_os = "linux")]
 use slashfs_client::linux::{self as platform, FuseUnavailable};
 #[cfg(target_os = "macos")]
@@ -15,13 +15,11 @@ use slashfs_client::mount::{
     MountOptions, MountPhase, NotAnswering, ServerStopped, StoppedWithPending,
 };
 use slashfs_client::network::{Access, Services};
+use slashfs_client::sign_in::SignedIn;
 use slashfs_core::coordinator::DriveAccess;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-#[cfg(target_os = "macos")]
-use crate::drives;
-#[cfg(target_os = "macos")]
-use crate::keychain::Keychain;
+use crate::signed_in;
 use crate::status::{self, human_bytes};
 
 #[cfg(target_os = "macos")]
@@ -81,44 +79,31 @@ fn open_drive(
     workspace: Option<&str>,
     name: &str,
 ) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
-    let Some(token) = AgentToken::from_env()? else {
-        return open_signed_in(network, workspace, name);
-    };
-    let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
-    let target = agents::open(&connection, &token, name)
-        .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
-    if let Some(wanted) = workspace {
-        ensure!(
-            target.workspace_id == wanted,
-            "this Agent's Drive {name:?} is in Workspace {}, not {wanted}",
-            target.workspace_id
-        );
+    let signed_in = signed_in::resolve();
+    #[cfg(target_os = "linux")]
+    let signed_in = signed_in.map_err(sandbox::no_secret_store);
+    let signed_in = signed_in?;
+    let access = signed_in.access();
+    match signed_in {
+        SignedIn::Agent(token) => {
+            let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
+            let target = agents::open(&connection, &token, name)
+                .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
+            if let Some(wanted) = workspace {
+                ensure!(
+                    target.workspace_id == wanted,
+                    "this Agent's Drive {name:?} is in Workspace {}, not {wanted}",
+                    target.workspace_id
+                );
+            }
+            Ok((Arc::new(connection), target, access))
+        }
+        SignedIn::Account(secrets) => {
+            let (directory, keys) = drives::signed_in(network, secrets)?;
+            let target = drives::open_in(&directory, &keys, workspace, name)?;
+            Ok((Arc::new(directory), target, access))
+        }
     }
-    Ok((Arc::new(connection), target, Access::Agent(token)))
-}
-
-#[cfg(target_os = "macos")]
-fn open_signed_in(
-    network: Network,
-    workspace: Option<&str>,
-    name: &str,
-) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
-    let (directory, keys) = drives::signed_in(network)?;
-    let target = drives::open_in(&directory, &keys, workspace, name)?;
-    Ok((
-        Arc::new(directory),
-        target,
-        Access::Write(Keychain::shared()),
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn open_signed_in(
-    _network: Network,
-    _workspace: Option<&str>,
-    _name: &str,
-) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
-    Err(sandbox::no_token())
 }
 
 struct Signals {
@@ -283,6 +268,7 @@ mod sandbox {
     use anyhow::{Error, Result, anyhow};
     use slashfs_client::agents::{AGENT_TOKEN_ENV, AgentToken};
     use slashfs_client::linux::{self, FuseUnavailable, Missing};
+    use slashfs_client::sign_in::NoSecretStore;
 
     /// Checks for an Agent token, FUSE and CA certificates, without touching the network
     pub fn check() -> Result<()> {
@@ -296,6 +282,14 @@ mod sandbox {
                  package, or set SSL_CERT_FILE to a file of CA certificates"
             )
         })
+    }
+
+    /// On Linux, an account can't sign in, since there is no secret store yet
+    pub fn no_secret_store(err: Error) -> Error {
+        if err.downcast_ref::<NoSecretStore>().is_some() {
+            return no_token();
+        }
+        err
     }
 
     pub fn no_token() -> Error {

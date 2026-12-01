@@ -1,21 +1,20 @@
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context;
 use slashfs_client::Network;
-use slashfs_client::drives::DriveHeads;
-use slashfs_client::keys::MasterKeys;
 use slashfs_client::network::{Access, Services};
+use slashfs_client::seed::{self, SeedProgress};
 use slashfs_client::sign_in;
-use slashfs_core::{Head, SourceDir, Storage};
 
-use crate::drives::{self, DriveDirectory};
-use crate::keychain::Keychain;
-use crate::source_walk;
+use crate::drives;
+use crate::signed_in;
 
 pub fn cmd_login(network: Network) -> anyhow::Result<()> {
+    let secrets = signed_in::account()?;
     let services = Services::for_network(network)?;
-    sign_in::login(&services.clerk, &Keychain, |url| {
+    sign_in::login(&services.clerk, secrets.as_ref(), |url| {
         eprintln!(
             "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
         );
@@ -103,50 +102,35 @@ pub fn cmd_recovery_key(network: Network) -> anyhow::Result<()> {
 
 pub fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> {
     drives::check_name(name)?;
-    let source = source_walk::read_dir(dir)?;
-    let (directory, keys) = drives::signed_in(network)?;
-    let store = slashfs_client::network::connect(network, Access::Write(Keychain::shared()))?;
+    let source = seed::read_folder(dir, |symlink| {
+        eprintln!("slashfs: skipping symlink {}", symlink.display());
+    })?;
+    let secrets = signed_in::account()?;
+    let (directory, keys) = slashfs_client::drives::signed_in(network, Arc::clone(&secrets))?;
+    let store = slashfs_client::network::connect(network, Access::Write(secrets))?;
 
-    seed_into(&store, &directory, &keys, name, &source)?;
+    seed::seed_drive(
+        &store,
+        &directory,
+        &keys,
+        name,
+        &source,
+        |progress| match progress {
+            SeedProgress::Committing { files } => {
+                eprintln!("slashfs: committing {files} file(s) to Drive {name:?}...");
+            }
+            SeedProgress::Verifying => eprintln!("slashfs: reading every file back to verify..."),
+        },
+    )?;
 
     eprintln!(
         "slashfs: seeded and verified {} file(s) in Drive {name:?} on {}. Mount it with \
          `slashfs mount {}`.",
-        source_walk::file_count(&source),
+        seed::file_count(&source),
         network.label(),
         drives::shell_word(name)
     );
     Ok(())
-}
-
-/// Commits `source` as the whole Drive, checks the round-trip, then moves the Head. A writer
-/// who Committed meanwhile is merged with path by path
-fn seed_into<S: Storage>(
-    store: &S,
-    directory: &(dyn DriveDirectory + Sync),
-    keys: &MasterKeys,
-    name: &str,
-    source: &SourceDir,
-) -> anyhow::Result<Head> {
-    let target = drives::open(directory, keys, name)?;
-    let start = target.head;
-    eprintln!(
-        "slashfs: committing {} file(s) to Drive {name:?}...",
-        source_walk::file_count(source)
-    );
-    let head = slashfs_core::seed(store, &target.drive, source, start)?;
-
-    eprintln!("slashfs: reading every file back to verify...");
-    source_walk::verify_round_trip(store, &target.drive, head, source)?;
-
-    slashfs_core::land(
-        store,
-        &target.drive,
-        &DriveHeads::new(directory, target.opener.clone()),
-        start,
-        head,
-    )
-    .with_context(|| format!("moving the Head of Drive {name:?}"))
 }
 
 pub fn cmd_cat(
@@ -164,257 +148,4 @@ pub fn cmd_cat(
     out.write_all(&bytes)?;
     out.flush()?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use slashfs_core::storage::fake::FakeStorage;
-
-    use slashfs_client::drives::HeadDirectory;
-    use slashfs_client::testing::{FakeDirectory, MemorySecrets};
-
-    use super::*;
-
-    fn new_mac() -> MasterKeys {
-        std::sync::Arc::new(MemorySecrets::default()).master_keys()
-    }
-
-    fn folder(files: &[(&str, &[u8])]) -> SourceDir {
-        let mut dir = SourceDir::new();
-        for (name, bytes) in files {
-            dir.insert_file(*name, bytes.to_vec());
-        }
-        dir
-    }
-
-    #[test]
-    fn after_init_and_seed_the_drive_opens_by_name_alone() {
-        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
-        drives::init(&directory, &keys, "Drive").unwrap();
-
-        let head = seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"hello")]),
-        )
-        .unwrap();
-
-        let opened = drives::open(&directory, &keys, "Drive").unwrap();
-        assert_eq!(opened.head, Some(head));
-        let read = slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap();
-        assert_eq!(read, b"hello");
-    }
-
-    #[test]
-    fn a_second_seed_moves_the_head_on_from_the_first() {
-        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
-        drives::init(&directory, &keys, "Drive").unwrap();
-        let first = seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"one")]),
-        )
-        .unwrap();
-
-        let second = seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"two")]),
-        )
-        .unwrap();
-
-        assert_ne!(second, first);
-        let opened = drives::open(&directory, &keys, "Drive").unwrap();
-        assert_eq!(opened.head, Some(second));
-        assert_eq!(
-            slashfs_core::cat(&store, &opened.drive, second, "a.txt").unwrap(),
-            b"two"
-        );
-    }
-
-    struct RacedDirectory<'a> {
-        inner: &'a FakeDirectory,
-        store: &'a FakeStorage,
-        keys: &'a MasterKeys,
-        raced: AtomicBool,
-    }
-
-    impl DriveDirectory for RacedDirectory<'_> {
-        fn list(&self) -> anyhow::Result<slashfs_client::drives::Listing> {
-            self.inner.list()
-        }
-
-        fn set_account_key(&self, public_key: &[u8; 32]) -> anyhow::Result<()> {
-            self.inner.set_account_key(public_key)
-        }
-
-        fn account(&self) -> anyhow::Result<slashfs_core::coordinator::AccountRecord> {
-            self.inner.account()
-        }
-
-        fn record_device(&self, device: &slashfs_client::devices::DeviceId) -> anyhow::Result<()> {
-            self.inner.record_device(device)
-        }
-
-        fn mark_recovery_key_copied(&self) -> anyhow::Result<()> {
-            self.inner.mark_recovery_key_copied()
-        }
-
-        fn create_personal_workspace(&self, wrapped_key: &[u8]) -> anyhow::Result<()> {
-            self.inner.create_personal_workspace(wrapped_key)
-        }
-
-        fn create(&self, drive: &slashfs_core::coordinator::NewDrive) -> anyhow::Result<()> {
-            self.inner.create(drive)
-        }
-
-        fn agents(
-            &self,
-            workspace_id: &str,
-        ) -> anyhow::Result<Vec<slashfs_core::coordinator::AgentRecord>> {
-            self.inner.agents(workspace_id)
-        }
-
-        fn create_agent(
-            &self,
-            workspace_id: &str,
-            agent: &slashfs_core::coordinator::NewAgent,
-        ) -> anyhow::Result<slashfs_core::coordinator::CreatedAgent> {
-            self.inner.create_agent(workspace_id, agent)
-        }
-
-        fn remove_agent(&self, workspace_id: &str, agent_id: &[u8; 16]) -> anyhow::Result<()> {
-            self.inner.remove_agent(workspace_id, agent_id)
-        }
-
-        fn create_shared_workspace(&self, name: &str) -> anyhow::Result<String> {
-            self.inner.create_shared_workspace(name)
-        }
-
-        fn set_up_shared_workspace(
-            &self,
-            workspace_id: &str,
-            sealed_key: &[u8],
-        ) -> anyhow::Result<()> {
-            self.inner.set_up_shared_workspace(workspace_id, sealed_key)
-        }
-
-        fn invite(&self, workspace_id: &str, email: &str) -> anyhow::Result<()> {
-            self.inner.invite(workspace_id, email)
-        }
-
-        fn invitations(&self) -> anyhow::Result<Vec<slashfs_core::coordinator::Invitation>> {
-            self.inner.invitations()
-        }
-
-        fn decline_invitation(&self, workspace_id: &str) -> anyhow::Result<()> {
-            self.inner.decline_invitation(workspace_id)
-        }
-
-        fn seal_for_member(
-            &self,
-            workspace_id: &str,
-            user_id: &str,
-            generation: u32,
-            sealed_key: &[u8],
-        ) -> anyhow::Result<()> {
-            self.inner
-                .seal_for_member(workspace_id, user_id, generation, sealed_key)
-        }
-    }
-
-    impl HeadDirectory for RacedDirectory<'_> {
-        fn head(&self, drive_id: &[u8; 32]) -> anyhow::Result<Option<Head>> {
-            self.inner.head(drive_id)
-        }
-
-        fn move_head(
-            &self,
-            drive_id: &[u8; 32],
-            expected: Option<Head>,
-            head: Head,
-            generation: u32,
-        ) -> anyhow::Result<()> {
-            if !self.raced.swap(true, Ordering::SeqCst) {
-                let other = drives::open(self.inner, self.keys, "Drive")?;
-                let mut saved = SourceDir::new();
-                saved.insert_file("a.txt", b"one".to_vec());
-                saved.insert_file("theirs.txt", b"saved on another Mac".to_vec());
-                let theirs = slashfs_core::seed(self.store, &other.drive, &saved, other.head)?;
-                self.inner
-                    .move_head(drive_id, other.head, theirs, generation)?;
-            }
-            self.inner.move_head(drive_id, expected, head, generation)
-        }
-
-        fn sealed_keys(
-            &self,
-            drive_id: &[u8; 32],
-        ) -> anyhow::Result<slashfs_client::generations::SealedKeys> {
-            self.inner.sealed_keys(drive_id)
-        }
-
-        fn add_generation(
-            &self,
-            drive_id: &[u8; 32],
-            generation: &slashfs_core::coordinator::NewGeneration,
-        ) -> anyhow::Result<()> {
-            self.inner.add_generation(drive_id, generation)
-        }
-
-        fn live_sync(
-            &self,
-            drive_id: &[u8; 32],
-        ) -> anyhow::Result<Box<dyn slashfs_client::drives::LiveConnection>> {
-            self.inner.live_sync(drive_id)
-        }
-    }
-
-    #[test]
-    fn a_seed_while_another_mac_writes_to_the_drive_merges_with_what_it_saved() {
-        let (store, directory, keys) = (FakeStorage::new(), FakeDirectory::default(), new_mac());
-        drives::init(&directory, &keys, "Drive").unwrap();
-        seed_into(
-            &store,
-            &directory,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"one")]),
-        )
-        .unwrap();
-        let raced = RacedDirectory {
-            inner: &directory,
-            store: &store,
-            keys: &keys,
-            raced: AtomicBool::new(false),
-        };
-
-        let head = seed_into(
-            &store,
-            &raced,
-            &keys,
-            "Drive",
-            &folder(&[("a.txt", b"two")]),
-        )
-        .unwrap();
-
-        let opened = drives::open(&directory, &keys, "Drive").unwrap();
-        assert_eq!(opened.head, Some(head));
-        assert_eq!(
-            slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap(),
-            b"two"
-        );
-        assert_eq!(
-            slashfs_core::cat(&store, &opened.drive, head, "theirs.txt").unwrap(),
-            b"saved on another Mac"
-        );
-    }
 }
