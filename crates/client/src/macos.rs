@@ -1,3 +1,5 @@
+mod keychain;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +10,8 @@ use slashfs_core::Storage;
 use slashfs_core::view::{DriveView, ReaderConfig, pending_cap, read_cache_capacity};
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount;
+
+pub use keychain::LegacyKeychain;
 
 use crate::memory::{MemoryPressure, MemoryPressureSignal};
 use crate::mount::{

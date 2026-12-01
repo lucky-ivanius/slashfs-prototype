@@ -1,18 +1,20 @@
 use std::sync::Arc;
 
+use crate::secrets::{SecretKind, SecretStore};
 use anyhow::{Result, anyhow};
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
-use slashfs_client::{SecretKind, SecretStore};
 
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
-/// The macOS legacy Keychain, kept apart from the app's data protection keychain
+/// The macOS legacy Keychain, which the CLI keeps its secrets in, apart from the app's data
+/// protection keychain
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Keychain;
+pub struct LegacyKeychain;
 
-impl Keychain {
+impl LegacyKeychain {
+    #[must_use]
     pub fn shared() -> Arc<dyn SecretStore> {
         Arc::new(Self)
     }
@@ -34,7 +36,7 @@ impl Keychain {
     }
 }
 
-impl SecretStore for Keychain {
+impl SecretStore for LegacyKeychain {
     fn load(&self, kind: SecretKind, account: &str) -> Result<Option<Vec<u8>>> {
         match get_generic_password(Self::service(kind), account) {
             Ok(secret) => Ok(Some(secret)),

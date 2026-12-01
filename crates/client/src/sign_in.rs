@@ -11,6 +11,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::agents::AgentToken;
+use crate::network::Access;
 use crate::secrets::{SecretKind, SecretStore};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -232,6 +234,73 @@ pub struct CancelSignIn(Arc<AtomicBool>);
 impl CancelSignIn {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Who an operation runs as: the Agent whose token is given, which wins, or else the account
+/// whose session is in the secret store
+#[derive(Clone)]
+pub enum SignedIn {
+    Agent(AgentToken),
+    Account(Arc<dyn SecretStore>),
+}
+
+impl std::fmt::Debug for SignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent(token) => f.debug_tuple("Agent").field(token).finish(),
+            Self::Account(_) => f.write_str("Account"),
+        }
+    }
+}
+
+/// An operation needs an account, and an Agent token is given
+#[derive(Debug, thiserror::Error)]
+#[error("this needs an account, but an Agent token is given")]
+pub struct NeedsAccount;
+
+/// Signing in as an account needs a secret store, and this platform has none
+#[derive(Debug, thiserror::Error)]
+#[error("there is no secret store here to keep an account's session in")]
+pub struct NoSecretStore;
+
+impl SignedIn {
+    /// The Agent of `agent_token` if given, otherwise the account in `secrets`. Whether that
+    /// account is signed in shows only when its session is used
+    ///
+    /// # Errors
+    ///
+    /// [`NoSecretStore`] when neither is given
+    pub fn resolve(
+        agent_token: Option<AgentToken>,
+        secrets: Option<Arc<dyn SecretStore>>,
+    ) -> Result<Self, NoSecretStore> {
+        match (agent_token, secrets) {
+            (Some(token), _) => Ok(Self::Agent(token)),
+            (None, Some(secrets)) => Ok(Self::Account(secrets)),
+            (None, None) => Err(NoSecretStore),
+        }
+    }
+
+    /// The account's secret store, for an operation only an account may run
+    ///
+    /// # Errors
+    ///
+    /// [`NeedsAccount`] when signed in as an Agent
+    pub fn into_account(self) -> Result<Arc<dyn SecretStore>, NeedsAccount> {
+        match self {
+            Self::Account(secrets) => Ok(secrets),
+            Self::Agent(_) => Err(NeedsAccount),
+        }
+    }
+
+    /// What Commits to 0G are signed in with
+    #[must_use]
+    pub fn access(&self) -> Access {
+        match self {
+            Self::Agent(token) => Access::Agent(token.clone()),
+            Self::Account(secrets) => Access::Write(Arc::clone(secrets)),
+        }
     }
 }
 

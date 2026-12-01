@@ -1,13 +1,10 @@
 #[cfg(target_os = "macos")]
 mod drives;
 #[cfg(target_os = "macos")]
-mod keychain;
-#[cfg(target_os = "macos")]
 mod mac;
 mod mount_cmd;
 mod network_arg;
-#[cfg(target_os = "macos")]
-mod source_walk;
+mod signed_in;
 mod status;
 
 use std::path::PathBuf;

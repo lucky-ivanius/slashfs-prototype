@@ -22,7 +22,6 @@ tokio = { version = "1", features = ["rt", "macros", "signal"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
 rpassword = "7"
 
 [dev-dependencies]
