@@ -40,7 +40,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Code behind `cfg(target_os = "linux")` builds only on Linux, and `cargo fmt` on macOS skips it. For a change to the Linux side, run the same checks on Linux too, plus the real FUSE mounts, as CI's `rust-linux` job does:
+Code behind `cfg(target_os = "linux")` builds only on Linux, and `cargo fmt` on macOS skips it. For a change to the Linux side, run the same checks on Linux too, plus the real FUSE mounts, as CI's `client-linux` job does:
 
 ```sh
 cargo test -p slashfs-fuse --test real_mount --locked -- --ignored --test-threads=1

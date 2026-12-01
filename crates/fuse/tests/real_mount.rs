@@ -206,7 +206,7 @@ fn this_repo() -> PathBuf {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_git_clone_into_the_drive_has_a_clean_status_after_a_remount() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -230,7 +230,7 @@ fn a_git_clone_into_the_drive_has_a_clean_status_after_a_remount() {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn the_drive_shows_in_the_mount_table_as_a_slashfs_fuse_mount() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -248,7 +248,7 @@ fn the_drive_shows_in_the_mount_table_as_a_slashfs_fuse_mount() {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn deleting_truncating_and_removing_folders_through_the_mount_survive_a_remount() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -279,7 +279,7 @@ fn deleting_truncating_and_removing_folders_through_the_mount_survive_a_remount(
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn moving_a_folder_of_many_files_through_the_mount_is_one_commit_with_no_file_content() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -312,7 +312,7 @@ fn moving_a_folder_of_many_files_through_the_mount_is_one_commit_with_no_file_co
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_behind() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -340,7 +340,7 @@ fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_beh
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_file_removed_while_open_can_still_be_read_and_written_until_it_closes() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -369,7 +369,7 @@ fn a_file_removed_while_open_can_still_be_read_and_written_until_it_closes() {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_read_only_mount_reads_and_refuses_every_change_with_erofs() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -399,7 +399,7 @@ fn a_read_only_mount_reads_and_refuses_every_change_with_erofs() {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn unmounting_a_drive_with_a_file_open_is_refused_unless_forced() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();
@@ -421,7 +421,7 @@ fn unmounting_a_drive_with_a_file_open_is_refused_unless_forced() {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_file_another_writer_changes_reads_anew_through_the_mount_even_while_open() {
     let backend = Backend::new();
     let dir = tempfile::tempdir().unwrap();

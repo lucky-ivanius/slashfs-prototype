@@ -1,0 +1,60 @@
+name: client-linux
+
+# Pull requests run every check. A push to main only builds, to refresh the
+# Cargo cache that pull requests restore, and only when dependencies or CI change.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/client-linux.yml
+      - .github/actions/setup-rust/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/client-linux.yml
+      - .github/actions/setup-rust/**
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  client-linux:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CHECK: ${{ github.event_name != 'push' }}
+    steps:
+      # The FUSE tests clone this repository, so they need its full history.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: client-linux
+          components: rustfmt,clippy
+      - if: env.CHECK == 'true'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+      - if: env.CHECK == 'true'
+        run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: env.CHECK == 'true'
+        run: cargo test --workspace --locked
+      - if: env.CHECK != 'true'
+        run: cargo test --workspace --locked --no-run
+      - name: Real FUSE mounts
+        if: env.CHECK == 'true'
+        run: |
+          cargo test -p slashfs-fuse --test real_mount --locked -- --ignored --test-threads=1
+          cargo test -p slashfs-client --test fuse_mount --locked -- --ignored --test-threads=1
+      - if: env.CHECK == 'true'
+        run: cargo run --locked -p slashfs-cli -- --version

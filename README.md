@@ -77,7 +77,7 @@ cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
 ```
 
 On Linux the same tests mount with FUSE. They need `/dev/fuse`, and root or `fusermount3` from
-the fuse3 package. CI runs them in the `rust-linux` job:
+the fuse3 package. CI runs them in the `client-linux` job:
 
 ```sh
 cargo test -p slashfs-fuse --test real_mount -- --ignored --test-threads=1
