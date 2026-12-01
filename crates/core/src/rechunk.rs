@@ -1,25 +1,8 @@
-//! Cutting a changed file into Chunks for a Commit (SPEC §5.2, §5.5).
-//!
-//! A Commit keeps every committed Chunk whose bytes did not change and cuts only the rest
-//! of the file into new Chunks, with the same FastCDC sizes as a whole file. So editing
-//! part of a large file reads and uploads only the Chunks around the edit.
-//!
-//! The parts of the file not covered by a kept Chunk are its gaps. Each gap is cut on its
-//! own, one Chunk at a time, from a window of at most [`MAX_SIZE`] bytes. FastCDC decides
-//! a cut from the bytes after the Chunk's start and from how many bytes remain, capped at
-//! the maximum Chunk size, so cutting a gap one window at a time gives the same Chunks as
-//! cutting it in one go. A new file is one gap, and is cut exactly as [`chunk_file`]
-//! would cut it.
-//!
-//! [`chunk_file`]: crate::chunk::chunk_file
-
 use crate::chunk::{AVG_SIZE, MAX_SIZE, MIN_SIZE};
 use crate::crypto::ChunkId;
 use crate::error::{Error, Result};
 use crate::manifest::Location;
 
-/// A committed Chunk of the file, where it starts in the file, and whether its bytes are
-/// unchanged so it can be kept.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OldChunk {
     pub(crate) id: ChunkId,
@@ -35,22 +18,13 @@ impl OldChunk {
     }
 }
 
-/// One Chunk of the new file, in order.
 pub(crate) enum Cut<'a> {
-    /// A committed Chunk, kept as it is.
     Keep(&'a OldChunk),
-    /// New Chunk plaintext.
     New(&'a [u8]),
 }
 
-/// Cuts a file of `size` bytes into Chunks, keeping the `old` Chunks marked `keep`, and
-/// hands each Chunk to `sink` in file order. `read(offset, len)` returns exactly `len`
-/// bytes of the new file's content.
-///
-/// # Errors
-///
-/// Returns whatever `read` or `sink` returns, or [`Error::Internal`] if `read` returns
-/// the wrong number of bytes or the kept Chunks overlap.
+/// Cuts a file of `size` bytes into Chunks, keeping the `old` Chunks marked `keep`, and hands
+/// each to `sink` in order. `read(offset, len)` must return exactly `len` bytes
 pub(crate) fn rechunk(
     old: &[OldChunk],
     size: u64,
@@ -74,7 +48,6 @@ pub(crate) fn rechunk(
     cut_gap(&mut window, pos, size, &mut sink)
 }
 
-/// Cuts `[pos, end)` into new Chunks.
 fn cut_gap<R: FnMut(u64, u64) -> Result<Vec<u8>>>(
     window: &mut Window<R>,
     mut pos: u64,
@@ -91,15 +64,13 @@ fn cut_gap<R: FnMut(u64, u64) -> Result<Vec<u8>>>(
     Ok(())
 }
 
-/// The length of the first Chunk FastCDC cuts from `bytes`.
 fn first_cut(bytes: &[u8]) -> usize {
     fastcdc::v2020::FastCDC::new(bytes, MIN_SIZE, AVG_SIZE, MAX_SIZE)
         .next()
         .map_or(bytes.len(), |chunk| chunk.length)
 }
 
-/// The bytes being cut, read ahead once and kept until they are cut, so each byte is read
-/// once however the cuts fall.
+/// Holds read-ahead bytes until they are cut, so each byte is read once however the cuts fall
 struct Window<R> {
     read: R,
     start: u64,
@@ -107,7 +78,6 @@ struct Window<R> {
 }
 
 impl<R: FnMut(u64, u64) -> Result<Vec<u8>>> Window<R> {
-    /// The `len` bytes from `pos`.
     fn get(&mut self, pos: u64, len: u64) -> Result<&[u8]> {
         let held_end = self.start + self.bytes.len() as u64;
         if pos < self.start || pos > held_end {
@@ -146,8 +116,6 @@ mod tests {
             .collect()
     }
 
-    /// Cuts `content` with the `old` Chunks, returning each Chunk as `Ok(start)` when kept
-    /// or `Err(bytes)` when new.
     fn cut(old: &[OldChunk], content: &[u8]) -> Vec<std::result::Result<u64, Vec<u8>>> {
         let mut out = Vec::new();
         rechunk(

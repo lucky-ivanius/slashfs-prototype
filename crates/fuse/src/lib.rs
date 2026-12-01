@@ -1,29 +1,4 @@
-//! The `MountAdapter` for Linux (SPEC §4.1): a FUSE 3 file system, built on `fuser`, that
-//! serves a Drive from `slashfs-core` in an Agent's sandbox. It is what `slashfs-nfs` is on
-//! macOS, and the crate is empty on every other OS.
-//!
-//! [`DriveFs`] answers the kernel's FUSE requests from a [`DriveView`]. Reads, writes, new
-//! files and folders, size changes, renames and removals all go to the view. A write returns
-//! as soon as its bytes are sealed in RAM (ADR-0005), and the Drive's Committer carries them
-//! to 0G a few seconds later. A read-only view, a read-only Agent's, is mounted read-only, so
-//! every change fails with `EROFS`. [`mount`] mounts it, finds it in the mount table, and
-//! unmounts it.
-//!
-//! A listing leaves out the AppleDouble files a Mac keeps beside the files it lists, by
-//! `slashfs-core`'s rule (ADR-0010), so a Drive lists the same on a Mac and in a sandbox.
-//!
-//! A file removed, or replaced by a rename, while it is open stays readable through what has
-//! it open, as on a local disk. It is moved to a hidden name in the Drive's root
-//! (`.fuse_hidden<node>`), as libfuse does with its `.fuse_hidden` files and the macOS NFS
-//! client with its `.nfs` ones, and removed once the last handle on it closes. A listing of
-//! the root leaves it out. If a Commit runs while it is open, the Commit carries it, as
-//! the Mac's Commits carry `.nfs` files.
-//!
-//! The kernel's requests run on a pool of threads, so a view call waiting on 0G, for up to
-//! the view's 4 s deadline, never holds up the others. A view timeout fails with `EIO`.
-//! Owners and modes are not kept: every file belongs to the user who mounted the Drive.
-//!
-//! Logs never name files (SPEC §10).
+//! A FUSE 3 file system that serves a Drive, the `MountAdapter` for Linux
 
 #![cfg(target_os = "linux")]
 
@@ -46,22 +21,18 @@ use slashfs_core::view::{
 };
 use slashfs_core::{Error, Storage};
 
-/// How long the kernel may trust a name or the attributes it was given. A second, like the
-/// macOS mount's `actimeo=1`, so a file another writer changed shows within a second of Live
-/// Sync following it (SPEC §5.6). Every answer comes from RAM, so asking often costs little.
+/// How long the kernel may trust a name or attributes, so another writer's change shows
+/// within a second
 const TTL: Duration = Duration::from_secs(1);
 
-/// The largest write the kernel sends at once, and how far it reads ahead.
 const IO_SIZE: u32 = 1024 * 1024;
 
-/// The block size `stat` reports, which tools size their reads and writes by.
 const BLOCK_SIZE: u32 = 128 * 1024;
 
-/// The hidden name, in the Drive's root, of a removed file that is still open is this
-/// followed by its node number in hex.
+/// A removed file that is still open moves to this name plus its node number in hex, in the
+/// Drive's root
 const HIDDEN_PREFIX: &str = ".fuse_hidden";
 
-/// A file system that serves one Drive over FUSE.
 pub struct DriveFs<S> {
     view: Arc<DriveView<S>>,
     uid: u32,
@@ -70,17 +41,13 @@ pub struct DriveFs<S> {
     ended: Arc<AtomicBool>,
 }
 
-/// The files that are open, and those of them that were removed while open.
 #[derive(Default)]
 struct Handles {
-    /// How many handles on each open file the kernel holds.
     open: HashMap<NodeId, u32>,
-    /// The removed files still open, with their hidden names in the root.
     hidden: HashMap<NodeId, String>,
 }
 
 impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
-    /// Serves the Drive behind `view`. Files belong to the user running the server.
     #[must_use]
     pub fn new(view: Arc<DriveView<S>>) -> Self {
         // SAFETY: getuid and getgid cannot fail and touch no memory.
@@ -94,14 +61,12 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         }
     }
 
-    /// Set once the FUSE session has ended, whether by an unmount or because the kernel
-    /// connection failed.
+    /// Set once the FUSE session ends, by an unmount or a failed kernel connection
     #[must_use]
     pub fn ended(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.ended)
     }
 
-    /// Whether the view refuses every change.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.view.is_read_only()
@@ -111,7 +76,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs a view call and maps its error to an errno.
     fn call<T>(
         &self,
         op: &'static str,
@@ -128,9 +92,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         FileAttr {
             ino: INodeNo(attr.id),
             size,
-            // The blocks a local file of this size would take. Drive data takes none on
-            // disk, but some tools take a file with fewer blocks than bytes for a sparse one
-            // and skip what they think are holes.
             blocks: size.div_ceil(512),
             atime: attr.mtime,
             mtime: attr.mtime,
@@ -152,7 +113,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         Ok(self.file_attr(attr))
     }
 
-    /// The node called `name` in folder `dir`, and its attributes.
     fn child(&self, op: &'static str, dir: NodeId, name: &str) -> Result<Attr, Errno> {
         self.call(op, |v| {
             let id = v.lookup(dir, name)?;
@@ -183,7 +143,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             TimeOrNow::Now => SystemTime::now(),
         });
         if size.is_none() && mtime.is_none() {
-            // A change of owner or mode only, which is not kept.
             return self.attr("setattr", id);
         }
         let attr = self.call("setattr", |v| v.set_attr(id, size, mtime))?;
@@ -194,7 +153,7 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         *self.handles().open.entry(id).or_default() += 1;
     }
 
-    /// One handle on `id` closed. The last one removes the file if it was removed while open.
+    /// One handle on `id` closed. The last one removes the file if it was removed while open
     fn closed(&self, id: NodeId) {
         let hidden = {
             let mut handles = self.handles();
@@ -216,7 +175,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
     fn remove_hidden(&self, name: &str) {
         let root = self.view.root();
         if let Err(err) = self.view.remove(root, name) {
-            // Left in the root under its hidden name, where a listing shows it.
             tracing::warn!(
                 error = err_kind(&err),
                 "could not remove a file that was removed while open"
@@ -224,8 +182,8 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         }
     }
 
-    /// If the file `id`, called `name` in folder `dir`, is open, moves it to its hidden name
-    /// in the root so that what has it open can still read it, and returns that name.
+    /// If the file is open, moves it to its hidden name in the root so open handles can still
+    /// read it, and returns that name
     fn hide_if_open(
         &self,
         op: &'static str,
@@ -244,7 +202,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
             handles.hidden.insert(id, hidden.clone());
             Ok(Some(hidden))
         } else {
-            // Its last handle closed meanwhile.
             drop(handles);
             self.remove_hidden(&hidden);
             Ok(Some(hidden))
@@ -315,7 +272,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         if renamed.is_err()
             && let Some(hidden) = hidden
         {
-            // Put the file it would have replaced back where it was.
             let root = self.view.root();
             if self.view.rename(root, &hidden, to_dir, to).is_ok() {
                 self.handles().hidden.remove(&target.id);
@@ -332,8 +288,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
         } else {
             Vec::new()
         };
-        // "." and ".." come first, then the entries, ordered by node number, which with 2
-        // added doubles as the offset the kernel resumes from.
         let dots = [
             (dir, FileType::Directory, OsStr::new(".")),
             (parent, FileType::Directory, OsStr::new("..")),
@@ -380,7 +334,6 @@ impl<S: Storage + Send + Sync + 'static> DriveFs<S> {
     }
 }
 
-/// Replies to `reply` with `result`.
 macro_rules! answer {
     ($reply:expr, $result:expr, |$ok:pat_param| $body:expr) => {
         match $result {
@@ -392,12 +345,8 @@ macro_rules! answer {
 
 impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-        // Either may be capped by the kernel; the nearest it takes is fine.
         let _ = config.set_max_write(IO_SIZE);
         let _ = config.set_max_readahead(IO_SIZE);
-        // When a file's size or time changes under the kernel, as when Live Sync follows
-        // another writer's Commit, it drops the pages it cached of it, even while the file
-        // is open. Without it an open file could keep reading what it read before.
         if config
             .add_capabilities(InitFlags::FUSE_AUTO_INVAL_DATA)
             .is_err()
@@ -451,7 +400,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
     }
 
     fn readlink(&self, _req: &Request, _ino: INodeNo, reply: ReplyData) {
-        // Drives hold no symlinks.
         reply.error(Errno::EINVAL);
     }
 
@@ -466,7 +414,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
-        // Drives hold files and folders only.
         if mode & libc::S_IFMT != libc::S_IFREG {
             reply.error(Errno::EPERM);
             return;
@@ -512,8 +459,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
-        // Drives hold no symlinks (the Manifest has no kind for them). `git` finds this out
-        // when it clones, and checks symlinks out as plain files.
         reply.error(Errno::EPERM);
     }
 
@@ -540,7 +485,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         _newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        // A Manifest names each file once.
         reply.error(Errno::EPERM);
     }
 
@@ -584,7 +528,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         reply: ReplyWrite,
     ) {
         let written = self.call("write", |v| v.write(ino.0, offset, data));
-        // At most `IO_SIZE` bytes come at once, so the length fits.
         let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         answer!(reply, written, |_| reply.written(len));
     }
@@ -597,7 +540,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        // Every write is saved, encrypted in RAM, when it returns (ADR-0005).
         reply.ok();
     }
 
@@ -623,7 +565,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        // Saved means encrypted in RAM (ADR-0005); the Commit follows within seconds.
         reply.ok();
     }
 
@@ -665,8 +606,6 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        // The alpha has no quota (SPEC §6), so the Drive shows a petabyte free, enough that
-        // no tool refuses to write for want of space.
         const BLOCKS: u64 = (1 << 50) / BLOCK_SIZE as u64;
         let name_len = u32::try_from(MAX_NAME_BYTES).unwrap_or(255);
         reply.statfs(
@@ -698,20 +637,15 @@ impl<S: Storage + Send + Sync + 'static> Filesystem for DriveFs<S> {
     }
 }
 
-/// A name from the kernel as UTF-8, to look up. Manifest names are always UTF-8, so a name
-/// that is not cannot exist in the Drive.
 fn existing_name(name: &OsStr) -> Result<&str, Errno> {
     name.to_str().ok_or(Errno::ENOENT)
 }
 
-/// A name from the kernel as UTF-8, for a new file or folder. Manifest names are UTF-8, so
-/// one that is not cannot be stored.
 fn new_name(name: &OsStr) -> Result<&str, Errno> {
     name.to_str().ok_or(Errno::EINVAL)
 }
 
-/// The errno for a view error. Failures that are not the caller's fault are logged, without
-/// the file name the error may carry.
+/// Maps a view error to an errno, logging failures without the file name
 fn errno_for(op: &str, err: &Error) -> Errno {
     match err {
         Error::NotFound(_) => Errno::ENOENT,
@@ -737,7 +671,6 @@ fn errno_for(op: &str, err: &Error) -> Errno {
             Errno::EIO
         }
         Error::WritesStopped => {
-            // No Commit can ever make room, so waiting would hang the app for good.
             tracing::warn!(op, "the Pending buffer is full and no Commit can free it");
             Errno::EIO
         }
@@ -748,7 +681,6 @@ fn errno_for(op: &str, err: &Error) -> Errno {
     }
 }
 
-/// A short, name-free description of an error for logs.
 fn err_kind(err: &Error) -> &'static str {
     match err {
         Error::NotFound(_) => "not found",

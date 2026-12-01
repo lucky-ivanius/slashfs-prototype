@@ -1,8 +1,3 @@
-//! The commands only the internal macOS CLI has (SPEC §4.1): `login`, `init`, `recover`,
-//! `recovery-key`, and the development commands `seed` and `cat`. They sign in with Clerk
-//! and keep the session and the Master Key in the legacy Keychain ([`crate::keychain`]).
-//! The Linux CLI signs in only as an Agent, and has none of them.
-
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
@@ -30,7 +25,6 @@ pub fn cmd_login(network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens `url` in the user's browser.
 fn open_in_browser(url: &str) -> anyhow::Result<()> {
     let status = std::process::Command::new("open")
         .arg(url)
@@ -69,7 +63,6 @@ pub fn cmd_recover(network: Network) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the Recovery Key without echoing it, or from stdin if it is not a terminal.
 fn read_recovery_key() -> anyhow::Result<String> {
     if std::io::stdin().is_terminal() {
         return rpassword::prompt_password(
@@ -126,11 +119,8 @@ pub fn cmd_seed(name: &str, dir: &Path, network: Network) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// What `seed` does once it is connected: commits `source` as the whole content of the
-/// Drive called `name`, reads every file back to check the round-trip, then moves the
-/// Drive's Head from the Head it started from. If another writer Committed meanwhile, the
-/// seed is merged with theirs path by path, and what they changed that the seed did not
-/// stays (SPEC §5.6). Returns the new Head.
+/// Commits `source` as the whole Drive, checks the round-trip, then moves the Head. A writer
+/// who Committed meanwhile is merged with path by path
 fn seed_into<S: Storage>(
     store: &S,
     directory: &(dyn DriveDirectory + Sync),
@@ -146,7 +136,6 @@ fn seed_into<S: Storage>(
     );
     let head = slashfs_core::seed(store, &target.drive, source, start)?;
 
-    // Every file reads back byte-identical before the Commit becomes the Drive's Head.
     eprintln!("slashfs: reading every file back to verify...");
     source_walk::verify_round_trip(store, &target.drive, head, source)?;
 
@@ -188,7 +177,6 @@ mod tests {
 
     use super::*;
 
-    /// The Master Keys of a Mac that has none yet.
     fn new_mac() -> MasterKeys {
         std::sync::Arc::new(MemorySecrets::default()).master_keys()
     }
@@ -215,7 +203,6 @@ mod tests {
         )
         .unwrap();
 
-        // What `mount` and `cat` do: the Head from the Coordinator, the keys from the Keychain.
         let opened = drives::open(&directory, &keys, "Drive").unwrap();
         assert_eq!(opened.head, Some(head));
         let read = slashfs_core::cat(&store, &opened.drive, head, "a.txt").unwrap();
@@ -253,8 +240,6 @@ mod tests {
         );
     }
 
-    /// The Coordinator as a seed sees it when another Mac Commits to the Drive while the seed
-    /// runs: right before the seed's first Head move, another writer saves `theirs.txt`.
     struct RacedDirectory<'a> {
         inner: &'a FakeDirectory,
         store: &'a FakeStorage,

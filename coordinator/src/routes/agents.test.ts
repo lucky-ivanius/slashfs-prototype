@@ -6,7 +6,6 @@ import { FakeClerk } from "../test/clerk.ts";
 import { call, createDrive, driveId, head, personalWorkspace, publicKey } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -29,7 +28,6 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user no other test has used, with their personal Workspace set up. */
 async function newAdmin(): Promise<{ userId: string; authorization: string }> {
   users += 1;
   const userId = `user_agents${users}`;
@@ -39,7 +37,6 @@ async function newAdmin(): Promise<{ userId: string; authorization: string }> {
 }
 
 let drives = 0;
-/** A Drive in the Admin's personal Workspace that no other test uses. */
 async function newDrive(authorization: string): Promise<Hex> {
   drives += 1;
   const id = driveId(0xa9e0 + drives);
@@ -47,7 +44,6 @@ async function newDrive(authorization: string): Promise<Hex> {
   return id;
 }
 
-/** Stand-in bytes for a Drive Key sealed to an Agent with HPKE. The Coordinator can't open it. */
 function sealedKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(96)}`;
 }
@@ -64,7 +60,6 @@ function agentBody(grants: { driveId: Hex; access: Access }[], name = "CI sandbo
 
 type Made = { agentId: Hex; authorization: string };
 
-/** Makes an Agent of the Admin's personal Workspace, failing the test if it is refused. */
 async function makeAgent(
   admin: { userId: string; authorization: string },
   grants: { driveId: Hex; access: Access }[],
@@ -382,7 +377,6 @@ describe("removing an Agent", () => {
     const admin = await newAdmin();
     const drive = await newDrive(admin.authorization);
     const agent = await makeAgent(admin, [{ driveId: drive, access: "read_write" }]);
-    // Verified, so Clerk's answer is cached.
     expect((await call("GET", "/v1/drives", agent)).status).toBe(200);
     const secret = agent.authorization.slice("Bearer ".length);
     const cached = env.AGENT_KEY.getByName(sha256(stringToBytes(secret)));

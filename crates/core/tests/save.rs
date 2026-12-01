@@ -1,7 +1,3 @@
-//! Tests for saving and managing files through a mounted Drive (issues #9 and #10, SPEC
-//! §5.5). They change a Drive through its view, let the Committer carry the changes to
-//! the in-RAM fake 0G, then open the Drive again from its new Head, as a remount would.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +9,6 @@ use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Resul
 
 const MIB: usize = 1024 * 1024;
 
-/// A deterministic pseudo-random byte stream, so FastCDC finds several cut points.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed | 1;
     (0..len)
@@ -26,19 +21,15 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// The fake 0G, with a gate that can hold Commits back and let them through one by one.
 #[derive(Default)]
 struct Store {
     inner: FakeStorage,
-    /// How many more Commits may go through; `None` for any number.
     permits: Mutex<Option<usize>>,
     opened: Condvar,
-    /// While set, every Commit fails as if the network were down.
     offline: AtomicBool,
 }
 
 impl Store {
-    /// Lets `permits` more Commits through, or any number for `None`.
     fn permit(&self, permits: Option<usize>) {
         *self.permits.lock().unwrap() = permits;
         self.opened.notify_all();
@@ -66,7 +57,6 @@ impl Storage for Store {
     }
 }
 
-/// The Drive's Head as its Durable Object keeps it: moved only by compare-and-swap.
 #[derive(Default)]
 struct Heads {
     head: Mutex<Option<Head>>,
@@ -101,7 +91,6 @@ impl HeadStore for Heads {
     }
 }
 
-/// A mounted Drive: its view, its Committer, and what they talk to.
 struct Mounted {
     store: Arc<Store>,
     heads: Arc<Heads>,
@@ -110,7 +99,6 @@ struct Mounted {
     committer: Committer<Store>,
 }
 
-/// Commits after 50 ms of quiet, so the tests do not wait SPEC's 2 s.
 fn quick() -> CommitConfig {
     CommitConfig {
         idle: Duration::from_millis(50),
@@ -157,7 +145,6 @@ fn mount_with(
 }
 
 impl Mounted {
-    /// Unmounts and mounts the Drive again from its Head, with nothing kept in RAM.
     fn remount(self) -> Self {
         self.store.permit(None);
         assert!(
@@ -169,7 +156,6 @@ impl Mounted {
         mount(self.store, self.heads, self.drive, quick())
     }
 
-    /// [`remount`](Self::remount) with `reader` limits.
     fn remount_with(self, reader: ReaderConfig) -> Self {
         self.store.permit(None);
         assert!(self.view.wait_until_committed(Duration::from_secs(10)));
@@ -292,7 +278,6 @@ fn calls_that_leave_nothing_more_pending_do_not_hold_a_commit_off() {
     });
     let id = m.save(ROOT, "a.txt", b"a");
 
-    // Setting a time and failing to make a taken name change nothing to Commit.
     let busy_until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < busy_until {
         m.view
@@ -322,8 +307,6 @@ fn a_commit_starts_once_enough_is_pending_without_waiting_for_idle() {
 
 #[test]
 fn editing_part_of_a_large_file_commits_only_the_changed_chunks_and_the_nodes_on_its_path() {
-    // Commit only when told to, so the whole file lands in the first Commit however
-    // slowly the test machine writes it.
     let m = mount_new(CommitConfig {
         idle: Duration::from_secs(3600),
         ..quick()
@@ -347,7 +330,6 @@ fn editing_part_of_a_large_file_commits_only_the_changed_chunks_and_the_nodes_on
     let second = m.view.status().last_commit.unwrap();
     assert!(second.new_chunks <= 2, "{second:?}");
     assert!(second.kept_chunks >= first.new_chunks - 1, "{second:?}");
-    // The file's node, then `b`, `a` and the root above it: nothing for `untouched`.
     assert_eq!(second.nodes, 4, "{second:?}");
     assert!(
         second.pack_bytes <= 2 * 4 * MIB as u64 + MIB as u64,
@@ -387,8 +369,6 @@ fn changes_made_while_a_commit_runs_stay_pending_for_the_next_one() {
         .status()
         .committing));
 
-    // While the first Commit is held: overwrite part of what it carries, cut the file
-    // short, then grow it again past the cut.
     m.view.write(id, 10, b"newer").unwrap();
     expected[10..15].copy_from_slice(b"newer");
     m.view.set_attr(id, Some(2 * MIB as u64), None).unwrap();
@@ -398,7 +378,6 @@ fn changes_made_while_a_commit_runs_stay_pending_for_the_next_one() {
     expected.extend_from_slice(b"tail");
     m.save(ROOT, "later.txt", b"later");
 
-    // Let the first Commit land, and hold the next one back.
     m.store.permit(Some(1));
     assert!(eventually(Duration::from_secs(5), || {
         m.view.status().last_commit.is_some()
@@ -454,8 +433,6 @@ fn a_safe_save_through_a_temporary_file_and_a_rename_survives_a_remount() {
     m.save(ROOT, "letter.txt", b"first draft");
     let m = m.remount();
 
-    // What TextEdit does: write the new version into a temporary folder, move it over
-    // the original, and remove the folder.
     let tmp = m.view.mkdir(ROOT, "(A Document Being Saved)").unwrap().id;
     m.save(tmp, "letter.txt", b"final version");
     m.view
@@ -518,7 +495,6 @@ fn names_that_are_taken_or_invalid_are_refused() {
         m.view.rename(ROOT, "dir", dir, "inside"),
         Err(Error::InvalidMove)
     ));
-    // A plain create of an existing file returns it as it is.
     assert_eq!(m.view.create_file(dir, "f", false).unwrap().size, 1);
 }
 
@@ -543,9 +519,7 @@ fn moving_a_folder_of_many_files_is_one_commit_that_uploads_no_file_content() {
     assert_eq!(m.store.inner.commits().len(), commits + 1);
     let last = m.view.status().last_commit.unwrap();
     assert_eq!(last.new_chunks, 0, "{last:?}");
-    // The root and `archive`: the moved folder and everything in it stay where they are.
     assert_eq!(last.nodes, 2, "{last:?}");
-    // One Pack of the smallest size: one 0G segment.
     assert_eq!(last.packs, 1, "{last:?}");
     assert_eq!(last.pack_bytes, SEGMENT_SIZE, "{last:?}");
     let m = m.remount();
@@ -577,7 +551,6 @@ fn delete_truncate_and_remove_folder_survive_a_remount() {
     m.view
         .set_attr(m.path("emptied.txt"), Some(0), None)
         .unwrap();
-    // What `rm -r` does: empty each folder, deepest first, then remove it.
     let (tree, branch) = (m.path("tree"), m.path("tree/branch"));
     m.view.remove(branch, "leaf.txt").unwrap();
     m.view.remove(tree, "branch").unwrap();
@@ -596,8 +569,6 @@ fn macos_metadata_files_are_stored_like_any_other_file() {
     let ds_store = bytes(12, 6148);
     let apple_double = bytes(13, 4096);
     m.save(ROOT, "letter.txt", b"Dear Finder,");
-    // What Finder does when it copies a file in: it makes the AppleDouble file, writes
-    // it, removes it and makes it again within the one copy.
     m.save(ROOT, "._letter.txt", &bytes(14, 4096));
     m.view.remove(ROOT, "._letter.txt").unwrap();
     m.save(ROOT, "._letter.txt", &apple_double);
@@ -622,8 +593,6 @@ fn a_save_that_renames_a_temporary_file_over_the_original_in_its_folder_survives
     m.save(docs, "notes.md", &bytes(15, 2 * MIB));
     let m = m.remount();
 
-    // What `git`, `vim` and most editors do: write the new version beside the original,
-    // then rename it over the original in one step.
     let docs = m.path("docs");
     for round in 0..3_u64 {
         m.save(docs, "notes.md.tmp", &bytes(100 + round, 2 * MIB));
@@ -654,7 +623,6 @@ fn moves_and_removals_made_while_a_commit_runs_land_in_the_next_one() {
         .status()
         .committing));
 
-    // The held Commit carries every file above. Move and remove some of them under it.
     m.view.rename(a, "moved.txt", b, "moved.txt").unwrap();
     m.view.remove(a, "removed.txt").unwrap();
     m.view.rename(ROOT, "new.txt", b, "replaced.txt").unwrap();
@@ -671,9 +639,6 @@ fn moves_and_removals_made_while_a_commit_runs_land_in_the_next_one() {
 
 #[test]
 fn a_git_style_burst_of_lock_files_and_object_folders_survives_a_remount() {
-    // `git` takes a lock by making `<file>.lock` exclusively, writes it, then renames it
-    // over `<file>`. Loose objects go into two-letter folders as temporary files that are
-    // renamed into place.
     let m = mount_new(quick());
     let git = m.view.mkdir(ROOT, ".git").unwrap().id;
     let objects = m.view.mkdir(git, "objects").unwrap().id;
@@ -704,12 +669,8 @@ fn a_git_style_burst_of_lock_files_and_object_folders_survives_a_remount() {
     }
 }
 
-// --- Buffer cap, backpressure and memory pressure (issue #11, SPEC §5.5.2) --------
-
 const KIB: usize = 1024;
 
-/// Reader limits with a Pending cap of `cap` bytes, small enough to reach in a test. Its
-/// floor, for memory pressure, is a quarter of it.
 fn capped(cap: u64) -> ReaderConfig {
     ReaderConfig {
         pending_cap: cap,
@@ -763,8 +724,6 @@ fn a_write_that_would_pass_the_pending_cap_waits_until_a_commit_frees_room() {
 
 #[test]
 fn a_write_waiting_on_a_full_buffer_makes_a_commit_due_without_waiting_for_idle() {
-    // Idle is an hour and the buffer is far below the 64 MiB trigger, so only the waiting
-    // write can start the Commit that frees room.
     let m = mount_with(
         Arc::new(Store::default()),
         Arc::new(Heads::default()),
@@ -823,7 +782,6 @@ fn quitting_while_a_write_waits_for_room_fails_the_write_instead_of_hanging() {
 
 #[test]
 fn several_writes_waiting_on_a_full_buffer_are_all_released_without_passing_the_cap() {
-    // Finder keeps many WRITEs in flight, so a full buffer holds more than one.
     let cap = MIB as u64;
     let m = mount_capped(cap);
     m.store.permit(Some(0));
@@ -982,7 +940,6 @@ fn memory_pressure_shrinks_the_read_cache_and_the_drive_keeps_working() {
     assert_eq!(m.contents("film.bin"), content);
     assert_eq!(m.view.status().cache_capacity, 16 * MIB as u64);
 
-    // Read again: every Chunk comes from the cache.
     m.store.inner.reset_fetch_log();
     assert_eq!(m.contents("film.bin"), content);
     assert!(

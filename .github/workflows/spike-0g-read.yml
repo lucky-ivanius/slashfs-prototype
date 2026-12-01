@@ -1,6 +1,3 @@
-# Throwaway: runs the issue #2 read spike from a GitHub-hosted runner, a second
-# vantage point with a fast link capped to 100 Mbps. Reads only; no keys needed.
-# Edit spikes/0g-read/ci-run.json to request a run. Delete with the spike.
 name: spike-0g-read
 
 on:

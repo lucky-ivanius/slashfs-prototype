@@ -1,9 +1,3 @@
-//! Removing a Member through `slashfs-client`'s public API (issue #88, SPEC §5.6, ADR-0017):
-//! a Member removed in Clerk's dashboard has their mounts unmounted and refused, and a
-//! remaining Member's mount makes a new Workspace Key and a new Drive Key, which the removed
-//! Member's keys don't open. It runs against the in-memory Coordinator, which several
-//! accounts sign in to, the fake mount adapter and an in-RAM 0G.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +17,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 use slashfs_core::{CommitConfig, Head};
 
-/// Mount timings fast enough for tests. Commits start 20 ms after the last change.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -45,8 +38,6 @@ fn quick() -> Timings {
     }
 }
 
-/// One person's Mac: their account at the Coordinator, the Master Keys its Keychain keeps, and
-/// a mount table with a folder to mount in.
 struct Mac {
     directory: Arc<FakeDirectory>,
     keys: MasterKeys,
@@ -56,14 +47,12 @@ struct Mac {
     _sockets: tempfile::TempDir,
 }
 
-/// A mount, and what it told the front end.
 struct Mounted {
     handle: MountHandle,
     events: Arc<Mutex<Vec<MountEvent>>>,
 }
 
 impl Mac {
-    /// A Mac signed in as `directory`'s account, set up with a first Drive called `first`.
     fn set_up(directory: FakeDirectory, first: &str) -> Self {
         let mounts = Arc::new(FakeMounts::default());
         let sockets = tempfile::tempdir().unwrap();
@@ -89,12 +78,10 @@ impl Mac {
         self.home.path().join("slashfs").join(name)
     }
 
-    /// The Drive called `name`, as this Mac opens it now.
     fn open(&self, name: &str) -> NamedDrive {
         drives::open(self.directory.as_ref(), &self.keys, name).unwrap()
     }
 
-    /// Mounts the Drive called `name`, and waits until it is mounted.
     fn mount(&self, storage: &Arc<FakeStorage>, name: &str) -> Mounted {
         let events = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&events);
@@ -119,7 +106,6 @@ impl Mac {
             .unwrap();
     }
 
-    /// The Workspace `id` as the Coordinator lists it to this Mac's account.
     fn workspace(&self, id: &str) -> Option<WorkspaceRecord> {
         self.directory
             .workspaces()
@@ -128,8 +114,6 @@ impl Mac {
     }
 }
 
-/// Alice, who makes the shared Workspace "Acme" with a Drive "Plans", and Bob and Carol, whom
-/// she adds to it, on one Coordinator and one 0G.
 struct Team {
     storage: Arc<FakeStorage>,
     alice: Mac,
@@ -159,7 +143,6 @@ impl Team {
             workspaces::invite(alice.directory.as_ref(), &alice.keys, &acme.id, email).unwrap();
             mac.directory.accept_in_clerk(&acme.id).unwrap();
         }
-        // Alice's app lists the Drives, which seals the Workspace Key to both.
         drives::list(alice.directory.as_ref(), &alice.keys).unwrap();
         Self {
             storage: Arc::new(FakeStorage::new()),
@@ -170,7 +153,6 @@ impl Team {
         }
     }
 
-    /// Takes Bob out of "Acme" in Clerk's dashboard, whose webhook reaches the Coordinator.
     fn remove_bob(&self) {
         self.alice
             .directory
@@ -181,8 +163,6 @@ impl Team {
         self.alice.open("Plans").drive.id
     }
 
-    /// Drive `id` as the Coordinator keeps it: its Drive Key Generation, the generation of
-    /// the Workspace Key it is wrapped under, and whether it needs a new one.
     fn generations_of(&self, id: &[u8; 32]) -> (u32, u32, bool) {
         let drive = self
             .alice
@@ -202,8 +182,6 @@ impl Team {
         self.alice.directory.head(&self.plans()).unwrap()
     }
 
-    /// "Plans" as the Coordinator keeps it: its Drive Key Generation, the generation of the
-    /// Workspace Key it is wrapped under, and whether it needs a new one.
     fn generations(&self) -> (u32, u32, bool) {
         let drive = self
             .alice
@@ -219,13 +197,11 @@ impl Team {
         )
     }
 
-    /// `name` in "Plans" at its Head now, read with `drive`'s keys.
     fn read_with(&self, drive: &NamedDrive, name: &str) -> slashfs_core::Result<Vec<u8>> {
         let head = self.head().expect("the Drive has a Head");
         slashfs_core::cat(self.storage.as_ref(), &drive.drive, head, name)
     }
 
-    /// Waits until `name` in "Plans" reads as `content` with the newest keys.
     fn wait_for(&self, name: &str, content: &[u8]) {
         eventually(&format!("{name} lands"), || {
             self.head().is_some()
@@ -244,7 +220,6 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A Head nothing is at, for a Head move that must be refused before it is looked at.
 fn some_head() -> Head {
     Head {
         root: Location {
@@ -283,7 +258,6 @@ fn a_member_removed_in_clerk_has_their_mount_unmounted_says_why_and_is_refused()
             .any(|e| matches!(e, MountEvent::Removed { .. })),
         "the front end hears why the Drive went"
     );
-    // The Coordinator refuses him a Head, the keys and a Commit.
     for refused in [
         team.bob.directory.head(&plans).map(|_| ()),
         team.bob.directory.sealed_keys(&plans).map(|_| ()),
@@ -325,7 +299,6 @@ fn a_remaining_members_mount_makes_a_new_workspace_key_and_drive_key_the_removed
         (2, false)
     );
     assert_eq!(workspace.previous_keys.len(), 1);
-    // The keys Bob kept open nothing Committed since, nor the new Drive Key.
     assert!(team.read_with(&kept_by_bob, "after.txt").is_err());
     let bobs_old_key = team
         .bob
@@ -355,7 +328,6 @@ fn a_remaining_members_mount_makes_a_new_workspace_key_and_drive_key_the_removed
             .unwrap_drive_key(&binding, &newest.drive_id, &newest.wrapped_key)
             .is_err()
     );
-    // Carol, who stayed, opens the new keys, and with them what came before.
     let carols = team.carol.open("Plans");
     assert_eq!(carols.generation, 2);
     assert_eq!(

@@ -1,14 +1,3 @@
-//! A Drive mounted for real with FUSE on Linux through `slashfs-client`'s public API, as the
-//! CLI in an Agent's sandbox mounts it (issue #85): the mount table, the status socket and
-//! unmounting from another process, against the in-memory Coordinator and an in-RAM 0G.
-//!
-//! Ignored by default, like `slashfs-fuse`'s real-mount tests, and run with them in CI's
-//! `rust-linux` job:
-//!
-//! ```sh
-//! cargo test -p slashfs-client --test fuse_mount -- --ignored --test-threads=1
-//! ```
-
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -22,8 +11,6 @@ use slashfs_client::testing::{FakeDirectory, MemorySecrets};
 use slashfs_core::CommitConfig;
 use slashfs_core::storage::fake::FakeStorage;
 
-/// One sandbox: the real FUSE adapter, status sockets in a folder of its own, and a folder
-/// to mount in.
 struct Sandbox {
     env: Arc<MountEnv<FuseMounts>>,
     home: tempfile::TempDir,
@@ -35,7 +22,6 @@ impl Sandbox {
         let sockets = tempfile::tempdir().unwrap();
         let mut env = linux::mount_env().unwrap();
         env.status_dir = sockets.path().join("slashfs");
-        // Commits wait for an unmount, so what is saved stays Pending until then.
         env.timings.commit = CommitConfig {
             idle: Duration::from_secs(60),
             ..CommitConfig::default()
@@ -52,7 +38,6 @@ impl Sandbox {
     }
 }
 
-/// One Drive on one Coordinator and one 0G.
 struct World {
     net: Arc<FakeStorage>,
     directory: Arc<FakeDirectory>,
@@ -106,7 +91,6 @@ fn a_drive_unmounted_from_another_process_commits_first_and_reads_back_after_a_r
     let handle = world.mount(&sandbox, Arc::clone(&events));
     std::fs::write(sandbox.mountpoint().join("a.txt"), b"hello").unwrap();
 
-    // What `slashfs status` and `slashfs unmount` do, from the mount table and the socket.
     let mounted = mount::find_mounted(&sandbox.env, &sandbox.mountpoint())
         .unwrap()
         .expect("the Drive is in the mount table");
@@ -143,7 +127,6 @@ fn a_drive_the_user_unmounts_with_the_system_tools_commits_what_was_saved() {
     assert!(world.head().is_some());
 }
 
-/// `umount` as root, `fusermount3 -u` otherwise, as a user unmounting by hand would.
 fn slashfs_fuse_unmount(mountpoint: &std::path::Path) {
     // SAFETY: geteuid cannot fail and touches no memory.
     let tool = if unsafe { libc::geteuid() } == 0 {

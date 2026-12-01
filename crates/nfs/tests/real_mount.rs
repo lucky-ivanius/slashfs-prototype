@@ -1,17 +1,3 @@
-//! Tests through a real loopback NFS mount (issue #10): the macOS NFS client, Finder's
-//! metadata files and `git` against a Drive kept in the in-RAM fake 0G, with no Coordinator.
-//!
-//! They are ignored by default. Mounting can set off macOS's network-volume prompt
-//! (ADR-0001), and `git clone` needs `git` on the `PATH`. Run them by hand, one at a time:
-//!
-//! ```sh
-//! cargo test -p slashfs-nfs --test real_mount -- --ignored --test-threads=1
-//! ```
-//!
-//! A remount here is what `slashfs unmount` and `slashfs mount` do: unmount, wait until
-//! everything is Committed, then serve a fresh view from the new Head with nothing kept
-//! in RAM.
-
 #![cfg(target_os = "macos")]
 
 use std::fs;
@@ -27,7 +13,6 @@ use slashfs_core::{CommitConfig, CommitRecord, Committer, Drive, Error, Head, He
 use slashfs_nfs::DriveFs;
 use slashfs_nfs::mount;
 
-/// The Drive's Head as its Durable Object keeps it: moved only by compare-and-swap.
 #[derive(Default)]
 struct Heads(Mutex<Option<Head>>);
 
@@ -63,7 +48,6 @@ impl HeadStore for Heads {
     }
 }
 
-/// A Drive that outlives its mounts.
 struct Backend {
     store: Arc<FakeStorage>,
     heads: Arc<Heads>,
@@ -80,7 +64,6 @@ impl Backend {
     }
 }
 
-/// One mount of the Drive: its view, its Committer, the NFS server and the mountpoint.
 struct Mount {
     view: Arc<DriveView<FakeStorage>>,
     committer: Option<Committer<FakeStorage>>,
@@ -89,7 +72,6 @@ struct Mount {
     mounted: bool,
 }
 
-/// Commits after half a second of quiet, so the tests do not wait SPEC's 2 s.
 fn quick() -> CommitConfig {
     CommitConfig {
         idle: Duration::from_millis(500),
@@ -99,7 +81,6 @@ fn quick() -> CommitConfig {
 }
 
 impl Mount {
-    /// Serves the Drive as of its Head and mounts it at `dir`.
     fn new(backend: &Backend, dir: &Path) -> Self {
         let view = Arc::new(DriveView::new(
             Arc::clone(&backend.store),
@@ -146,9 +127,7 @@ impl Mount {
         self.dir.join(rel)
     }
 
-    /// Waits until everything saved so far is Committed, and returns the last Commit.
     fn settle(&self) -> Option<CommitRecord> {
-        // Let the client push what it still holds, then let the Committer catch up.
         sync();
         assert!(
             self.view.wait_until_committed(Duration::from_secs(60)),
@@ -158,7 +137,6 @@ impl Mount {
         self.view.status().last_commit
     }
 
-    /// Unmounts, Commits everything Pending, and mounts the Drive again from its Head.
     fn remount(mut self, backend: &Backend) -> Self {
         self.unmount();
         let dir = self.dir.clone();
@@ -204,7 +182,6 @@ impl Drop for Mount {
     }
 }
 
-/// Flushes every file system's unwritten data, the Drive's included.
 fn sync() {
     let status = Command::new("/bin/sync").status().expect("run sync");
     assert!(status.success());
@@ -234,7 +211,6 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// This repository, which the `git clone` test copies.
 fn this_repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -266,8 +242,6 @@ fn a_git_clone_into_the_drive_has_a_clean_status_after_a_remount() {
     run(&repo, "git", &["fsck", "--no-progress"]);
 }
 
-/// A Finder tag ("Red"), as Finder stores it: a binary property list of tag names in the
-/// `com.apple.metadata:_kMDItemUserTags` extended attribute.
 const RED_TAG: &str = "62706c6973743030a101555265640a36080a00000000000001010000000000000002\
                        00000000000000000000000000000010";
 const TAGS_XATTR: &str = "com.apple.metadata:_kMDItemUserTags";
@@ -291,7 +265,6 @@ fn a_finder_tag_set_on_a_file_is_still_there_after_a_remount() {
     let tag: String = tag.chars().filter(char::is_ascii_hexdigit).collect();
     assert_eq!(tag.to_lowercase(), RED_TAG);
     assert_eq!(fs::read(m.path("tagged.txt")).unwrap(), b"tag me");
-    // The AppleDouble file that holds the tag is stored, but not listed.
     assert!(m.path("._tagged.txt").exists());
     assert_eq!(names(dir.path()), ["tagged.txt"]);
 }
@@ -308,7 +281,6 @@ fn deleting_truncating_and_removing_tagged_folders_through_the_mount_survive_a_r
     fs::create_dir_all(m.path("tree/branch")).unwrap();
     fs::write(m.path("tree/branch/leaf.txt"), b"leaf").unwrap();
     fs::create_dir(m.path("empty")).unwrap();
-    // Tagged, so the folder being removed holds AppleDouble files a listing leaves out.
     for tagged in ["tree/branch/leaf.txt", "tree/branch", "gone.txt"] {
         run(dir.path(), "xattr", &["-wx", TAGS_XATTR, RED_TAG, tagged]);
     }
@@ -355,7 +327,6 @@ fn moving_a_folder_of_many_files_through_the_mount_is_one_commit_with_no_file_co
     let last = m.settle().unwrap();
     assert_eq!(backend.store.commits().len(), commits + 1);
     assert_eq!(last.new_chunks, 0, "{last:?}");
-    // The root and `archive`: the moved folder and its files stay where they are.
     assert_eq!(last.nodes, 2, "{last:?}");
     let m = m.remount(&backend);
     assert_eq!(names(dir.path()), ["archive"]);
@@ -375,7 +346,6 @@ fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_beh
     fs::write(m.path("notes.md"), b"first draft").unwrap();
     let m = m.remount(&backend);
 
-    // An app that still has the original open while it saves, as editors do.
     let mut original = fs::File::open(m.path("notes.md")).unwrap();
     fs::write(m.path(".notes.md.swp"), b"final version").unwrap();
     fs::rename(m.path(".notes.md.swp"), m.path("notes.md")).unwrap();
@@ -390,8 +360,6 @@ fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_beh
     drop(original);
 
     let m = m.remount(&backend);
-    // Nothing is left over from the save, such as the client's `.nfs` file for the
-    // original it had open.
     assert_eq!(names(dir.path()), ["notes.md"]);
     assert_eq!(fs::read(m.path("notes.md")).unwrap(), b"final version");
 }

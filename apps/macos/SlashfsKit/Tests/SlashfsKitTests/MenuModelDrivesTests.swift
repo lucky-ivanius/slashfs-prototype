@@ -10,7 +10,6 @@ struct MenuModelDrivesTests {
 
     static let work = DriveInfo(id: "work", name: "Work")
     static let photos = DriveInfo(id: "photos", name: "Photos")
-    /// 10:41 in the time zone the tests format in.
     static let tenFortyOne = ISO8601DateFormatter().date(from: "2026-11-02T10:41:00Z")!
 
     init() {
@@ -30,15 +29,12 @@ struct MenuModelDrivesTests {
         return model
     }
 
-    /// The submenu of the Drive called `name`, as the menu shows it.
     func submenu(_ name: String, in model: MenuModel) -> (subtitle: String, [MenuEntry])? {
         for case .submenu(name, let subtitle, let entries) in model.menu {
             return (subtitle, entries)
         }
         return nil
     }
-
-    // MARK: The list
 
     @Test func aSignedInMacListsEveryDriveByNameWithItsStateAndTheAccount() async throws {
         let model = await started()
@@ -93,8 +89,6 @@ struct MenuModelDrivesTests {
             model.menu.contains(.label("slashfs couldn't list your Drives"))
                 && model.menu.contains(.label("the Coordinator is down")))
     }
-
-    // MARK: Toggles
 
     @Test func togglingADriveOnMountsItAndRemembersIt() async throws {
         let model = await started()
@@ -194,8 +188,6 @@ struct MenuModelDrivesTests {
         #expect(submenu("Work", in: model)?.1.last == .toggle("Mounted", isOn: true, nil))
     }
 
-    // MARK: Finder
-
     @Test func openInFinderOpensTheMountedDrive() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
         client.report("work", .mounted)
@@ -205,8 +197,6 @@ struct MenuModelDrivesTests {
 
         #expect(opened.urls == [URL(filePath: "/Users/ada/slashfs/work", directoryHint: .isDirectory)])
     }
-
-    // MARK: Upload status
 
     @Test func whileAnythingIsNotYetUploadedTheTopLineSaysUploadingAndTheIconHasABadge()
         async throws
@@ -244,12 +234,9 @@ struct MenuModelDrivesTests {
         try await waitUntil { model.menu.first == .label("Uploading 3 MB…") }
     }
 
-    // MARK: Two Macs
-
     @Test func aDriveAnotherMacAlsoWritesToJustShowsAsMounted() async throws {
         let model = await started(toggles: MemoryToggles(["work"]))
 
-        // Another Mac writing to Work changes nothing on this Mac's mount.
         client.report("work", .mounted, lastCommitAt: Self.tenFortyOne)
         try await waitUntil { submenu("Work", in: model)?.subtitle == "Last uploaded 10:41" }
 
@@ -263,8 +250,6 @@ struct MenuModelDrivesTests {
             #expect(!words.contains(banned), "the menu says \(banned):\n\(words)")
         }
     }
-
-    // MARK: Quit and Sign Out
 
     @Test func quitUnmountsEveryDriveAndKeepsTheToggles() async throws {
         let toggles = MemoryToggles(["work"])
@@ -337,8 +322,6 @@ struct MenuModelDrivesTests {
         #expect(client.mounts == ["work"])
     }
 
-    // MARK: Wording
-
     nonisolated static let everyState: [MountState] = [
         .mounting, .mounted, .unmounting, .unmounted, .failed(detail: "the mount failed"),
     ]
@@ -364,7 +347,6 @@ struct MenuModelDrivesTests {
 }
 
 extension MenuEntry {
-    /// Every word this entry shows, its submenu's included.
     var words: [String] {
         switch self {
         case .label(let text), .button(let text, _), .toggle(let text, _, _): [text]

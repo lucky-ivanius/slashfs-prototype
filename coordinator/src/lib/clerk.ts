@@ -1,61 +1,31 @@
-/**
- * Clerk's Backend API, for what Clerk keeps that the Coordinator needs.
- *
- * Shared Workspaces are Clerk Organizations, whose `org:admin` members are their Admins
- * (SPEC §4.2, ADR-0016). {@link memberships} reads which an account belongs to and
- * {@link createOrganization} makes one. Members join through Clerk's own invitation workflow
- * (ADR-0022): {@link inviteToOrganization} sends an invitation, which Clerk emails,
- * {@link pendingInvitations} reads those waiting for an account, each with the link Clerk
- * accepts it at, and {@link revokeInvitation} ends one. The Coordinator never makes a Member
- * itself.
- *
- * Agents sign in with Clerk API keys (ADR-0018). Each Agent's key names the Workspace as its
- * subject: the Clerk user for a personal Workspace, the Organization for a shared one. Its
- * claims name the Agent and its Workspace ({@link AgentClaim}). Clerk lets users make their
- * own API keys through its Frontend API, so a key without the claim is not an Agent's, and
- * the Coordinator also checks that the key is the one it made for the Agent the claim names.
- */
-
 import { createClerkClient } from "@clerk/backend";
 import { isClerkAPIResponseError } from "@clerk/backend/errors";
 
 import type { ClerkMemberships } from "../durable-objects/membership-cache.ts";
 import { CoordinatorError, errorMessage } from "./errors.ts";
 
-/** The claims the Coordinator puts on every Agent's API key. Clerk keeps the keys as given. */
 export type AgentClaim = { workspaceId: string; agentId: string };
 
 const AGENT_CLAIM = "slashfs_agent_id";
 const WORKSPACE_CLAIM = "slashfs_workspace_id";
 
-/** The role of an Organization's Admins: Clerk's default admin role. */
 const ADMIN_ROLE = "org:admin";
 
-/** The role an invited Member gets: Clerk's default member role. */
 const MEMBER_ROLE = "org:member";
 
-/** An Agent's API key, as Clerk verified it. */
 export type VerifiedKey = {
-  /** Clerk's ID for the key. */
   id: string;
-  /** The user or Organization the key belongs to. */
   subject: string;
-  /** The Agent the key was made for, or null if it carries no Agent claim. */
   claim: AgentClaim | null;
 };
 
-/** A new API key: its ID, and its secret, which Clerk shows only now. */
 export type NewKey = { id: string; secret: string };
 
 function clerk(env: CloudflareBindings) {
   return createClerkClient({ secretKey: env.CLERK_SECRET_KEY });
 }
 
-/**
- * Makes the API key an Agent signs in with. It never expires (ADR-0018).
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
+/** Makes an Agent's API key, which never expires. Its secret is returned only here */
 export async function createAgentKey(
   env: CloudflareBindings,
   options: { claim: AgentClaim; name: string; createdBy: string },
@@ -78,12 +48,7 @@ export async function createAgentKey(
   }
 }
 
-/**
- * Revokes an Agent's API key, which Clerk applies at once. A key Clerk no longer has counts
- * as revoked.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
+/** A key Clerk no longer has counts as revoked */
 export async function revokeAgentKey(env: CloudflareBindings, apiKeyId: string): Promise<void> {
   try {
     await clerk(env).apiKeys.revoke({ apiKeyId, revocationReason: "the Agent was removed" });
@@ -96,10 +61,8 @@ export async function revokeAgentKey(env: CloudflareBindings, apiKeyId: string):
 }
 
 /**
- * Asks Clerk whether `secret` is a valid API key. Returns null for one Clerk refuses:
- * unknown, revoked or expired.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk can't be reached or fails.
+ * Returns null for a key Clerk refuses: unknown, revoked or expired. `claim` is null for a key not
+ * made for an Agent, such as a user's own
  */
 export async function verifyKey(
   env: CloudflareBindings,
@@ -116,18 +79,8 @@ export async function verifyKey(
   }
 }
 
-/**
- * The most Organizations one account's memberships are read for. Clerk's free plan keeps 100
- * Organizations in all.
- */
 const MAX_ORGANIZATIONS = 100;
 
-/**
- * What Clerk says about `userId`: the Organizations they belong to, with their role in each,
- * whether they may create Organizations, and their name.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
 export async function memberships(
   env: CloudflareBindings,
   userId: string,
@@ -152,11 +105,6 @@ export async function memberships(
   }
 }
 
-/**
- * Makes an Organization called `name`, whose first Admin is `createdBy`, and returns its ID.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
 export async function createOrganization(
   env: CloudflareBindings,
   options: { name: string; createdBy: string },
@@ -169,43 +117,23 @@ export async function createOrganization(
   }
 }
 
-/** What the Coordinator keeps on each invitation it sends, which only its Backend API reads. */
 const INVITED_BY = "slashfs_invited_by";
 const INVITED_BY_NAME = "slashfs_invited_by_name";
 
-/** Clerk's refusals of an invitation that change nothing for the person invited. */
 const NOTHING_TO_SEND = new Set(["already_a_member_in_organization", "duplicate_record"]);
 
-/** The most pending invitations one account's are read for. */
 const MAX_INVITATIONS = 100;
 
-/** An Organization invitation waiting for an account. */
 export type PendingInvitation = {
-  /** Clerk's ID for it. */
   id: string;
-  /** The Organization's ID, which is the Workspace's. */
   workspaceId: string;
-  /** The Organization's name. */
   name: string;
-  /**
-   * The Admin who sent it through the Coordinator, with what to call them, or null for one
-   * sent from Clerk's dashboard.
-   */
   invitedBy: { userId: string; name: string | null } | null;
-  /** When it was sent, in milliseconds since the Unix epoch. */
   invitedAt: number;
-  /** The link Clerk's hosted pages accept it at, as in Clerk's email, if Clerk gives one. */
   acceptUrl: string | null;
 };
 
-/**
- * Invites `email` to the Organization `organizationId` as a Member, for its Admin
- * `invitedBy`. Clerk emails the invitation. An address invited already, or that is a Member
- * already, changes nothing, and answers the same.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
- *   reached.
- */
+/** Clerk emails the invitation. An address already invited, or already a Member, changes nothing */
 export async function inviteToOrganization(
   env: CloudflareBindings,
   options: {
@@ -231,12 +159,6 @@ export async function inviteToOrganization(
   }
 }
 
-/**
- * The Organization invitations waiting for `userId`, which Clerk matches to their email
- * addresses, newest first.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses or can't be reached.
- */
 export async function pendingInvitations(
   env: CloudflareBindings,
   userId: string,
@@ -268,13 +190,7 @@ export async function pendingInvitations(
   }
 }
 
-/**
- * Ends the invitation `invitationId` to `organizationId`, for `requestingUserId`. One that is
- * gone or no longer pending counts as ended.
- *
- * @throws {CoordinatorError} 502 `clerk_failed` if Clerk refuses otherwise or can't be
- *   reached.
- */
+/** An invitation that is gone or no longer pending counts as ended */
 export async function revokeInvitation(
   env: CloudflareBindings,
   options: { organizationId: string; invitationId: string; requestingUserId: string },

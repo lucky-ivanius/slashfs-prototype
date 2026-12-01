@@ -1,54 +1,21 @@
-/**
- * The body of `POST /v1/commits` (SPEC §4.2): the Drive ID and, for each Pack, its `length`
- * and the `nodes` of its 0G Merkle tree. The client computes `nodes` because the Coordinator
- * never sees Pack bytes.
- *
- * ```json
- * {
- *   "driveId": "0x<32 bytes>",
- *   "packs": [{ "length": 1048576, "nodes": [{ "root": "0x<32 bytes>", "height": 12 }] }]
- * }
- * ```
- */
-
 import type { Hex } from "viem";
 
 import { parseDriveId } from "./drive-request.ts";
 import { badRequest, isBytes32, isObject } from "./validate.ts";
 
-/** Bytes per 0G sector, the unit the Flow contract charges for (SPEC §7). */
 export const SECTOR_BYTES = 256n;
 
-/**
- * The most Packs one Commit may carry. `batchSubmit` costs about 95k gas per extra file
- * against a 36M block gas limit (SPEC §7), so this leaves room to spare.
- */
 export const MAX_PACKS_PER_COMMIT = 256;
 
-/**
- * The tallest subtree a node may claim. 2^40 sectors is 256 TiB, far past any real Pack,
- * so this only keeps the arithmetic and the calldata sane.
- */
 const MAX_NODE_HEIGHT = 40;
 
-/** One subtree root of a Pack's 0G Merkle tree, covering 2^height sectors. */
 export type SubmissionNode = { root: Hex; height: number };
 
-/** What the client says about one Pack. */
 export type PackSubmission = { length: bigint; nodes: SubmissionNode[] };
 
-/** A validated Commit request. */
 export type CommitRequest = { driveId: Hex; packs: PackSubmission[] };
 
-/**
- * Validates a request body.
- *
- * It checks shape and bounds only. Whether `length` agrees with `nodes` is the Flow
- * contract's call, and the count of uploaded bytes never relies on `length` (see
- * {@link chargedBytes}).
- *
- * @throws {CoordinatorError} 400 naming the first problem found.
- */
+/** Checks shape and bounds only. Whether `length` matches `nodes` is the Flow contract's call */
 export function parseCommitRequest(body: unknown): CommitRequest {
   if (!isObject(body)) {
     throw badRequest("the body must be a JSON object");
@@ -91,7 +58,6 @@ function parsePack(pack: unknown, i: number): PackSubmission {
     }
     return { root: node.root.toLowerCase() as Hex, height: height as number };
   });
-  // 0G splits a file into subtrees of strictly falling size (SPEC §7).
   for (let j = 1; j < parsed.length; j++) {
     if (parsed[j]!.height >= parsed[j - 1]!.height) {
       throw badRequest(`packs[${i}].nodes must have strictly decreasing heights`);
@@ -100,15 +66,13 @@ function parsePack(pack: unknown, i: number): PackSubmission {
   return { length: BigInt(length as number), nodes: parsed };
 }
 
-/** The sectors the Flow contract charges for one Pack: 2^height per node. */
 export function packSectors(pack: PackSubmission): bigint {
   return pack.nodes.reduce((sum, node) => sum + (1n << BigInt(node.height)), 0n);
 }
 
 /**
- * The bytes a Commit adds to the uploader's count of uploaded bytes. It comes from the
- * sectors in `nodes`, which is what the Flow contract charges for, never from the client's
- * `length`.
+ * Counts from the sectors in `nodes`, which the Flow contract charges for, never from the
+ * client's `length`
  */
 export function chargedBytes(request: CommitRequest): bigint {
   return request.packs.reduce((sum, pack) => sum + packSectors(pack) * SECTOR_BYTES, 0n);

@@ -1,8 +1,3 @@
-//! Mounting and unmounting Drives through `slashfs-client`'s public API, against the fake
-//! mount adapter, the in-memory Coordinator and an in-RAM 0G. Nothing here mounts for real:
-//! that would set off macOS's network-volume prompt (ADR-0001). `slashfs-nfs`'s real-mount
-//! tests cover the NFS server.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,8 +18,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 use slashfs_core::{CommitConfig, Storage};
 
-/// Mount timings fast enough for tests. Commits wait a minute for changes to go idle, so
-/// what is saved stays Pending until the Drive is unmounted.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -46,7 +39,6 @@ fn quick() -> Timings {
     }
 }
 
-/// [`quick`], with Commits that start 20 ms after the last change.
 fn eager() -> Timings {
     Timings {
         commit: CommitConfig {
@@ -57,7 +49,6 @@ fn eager() -> Timings {
     }
 }
 
-/// The fake 0G, which can be cut off.
 #[derive(Default)]
 struct Net {
     store: FakeStorage,
@@ -87,7 +78,6 @@ impl Storage for Net {
     }
 }
 
-/// One Mac: its mount table, its status sockets and a folder to mount in.
 struct Mac {
     env: Arc<MountEnv<Arc<FakeMounts>>>,
     mounts: Arc<FakeMounts>,
@@ -127,7 +117,6 @@ impl Mac {
     }
 }
 
-/// One account with one Drive, on one Coordinator and one 0G.
 struct World {
     net: Arc<Net>,
     directory: Arc<FakeDirectory>,
@@ -156,12 +145,10 @@ impl World {
         self.directory.drives()[0].head
     }
 
-    /// Mounts the Drive on `mac`, keeping what the mount reports.
     fn mount(&self, mac: &Mac, options: MountOptions) -> (MountHandle, Events) {
         self.mount_drive(mac, self.drive.clone(), options)
     }
 
-    /// Mounts `drive`, as opened from the Coordinator, on `mac`.
     fn mount_drive(
         &self,
         mac: &Mac,
@@ -185,7 +172,6 @@ impl World {
     }
 }
 
-/// What a mount reported, in order.
 #[derive(Clone, Default)]
 struct Events(Arc<Mutex<Vec<MountEvent>>>);
 
@@ -195,7 +181,6 @@ impl Events {
     }
 }
 
-/// Waits up to 5 s for `done`.
 fn eventually(what: &str, done: impl Fn() -> bool) {
     let give_up = Instant::now() + Duration::from_secs(5);
     while !done() {
@@ -245,7 +230,6 @@ fn a_new_accounts_first_drive_reads_its_files_back_after_a_remount() {
     handle.control().unmount(false).unwrap();
     handle.wait().unwrap();
 
-    // Opened afresh, through the personal Workspace Key the Coordinator keeps wrapped.
     let reopened = drives::open(world.directory.as_ref(), &world.keys, "Drive").unwrap();
     let (handle, _) = world.mount_drive(&mac, reopened, mac.options());
     serving(&handle);
@@ -258,7 +242,6 @@ fn a_new_accounts_first_drive_reads_its_files_back_after_a_remount() {
     handle.wait().unwrap();
 }
 
-/// Unmounts `handle` and waits until what it saved is Committed.
 fn unmount(handle: MountHandle) {
     handle.control().unmount(false).unwrap();
     handle.wait().unwrap();
@@ -342,7 +325,6 @@ fn when_two_macs_save_one_file_the_later_commit_is_the_one_in_the_head() {
 fn a_mount_starts_from_the_head_the_drive_has_now_not_the_one_it_was_listed_with() {
     let world = World::new();
     let (first, second) = (Mac::new(), Mac::new());
-    // Listed before the first Mac Committed anything, so it carries no Head.
     let listed = world.drive.clone();
     let (a, _) = world.mount(&first, first.options());
     serving(&a);
@@ -362,7 +344,6 @@ fn a_mount_starts_from_the_head_the_drive_has_now_not_the_one_it_was_listed_with
     unmount(b);
 }
 
-/// The content of `name` on the Drive mounted on `mac`, if it has such a file.
 fn read(mac: &Mac, name: &str) -> Option<Vec<u8>> {
     mac.mounts.read(&mac.mountpoint(), name).ok()
 }
@@ -459,8 +440,6 @@ fn a_mount_that_lost_live_sync_shows_the_latest_head_once_it_reconnects() {
     unmount(b);
 }
 
-/// Saves `hello` into the Drive mounted on `mac` while 0G can't be reached, then unmounts
-/// it, so the mount quits with 5 bytes it can't Commit.
 fn quit_with_hello_stuck(world: &World, mac: &Mac, handle: &MountHandle) {
     serving(handle);
     world.net.go_down();
@@ -513,8 +492,6 @@ fn a_quit_that_runs_out_of_time_keeps_the_lost_pending_record_for_the_next_start
         },
     );
     quit_with_hello_stuck(&world, &mac, &handle);
-    // The deadline comes once a Commit has failed, as a logout can, so the loss says why
-    // however slowly the mount got to quitting.
     eventually("a Commit has failed", || {
         handle.status().last_error.is_some()
     });
@@ -528,7 +505,6 @@ fn a_quit_that_runs_out_of_time_keeps_the_lost_pending_record_for_the_next_start
         matches!(&lost.reason, LossReason::OutOfTime(Some(why)) if why.contains("the network is down")),
         "{lost}"
     );
-    // The next start tells the user, once.
     assert_eq!(
         take_lost_pending(records.as_ref(), &world.id()).unwrap(),
         Some(5)
@@ -565,8 +541,6 @@ fn a_quit_that_commits_in_time_leaves_nothing_to_report() {
     assert!(records.names().is_empty());
 }
 
-/// Leaves the Drive on `mac` as a Client killed while serving it does: mounted with no
-/// server.
 fn crash(world: &World, mac: &Mac) {
     std::fs::create_dir_all(mac.mountpoint()).unwrap();
     mac.mounts
@@ -735,8 +709,6 @@ fn a_missing_mountpoint_is_created() {
 
 #[test]
 fn a_mountpoint_holding_only_a_finder_ds_store_counts_as_empty() {
-    // Finder leaves one in ~/slashfs/<name> if it shows the folder while nothing is
-    // mounted; that must not block the next mount.
     let mac = Mac::new();
     std::fs::create_dir_all(mac.mountpoint()).unwrap();
     std::fs::write(mac.mountpoint().join(".DS_Store"), b"finder").unwrap();

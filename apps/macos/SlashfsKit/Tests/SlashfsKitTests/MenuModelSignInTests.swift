@@ -43,7 +43,6 @@ struct MenuModelSignInTests {
 }
 
 extension MenuModelSignInTests {
-    /// Starts a sign-in on a signed-out model, and waits until it waits for the browser.
     func signingIn(_ model: MenuModel) async throws -> Task<Void, Never> {
         await model.start()
         let signingIn = Task { await model.startSignIn() }
@@ -188,7 +187,6 @@ extension MenuModelSignInTests {
     }
 }
 
-/// The pages the model asked the browser to open.
 @MainActor
 final class OpenedPages {
     private(set) var urls: [URL] = []

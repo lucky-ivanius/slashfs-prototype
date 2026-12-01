@@ -1,12 +1,7 @@
-//! End-to-end tests for the first path through the engine: seed a folder, read it back
-//! (issue #5). Everything runs against the in-RAM fake 0G, so these need no network.
-
 use slashfs_core::manifest::{FileNode, FolderNode, Location};
 use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
 use slashfs_core::{Drive, Error, Head, SourceDir, cat, read, seed};
 
-/// A deterministic pseudo-random byte stream, so files are incompressible and FastCDC
-/// finds several cut points, without pulling in a rng crate for the test.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed | 1;
     let mut out = Vec::with_capacity(len);
@@ -19,11 +14,10 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// A folder with a mix of small and large files, nested one level deep.
 fn mixed_dir() -> (SourceDir, Vec<(String, Vec<u8>)>) {
     let tiny = bytes(1, 10);
     let small = bytes(2, 4_000);
-    let big = bytes(3, 9 * 1024 * 1024); // spans several Chunks
+    let big = bytes(3, 9 * 1024 * 1024);
     let nested = bytes(4, 2 * 1024 * 1024);
     let empty: Vec<u8> = Vec::new();
 
@@ -72,21 +66,15 @@ fn re_seeding_the_same_folder_uploads_no_new_chunks() {
     let head1 = seed(&store, &drive, &dir, None).expect("first seed");
     let packs_after_first = store.pack_count();
 
-    // Seed the identical folder again into the same Drive.
     let head2 = seed(&store, &drive, &dir, Some(head1)).expect("second seed");
     let packs_after_second = store.pack_count();
 
-    // The second Commit still writes its Manifest Packs (the tree is rebuilt), but it
-    // must not add Packs full of re-uploaded Chunks. With the default 64 MiB cap the
-    // whole folder's Chunks share one Pack, so a dedup-free re-seed adds exactly one
-    // more (Manifest-only) Pack.
     assert_eq!(
         packs_after_second - packs_after_first,
         1,
         "re-seed should add only the new Manifest Pack, not re-upload Chunks"
     );
 
-    // And the re-seeded Drive still reads back correctly.
     let (_, expected) = mixed_dir();
     for (path, want) in &expected {
         assert_eq!(&cat(&store, &drive, head2, path).expect("cat"), want);
@@ -124,7 +112,6 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
 
     let head = seed(&store, &drive, &dir, None).expect("seed");
 
-    // Read 4 KiB from the middle of the file.
     let offset = (6 * 1024 * 1024) as u64;
     let length = 4096u64;
 
@@ -132,8 +119,6 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
     let got = read(&store, &drive, head, "big.bin", offset, length).expect("ranged read");
     assert_eq!(got, &big[offset as usize..(offset + length) as usize]);
 
-    // The file has many Chunks; the read should have touched only the few segments that
-    // cover the requested range, not the whole Pack.
     let (file, _) = file_node(&store, &drive, head, "big.bin");
     let covering = file.chunks_for_range(offset, length).expect("hits").len();
     let fetched = store.fetched_segments().len();
@@ -142,7 +127,7 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
         "a 4 KiB read should cover at most two Chunks, covered {covering}"
     );
     assert!(
-        fetched <= 2 * 16, // at most a couple of Chunks' worth of 256 KiB segments
+        fetched <= 2 * 16,
         "a small ranged read fetched too many segments: {fetched}"
     );
     assert!(fetched >= 1, "a read must fetch at least one segment");
@@ -150,7 +135,6 @@ fn reading_a_range_in_a_large_file_fetches_only_covering_chunks() {
 
 #[test]
 fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
-    // A storage layer that flips one byte of whatever it serves, to model corruption.
     struct Corrupting {
         inner: FakeStorage,
     }
@@ -170,7 +154,7 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
         ) -> slashfs_core::Result<Vec<u8>> {
             let mut data = self.inner.read_range(tx_seq, offset, length)?;
             if let Some(b) = data.last_mut() {
-                *b ^= 0x01; // flip one byte
+                *b ^= 0x01;
             }
             Ok(data)
         }
@@ -182,7 +166,6 @@ fn a_tampered_chunk_fails_to_decrypt_with_a_clear_error() {
     let mut dir = SourceDir::new();
     dir.insert_file("secret.bin", bytes(9, 2 * 1024 * 1024));
 
-    // Seeding reads nothing back, so it succeeds; the corruption bites on read.
     let drive = Drive::generate();
     let head = seed(&store, &drive, &dir, None).expect("seed");
     let err = cat(&store, &drive, head, "secret.bin").expect_err("corrupted read must fail");
@@ -200,7 +183,6 @@ fn reading_a_missing_path_is_a_clear_error() {
         cat(&store, &drive, head, "nope.txt"),
         Err(Error::NotFound(_))
     ));
-    // A folder is not a file.
     assert!(matches!(
         cat(&store, &drive, head, "sub"),
         Err(Error::WrongKind { .. })
@@ -210,7 +192,6 @@ fn reading_a_missing_path_is_a_clear_error() {
 #[test]
 fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
     let store = FakeStorage::new();
-    // 150 MiB of incompressible data forces more than two 64 MiB Packs.
     let mut dir = SourceDir::new();
     dir.insert_file("huge.bin", bytes(11, 150 * 1024 * 1024));
 
@@ -223,15 +204,10 @@ fn a_commit_larger_than_the_pack_cap_spans_several_packs() {
         store.pack_count()
     );
 
-    // The file still reads back whole and correct across Pack boundaries.
     let got = cat(&store, &drive, head, "huge.bin").expect("cat");
     assert_eq!(got, bytes(11, 150 * 1024 * 1024));
 }
 
-// --- helpers ---------------------------------------------------------------
-
-/// Reads back the file node for `path` by walking the Manifest, for white-box checks.
-/// Returns the node and the Pack it was read from, which its references count from.
 fn file_node(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> (FileNode, TxSeq) {
     let cipher = drive.keys.cipher();
     let fetch = |at: Location| {
@@ -246,7 +222,6 @@ fn file_node(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> (Fi
     (FileNode::decode(&fetch(at)).expect("decode"), at.tx_seq)
 }
 
-/// The absolute location of the first Chunk of the file at `path`.
 fn first_chunk_location(store: &impl Storage, drive: &Drive, head: Head, path: &str) -> Location {
     let (file, holder) = file_node(store, drive, head, path);
     file.chunks

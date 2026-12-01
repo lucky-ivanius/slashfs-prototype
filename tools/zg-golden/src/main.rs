@@ -1,10 +1,3 @@
-//! Prints golden vectors for `slashfs-zg`'s 0G Merkle tree, computed by the pinned 0G Rust
-//! SDK, as JSON on stdout (ADR-0007). See README.md.
-//!
-//! For each sample size it records the file's Merkle root, the Flow submission `nodes`, and
-//! the proof of every segment. Before printing, it checks each data segment's proof the way
-//! a storage node does, so a fixture can't record a proof that 0G would reject.
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -19,8 +12,7 @@ use zg_storage_client::core::in_mem::DataInMemory;
 
 const SEGMENT: usize = DEFAULT_SEGMENT_SIZE;
 
-/// The sample sizes, in bytes. Keep in step with ADR-0007's list, and add a case here
-/// rather than editing the fixtures by hand.
+/// The sample sizes, in bytes. Add a case here rather than editing the fixtures by hand
 const CASES: &[(&str, usize)] = &[
     ("one byte", 1),
     ("one sector", 256),
@@ -30,14 +22,11 @@ const CASES: &[(&str, usize)] = &[
     ("one segment and one byte", SEGMENT + 1),
     ("two segments", 2 * SEGMENT),
     ("three segments and 1000 bytes", 3 * SEGMENT + 1000),
-    // 16385 sectors pad to 18 segments, so the tree has a segment with no data in it.
     ("sixteen segments and one byte", 16 * SEGMENT + 1),
     ("twenty-five segments and 1000 bytes", 25 * SEGMENT + 1000),
 ];
 
-/// The sample bytes for a case: byte `i` is the low byte of SplitMix64 of `i`. Every
-/// sector differs, so a tree that mixes up sectors or segments gets a different root.
-/// `slashfs-zg`'s tests generate the same bytes.
+/// Byte `i` is the low byte of SplitMix64 of `i`. `slashfs-zg`'s tests generate the same bytes
 fn sample(len: usize) -> Vec<u8> {
     (0..len as u64)
         .map(|i| {
@@ -49,11 +38,8 @@ fn sample(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// How many sample bytes each case records, so `golden.rs` can tell a sample that drifted
-/// from a tree that did.
 const SAMPLE_HEAD: usize = 16;
 
-/// A 32-byte hash as `0x`-prefixed hex.
 fn hash_hex(hash: &[u8; 32]) -> String {
     format!("0x{}", hex::encode(hash))
 }
@@ -101,8 +87,6 @@ async fn case(name: &str, size: usize) -> Result<Value> {
     }))
 }
 
-/// Checks a segment's proof as a storage node does before it accepts the segment: the
-/// segment as uploaded (cut to its whole sectors), padded the way the Flow pads it.
 fn check_like_a_storage_node(
     data: &DataInMemory,
     root: H256,

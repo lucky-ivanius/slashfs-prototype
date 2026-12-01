@@ -1,8 +1,3 @@
-//! Live Sync in the engine (issue #80, SPEC §5.6): a mounted view hears each Head another
-//! writer moved the Drive to, and switches to it for every path it has nothing Pending for,
-//! with no remount. Each writer mounts the Drive through its own view and Committer, against
-//! one in-RAM fake 0G and a fake Coordinator that moves the Head by compare-and-swap.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +5,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::{DriveView, Heard, NodeId, ROOT, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Result};
 
-/// The Drive's Durable Object: its Head, moved by compare-and-swap.
 #[derive(Default)]
 struct Coordinator {
     head: Mutex<Option<Head>>,
@@ -45,14 +39,12 @@ impl HeadStore for Coordinator {
     }
 }
 
-/// A Drive, its 0G and its Coordinator.
 struct Fixture {
     store: Arc<FakeStorage>,
     coordinator: Arc<Coordinator>,
     drive: Drive,
 }
 
-/// One writer with the Drive mounted.
 struct Writer {
     view: Arc<DriveView<FakeStorage>>,
     committer: Committer<FakeStorage>,
@@ -67,8 +59,6 @@ impl Fixture {
         }
     }
 
-    /// Mounts the Drive as of the Head the Coordinator has now, as a mount does. Its
-    /// changes Commit `idle` after the last one.
     fn mount_with(&self, idle: Duration) -> Writer {
         let view = Arc::new(DriveView::new(
             Arc::clone(&self.store),
@@ -93,7 +83,6 @@ impl Fixture {
         self.mount_with(Duration::from_millis(20))
     }
 
-    /// A Drive that already holds `files`, Committed from one writer that has unmounted.
     fn with(files: &[(&str, &[u8])]) -> Self {
         let fixture = Self::new();
         let writer = fixture.mount();
@@ -113,19 +102,16 @@ impl Fixture {
         fixture
     }
 
-    /// The Head as Live Sync pushes it after a move.
     fn moved(&self) -> Heard {
         Heard::Moved(self.coordinator.head().expect("the Drive has a Head"))
     }
 
-    /// The Head as Live Sync tells it on connecting, or when asked.
     fn current(&self) -> Heard {
         Heard::Current(self.coordinator.head())
     }
 }
 
 impl Writer {
-    /// The node at slash-separated `path`.
     fn node(&self, path: &str) -> NodeId {
         path.split('/')
             .fold(ROOT, |dir, name| self.view.lookup(dir, name).unwrap())
@@ -138,7 +124,6 @@ impl Writer {
         }
     }
 
-    /// Saves `content` as the whole of file `path`, making it if needed.
     fn save(&self, path: &str, content: &[u8]) {
         let (dir, name) = self.parent_and_name(path);
         let id = self.view.create_file(dir, name, false).unwrap().id;
@@ -151,7 +136,6 @@ impl Writer {
         self.view.remove(dir, name).unwrap();
     }
 
-    /// The whole of file `path`, or `None` if there is no such file.
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         let mut dir = ROOT;
         let mut names = path.split('/').peekable();
@@ -165,7 +149,6 @@ impl Writer {
         None
     }
 
-    /// The names in folder `path` ("" for the top), in order.
     fn names(&self, path: &str) -> Vec<String> {
         let dir = if path.is_empty() {
             ROOT
@@ -183,7 +166,6 @@ impl Writer {
         names
     }
 
-    /// Waits until everything saved here is Committed.
     fn commit(&self) {
         assert!(
             self.view.wait_until_committed(Duration::from_secs(10)),
@@ -192,7 +174,6 @@ impl Writer {
         );
     }
 
-    /// Commits everything saved here, as an unmount does, and stops.
     fn unmount(self) {
         self.committer.drain();
         self.commit();
@@ -419,7 +400,6 @@ fn after_its_own_commit_a_mount_ignores_moves_until_it_hears_the_head_now() {
     b.save("b.txt", b"B");
     b.commit();
 
-    // a's move reaches b only after b's merged Commit landed on top of it.
     b.view.follow(stale).unwrap();
     assert_eq!(
         b.names(""),
@@ -447,7 +427,6 @@ fn an_answer_asked_for_before_the_mounts_latest_commit_is_not_taken_as_the_head_
     b.save("two.txt", b"2");
     b.commit();
 
-    // The answer to the ask made before the second Commit only arrives now.
     b.view.follow(first_answer).unwrap();
     assert_eq!(b.names(""), ["one.txt", "two.txt"]);
     assert!(b.view.take_head_request(), "b asks again");

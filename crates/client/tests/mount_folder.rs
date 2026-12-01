@@ -1,6 +1,3 @@
-//! Where each Drive mounts (ADR-0021): under its account, then its Workspace, then its Drive
-//! ID, so two Drives with one name, or two accounts on one Mac, never share a folder.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,7 +18,6 @@ fn a_personal_drive_and_a_shared_drive_with_one_name_mount_in_two_folders() {
     let keys = Arc::new(MemorySecrets::default()).master_keys();
     let personal = drives::init(&alice, &keys, "Docs").unwrap();
     let acme = workspaces::create(&alice, &keys, "Acme").unwrap();
-    // A Member's Drive of that name, as when another Member made it before adding Alice.
     let mut shared = drives::create(&alice, &keys, &acme.id, "Notes").unwrap();
     shared.name = "Docs".into();
 
@@ -70,7 +66,6 @@ fn an_id_that_isnt_one_folder_name_is_refused() {
     let keys = Arc::new(MemorySecrets::default()).master_keys();
     let drive = drives::init(&alice, &keys, "Docs").unwrap();
 
-    // A Coordinator could send any Workspace ID; none may climb out of ~/slashfs.
     for bad in ["..", "../etc", "org/x", "", "org x", "org\0"] {
         let planted = NamedDrive {
             workspace_id: bad.to_string(),

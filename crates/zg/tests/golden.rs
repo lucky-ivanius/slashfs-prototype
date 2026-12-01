@@ -1,15 +1,8 @@
-//! Golden vectors: `slashfs-zg`'s tree against the pinned 0G Rust SDK's.
-//!
-//! Storage nodes reject any segment whose proof doesn't match the root the Flow contract
-//! recorded, so our tree must match 0G's exactly (ADR-0007). `fixtures/merkle.json` is
-//! written by `tools/zg-golden`, which runs the SDK; see its README to regenerate it.
-
 use serde::Deserialize;
 use slashfs_zg::{Hash, MerkleTree};
 
 const FIXTURES: &str = include_str!("fixtures/merkle.json");
 
-/// How many sample bytes each fixture records, to tell a sample mismatch from a tree one.
 const SAMPLE_HEAD: usize = 16;
 
 #[derive(Deserialize)]
@@ -22,7 +15,6 @@ struct Case {
     name: String,
     size: usize,
     root: String,
-    /// The first bytes of the sample the generator hashed.
     sample_head: String,
     nodes: Vec<FixtureNode>,
     segments: usize,
@@ -48,7 +40,6 @@ fn cases() -> Vec<Case> {
         .cases
 }
 
-/// The bytes the generator hashed: byte `i` is the low byte of SplitMix64 of `i`.
 fn sample(len: usize) -> Vec<u8> {
     (0..len as u64)
         .map(|i| {
@@ -68,8 +59,6 @@ fn tree(case: &Case) -> MerkleTree {
     MerkleTree::new(&sample(case.size)).unwrap_or_else(|e| panic!("{}: {e}", case.name))
 }
 
-/// If this fails, `sample` here and in `tools/zg-golden` have drifted apart, and the other
-/// failures are about the sample, not the tree.
 #[test]
 fn every_fixture_hashed_the_same_sample_bytes() {
     for case in cases() {
@@ -122,8 +111,6 @@ fn every_segment_has_the_sdks_proof() {
 fn the_fixtures_cover_adr_0007s_sizes_with_a_proof_for_every_segment() {
     let cases = cases();
     let segment = slashfs_zg::SEGMENT_SIZE;
-    // 1 byte, 256 bytes, one segment, one segment and one byte, and multi-segment sizes
-    // that aren't powers of two.
     for size in [
         1,
         256,

@@ -15,14 +15,12 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user no other test has used, so each test starts with a fresh account. */
 async function newUser(): Promise<{ userId: string; authorization: string }> {
   users += 1;
   const userId = `user_account${users}`;
   return { userId, authorization: await bearer(userId) };
 }
 
-/** A random device ID made from `n`: 16 bytes of 0x-prefixed hex. */
 function deviceId(n: number): string {
   return `0x${n.toString(16).padStart(2, "0").repeat(16)}`;
 }

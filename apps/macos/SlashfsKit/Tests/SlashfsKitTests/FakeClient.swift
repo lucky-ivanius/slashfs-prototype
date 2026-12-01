@@ -4,16 +4,12 @@ import os
 import SlashfsKit
 
 extension DriveInfo {
-    /// A Drive of the personal Workspace of the account the fake signs in as, unless it
-    /// names another.
     init(id: String, name: String) {
         self.init(id: id, name: name, workspaceId: FakeClient.personal.id)
     }
 }
 
 extension DriveList {
-    /// A list on an account whose only Workspace is its personal one, which may make no
-    /// shared ones, as in the alpha.
     init(drives: [DriveInfo], unopened: UInt32) {
         self.init(
             drives: drives, unopened: unopened, workspaces: [FakeClient.personal],
@@ -21,20 +17,14 @@ extension DriveList {
     }
 }
 
-/// A Client with no Keychain and no browser. A test sets what each call returns, and holds
-/// a sign-in open until it says how the browser came back.
 final class FakeClient: SlashfsClient, Sendable {
     private struct State {
         var account: Result<Account?, ClientError> = .success(nil)
         var signInPage: Result<String, ClientError> = .success(FakeClient.signInPage)
         var signOut: Result<Void, ClientError> = .success(())
-        /// The `finishSignIn()` waiting for the browser.
         var waiting: CheckedContinuation<Account, any Error>?
-        /// Whether `beginSignIn()` waits for `letSignInBegin()`.
         var holdsBeginning = false
         var beginning: CheckedContinuation<Void, Never>?
-        /// Whether a begun sign-in is listening: from `beginSignIn()` until it finishes or
-        /// is cancelled.
         var isListening = false
         var cancels = 0
         var signOuts = 0
@@ -45,69 +35,47 @@ final class FakeClient: SlashfsClient, Sendable {
         var unmounts: [String] = []
         var unmountAlls = 0
         var discards = 0
-        /// Whether `discardPending()` gave up on what the Drives being unmounted had left.
         var discarded = false
-        /// Whether `unmountAll()` keeps waiting after `discardPending()`, as when the Client
-        /// is slow to finish unmounting.
         var holdsAfterDiscarding = false
         var listener: (any MountListener)?
-        /// Every mount the Client keeps, as the listener last heard.
         var reports: [String: MountReport] = [:]
-        /// The order of the calls that matter to Sign Out and Quit.
         var calls: [String] = []
-        /// Whether `unmountAll()` waits for `letUnmountingAllFinish()`.
         var holdsUnmountingAll = false
         var unmountingAll: CheckedContinuation<Void, Never>?
-        /// The Recovery Key of the Master Key this Mac keeps, if it keeps one.
         var keptKey: RecoveryKey?
-        /// The Recovery Key of the account's Master Key, once it has one.
         var accountKey: RecoveryKey?
-        /// Whether the Client reminds the user to copy their Recovery Key.
         var reminds = false
         var remindFailure: ClientError?
         var recoveryKeyFailure: ClientError?
         var recoverFailure: ClientError?
         var copiedCalls = 0
-        /// Every Drive on the account, whether or not this Mac opens it.
         var accountDrives: [DriveInfo] = []
         var createFailure: ClientError?
         var created: [String] = []
         var keyReads = 0
         var recoveries = 0
-        /// What each Drive's last run quit without uploading, by Drive ID, until taken.
         var lostPending: [String: UInt64] = [:]
-        /// The calls a start makes, in order: clearing dead mounts, reading the account,
-        /// taking what was lost and mounting.
         var startCalls: [String] = []
-        /// Each deadline `giveUpPendingAfter(within:)` set, in seconds.
         var deadlines: [TimeInterval] = []
-        /// The Admin's Agents, as the Coordinator keeps them.
         var agents: [AgentInfo] = []
         var agentsFailure: ClientError?
         var createAgentFailure: ClientError?
         var removeAgentFailure: ClientError?
-        /// Each Agent made, with the Drives it was made for.
         var madeAgents: [(name: String, drives: [AgentDriveChoice])] = []
         var removedAgents: [String] = []
         var agentLists = 0
-        /// The shared Workspaces this Mac opens.
         var shared: [WorkspaceInfo] = []
         var canCreateWorkspaces = false
         var createWorkspaceFailure: ClientError?
         var inviteFailure: ClientError?
         var createdWorkspaces: [String] = []
-        /// The Workspace each Drive was made in, `nil` for the personal one, in order.
         var createdIn: [String?] = []
         var invitedMembers: [(workspaceId: String, email: String)] = []
-        /// The invitations waiting for the account.
         var invitations: [InvitationInfo] = []
-        /// The shared Workspaces the account joined that this Mac can't open yet.
         var joining: [WorkspaceInfo] = []
         var declinedInvitations: [String] = []
-        /// How many times the Drives were listed.
         var driveLists = 0
 
-        /// The account's Drives as this Mac sees them now.
         func listed(_ drives: [DriveInfo], unopened: UInt32 = 0) -> DriveList {
             DriveList(
                 drives: drives, unopened: unopened, workspaces: [FakeClient.personal] + shared,
@@ -116,13 +84,10 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    /// The personal Workspace of the account the fake signs in as.
     static let personal = WorkspaceInfo(id: "user_test", name: nil, personal: true, admin: true)
 
-    /// When every Agent the fake makes was made.
     static let agentMadeAt = Date(timeIntervalSince1970: 1_780_000_000)
 
-    /// The Recovery Key the fake gives the account's Master Key when it makes one.
     static let key = RecoveryKey(
         words: """
             abandon ability able about above absent absorb abstract absurd abuse access accident \
@@ -130,7 +95,6 @@ final class FakeClient: SlashfsClient, Sendable {
             """.split(separator: " ").map(String.init),
         code: "000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFP-63ED")
 
-    /// Another account's Recovery Key.
     static let someoneElses = RecoveryKey(
         words: Array(repeating: "zoo", count: 23) + ["wrong"],
         code: "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ")
@@ -142,8 +106,6 @@ final class FakeClient: SlashfsClient, Sendable {
     init(account: Account? = nil) {
         state.withLock { $0.account = .success(account) }
     }
-
-    // MARK: What the test sets
 
     func failReadingTheAccount(with error: ClientError) {
         state.withLock { $0.account = .failure(error) }
@@ -157,7 +119,6 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.signOut = .failure(error) }
     }
 
-    /// Whether the Client says to remind the user to copy their Recovery Key.
     func reminds(_ reminds: Bool) {
         state.withLock { $0.reminds = reminds }
     }
@@ -174,12 +135,10 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.recoveryKeyFailure = error }
     }
 
-    /// This Mac's Keychain loses the Master Key.
     func loseTheMasterKey() {
         state.withLock { $0.keptKey = nil }
     }
 
-    /// Makes `beginSignIn()` wait until `letSignInBegin()`.
     func holdBeginningSignIn() {
         state.withLock { $0.holdsBeginning = true }
     }
@@ -192,7 +151,6 @@ final class FakeClient: SlashfsClient, Sendable {
         beginning?.resume()
     }
 
-    /// The browser comes back to the waiting sign-in with `outcome`.
     func browserComesBack(with outcome: Result<Account, ClientError>) {
         let waiting = state.withLock { state in
             defer { state.waiting = nil }
@@ -202,7 +160,6 @@ final class FakeClient: SlashfsClient, Sendable {
         waiting?.resume(with: outcome.mapError { $0 })
     }
 
-    /// The account has `drives`, and this Mac opens them.
     func have(_ drives: [DriveInfo], unopened: UInt32 = 0) {
         state.withLock { state in
             state.drives = .success(state.listed(drives, unopened: unopened))
@@ -212,8 +169,6 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    /// The account has `drives` under the Master Key `key` stands for, which this Mac doesn't
-    /// keep, as on a second Mac without iCloud Keychain.
     func accountHas(_ drives: [DriveInfo], key: RecoveryKey = FakeClient.key) {
         state.withLock { state in
             state.drives = .success(state.listed([], unopened: UInt32(drives.count)))
@@ -223,7 +178,6 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    /// iCloud Keychain brings this Mac the account's Master Key, so it opens the Drives.
     func masterKeyArrives() {
         state.withLock { state in
             state.keptKey = state.accountKey
@@ -231,7 +185,6 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    /// Drive `id`'s last run quit with `bytes` it never uploaded, and kept the record.
     func lostOnLastRun(_ id: String, bytes: UInt64) {
         state.withLock { $0.lostPending[id] = bytes }
     }
@@ -252,14 +205,10 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.unmountFailures[id] = error }
     }
 
-    /// Makes `unmountAll()` wait until `letUnmountingAllFinish()`, as it does while Drives
-    /// upload what they have left.
     func holdUnmountingAll() {
         state.withLock { $0.holdsUnmountingAll = true }
     }
 
-    /// Makes `unmountAll()` keep waiting after `discardPending()`, until
-    /// `letUnmountingAllFinish()`.
     func holdUnmountingAllAfterDiscarding() {
         state.withLock { $0.holdsAfterDiscarding = true }
     }
@@ -272,7 +221,6 @@ final class FakeClient: SlashfsClient, Sendable {
         waiting?.resume()
     }
 
-    /// The Client's mount of Drive `id` is now as `report` says, and the listener hears it.
     func report(
         _ id: String, _ mountState: MountState, pendingBytes: UInt64 = 0, pending: Bool = false,
         lastCommitAt: Date? = nil
@@ -287,7 +235,6 @@ final class FakeClient: SlashfsClient, Sendable {
         listener?.mountsChanged(mounts: reports)
     }
 
-    /// The Admin has `agents` already.
     func haveAgents(_ agents: [AgentInfo]) {
         state.withLock { $0.agents = agents }
     }
@@ -304,13 +251,10 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.removeAgentFailure = error }
     }
 
-    /// The account belongs to the shared Workspaces `workspaces`, whose keys this Mac
-    /// opens, besides its personal one.
     func belong(to workspaces: [WorkspaceInfo]) {
         state.withLock { $0.shared = workspaces }
     }
 
-    /// Whether the account may make shared Workspaces.
     func allowWorkspaces(_ allowed: Bool) {
         state.withLock { $0.canCreateWorkspaces = allowed }
     }
@@ -323,8 +267,6 @@ final class FakeClient: SlashfsClient, Sendable {
         state.withLock { $0.inviteFailure = error }
     }
 
-    /// The shared Workspaces the account joined in Clerk that this Mac can't open yet, as the
-    /// Drives list them, and the invitations they came from gone.
     func joinInClerk(_ workspaces: [WorkspaceInfo]) {
         state.withLock { state in
             state.joining = workspaces
@@ -332,15 +274,11 @@ final class FakeClient: SlashfsClient, Sendable {
         }
     }
 
-    /// The invitations waiting for the account, as the Drives list them.
     func invite(_ invitations: [InvitationInfo]) {
         state.withLock { $0.invitations = invitations }
     }
 
-    /// The token the fake gives the `n`th Agent it makes.
     static func token(_ n: Int) -> String { "sfagent1_token\(n)" }
-
-    // MARK: What the test reads
 
     var isWaitingForBrowser: Bool { state.withLock { $0.waiting != nil } }
     var isBeginningSignIn: Bool { state.withLock { $0.beginning != nil } }
@@ -371,8 +309,6 @@ final class FakeClient: SlashfsClient, Sendable {
     }
     var declinedInvitations: [String] { state.withLock { $0.declinedInvitations } }
     var driveLists: Int { state.withLock { $0.driveLists } }
-
-    // MARK: SlashfsClient
 
     func account() async throws -> Account? {
         try state.withLock { state in
@@ -420,7 +356,6 @@ final class FakeClient: SlashfsClient, Sendable {
     func drives() async throws -> DriveList {
         try state.withLock { state in
             state.driveLists += 1
-            // The Workspaces as they are now, whenever the test set them.
             return state.drives.map { state.listed($0.drives, unopened: $0.unopened) }
         }.get()
     }
@@ -542,7 +477,6 @@ final class FakeClient: SlashfsClient, Sendable {
             defer { state.unmountingAll = nil }
             return state.unmountingAll
         }
-        // Giving up on what is left ends the wait, as it does in the Client.
         waiting?.resume()
     }
 
@@ -640,7 +574,6 @@ final class FakeClient: SlashfsClient, Sendable {
     }
 }
 
-/// An owner check that answers as the test says, and counts how often it was asked.
 @MainActor
 final class FakeOwnerCheck: OwnerCheck {
     var answer: Result<Bool, ClientError> = .success(true)
@@ -652,7 +585,6 @@ final class FakeOwnerCheck: OwnerCheck {
     }
 }
 
-/// The pasteboard, as Copy fills it.
 @MainActor
 final class FakePasteboard {
     private(set) var copied: [String] = []
@@ -662,7 +594,6 @@ final class FakePasteboard {
     }
 }
 
-/// Toggles kept in memory, as they would be in the user defaults between launches.
 @MainActor
 final class MemoryToggles: MountToggles {
     var driveIDs: Set<String>
@@ -672,8 +603,6 @@ final class MemoryToggles: MountToggles {
     }
 }
 
-/// Onboarding progress kept in memory, as it would be in the user defaults between
-/// launches.
 @MainActor
 final class MemoryOnboarding: OnboardingProgressStore {
     var progress: OnboardingProgress?
@@ -683,7 +612,6 @@ final class MemoryOnboarding: OnboardingProgressStore {
     }
 }
 
-/// Waits, yielding to other tasks, until `condition` holds, for up to two seconds.
 @MainActor
 func waitUntil(_ condition: @MainActor () -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(2)

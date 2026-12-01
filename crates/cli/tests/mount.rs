@@ -1,12 +1,5 @@
-//! CLI tests for `slashfs mount` and `slashfs unmount` (issues #6 and #85). None of them
-//! mounts anything: a test that touched a mount would set off macOS's network-volume prompt
-//! (ADR-0001), and on Linux needs FUSE. They cover the checks that fail before any server
-//! starts, and the commands each platform's CLI has.
-
 use std::process::{Command, Output};
 
-/// Runs `slashfs` signed in to nothing, so a command that needs the Coordinator stops before
-/// calling it.
 fn slashfs(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slashfs"))
         .args(args)

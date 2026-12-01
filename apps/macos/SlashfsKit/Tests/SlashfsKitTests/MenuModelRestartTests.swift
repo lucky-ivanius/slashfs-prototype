@@ -2,8 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// The app starts at login and again after a crash, clears what a crash left behind, tells
-/// what a cut-short quit lost, and gets its Drives through a SIGTERM (SPEC §5.7).
 @MainActor
 struct MenuModelRestartTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -28,8 +26,6 @@ struct MenuModelRestartTests {
             notify: { notices.all.append($0) },
             openURL: { _ in })
     }
-
-    // MARK: A start after a crash
 
     @Test func aStartClearsDeadMountsBeforeItReadsTheKeychain() async {
         let model = model()
@@ -81,8 +77,6 @@ struct MenuModelRestartTests {
         #expect(client.startCalls.contains("takeLostPending:work"))
     }
 
-    // MARK: SIGTERM
-
     @Test func aSIGTERMGivesTheDrivesTheirTimeThenQuitsWithoutAsking() async throws {
         let model = model()
         await model.start()
@@ -119,8 +113,6 @@ struct MenuModelRestartTests {
         #expect(client.unmountAlls == 1)
     }
 
-    // MARK: Launch at login
-
     @Test func launchAtLoginIsOnByDefault() async {
         let model = model()
 
@@ -136,7 +128,6 @@ struct MenuModelRestartTests {
 
         model.setLaunchAtLogin(false)
 
-        // Letting go of the job now would stop this very copy.
         #expect(loginItem.unregisters == 0)
         #expect(!preference.wantsLaunchAtLogin)
         #expect(model.launchAtLogin == .off)
@@ -214,24 +205,18 @@ struct MenuModelRestartTests {
     }
 }
 
-/// Which copy of the app runs at launch (SPEC §5.7): only one copy runs, and a copy opened
-/// from Finder hands off to the job before it touches the Keychain or a mount.
 struct LaunchDecisionTests {
     @Test(arguments: [
-        // The job's copy runs, unless the user turned it off or another copy is running.
         (true, true, LoginItemStatus.enabled, false, LaunchDecision.run),
         (true, false, .enabled, false, .unregisterAndStop),
         (true, false, .enabled, true, .unregisterAndStop),
         (true, true, .enabled, true, .stop),
-        // A copy opened from Finder hands off to the job, registering it first if need be.
         (false, true, .enabled, false, .handOff),
         (false, true, .notRegistered, false, .registerAndHandOff),
-        // It runs itself when the job is off or macOS won't run it.
         (false, false, .notRegistered, false, .run),
         (false, false, .enabled, false, .run),
         (false, true, .requiresApproval, false, .run),
         (false, true, .notFound, false, .run),
-        // A second copy never runs next to the first.
         (false, true, .enabled, true, .stop),
         (false, false, .notRegistered, true, .stop),
     ])
@@ -291,7 +276,6 @@ struct LaunchDecisionTests {
     }
 }
 
-/// The notices the model posted, in order.
 @MainActor
 final class NoticeBox {
     var all: [Notice] = []
@@ -305,12 +289,10 @@ struct TestError: Error, CustomStringConvertible {
     }
 }
 
-/// The login job, in memory.
 @MainActor
 final class FakeLoginItem: LoginItem {
     var status: LoginItemStatus
     var registerFailure: (any Error)?
-    /// What each `kickstart()` returns, in order; once used up, it succeeds.
     var kickstartResults: [Bool] = []
     private(set) var kickstarts = 0
     private(set) var registers = 0
@@ -342,7 +324,6 @@ final class FakeLoginItem: LoginItem {
     }
 }
 
-/// The Launch at login setting, in memory, on as it is by default.
 @MainActor
 final class MemoryLaunchPreference: LaunchPreference {
     var wantsLaunchAtLogin = true

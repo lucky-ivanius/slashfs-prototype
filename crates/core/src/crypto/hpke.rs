@@ -1,11 +1,3 @@
-//! HPKE (RFC 9180) in base mode, single-shot, with the suite slashfs seals to X25519 keys
-//! with: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305 (ADR-0016, ADR-0018).
-//! It seals Drive Keys to Agents ([`super::agent`]) and Workspace Keys to Members
-//! ([`super::member`]).
-//!
-//! A sealed value is HPKE's 32-byte encapsulated key followed by the ciphertext. No seal uses
-//! associated data: the `info` names what was sealed, and for which Drive or Workspace.
-
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
@@ -15,10 +7,9 @@ use crate::error::{Error, Result};
 
 type Kem = X25519HkdfSha256;
 
-/// The length of HPKE's encapsulated key for X25519, in bytes.
 pub(super) const ENC_LEN: usize = 32;
 
-/// HPKE base-mode single-shot seal, as `enc || ciphertext`, with no associated data.
+/// HPKE base-mode single-shot seal, as `enc || ciphertext`, with no associated data
 pub(super) fn seal<R: rand_core::CryptoRng + rand_core::RngCore>(
     public_key: &[u8; 32],
     info: &[u8],
@@ -42,7 +33,6 @@ pub(super) fn seal<R: rand_core::CryptoRng + rand_core::RngCore>(
     Ok(out)
 }
 
-/// Opens what [`seal`] sealed to `secret_key`'s public half with the same `info`.
 pub(super) fn open(secret_key: &[u8; 32], info: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
     let (enc, ciphertext) = sealed.split_at_checked(ENC_LEN).ok_or(Error::Decrypt)?;
     let secret =
@@ -65,9 +55,6 @@ mod tests {
     use crate::crypto::agent::AgentSecretKey;
     use hpke::Kem as _;
 
-    /// RFC 9180 Appendix A.2.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305,
-    /// base mode, and its first encryption (sequence number 0), which is what a single-shot
-    /// seal makes.
     mod rfc9180 {
         pub const INFO: &str = "4f6465206f6e2061204772656369616e2055726e";
         pub const IKM_E: &str = "909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b";
@@ -89,8 +76,6 @@ mod tests {
         unhex(text).try_into().expect("a 32-byte test vector")
     }
 
-    /// A "random" source that hands out the vector's ephemeral key material, so the seal is
-    /// the RFC's.
     struct Fixed(Vec<u8>);
 
     impl rand_core::RngCore for Fixed {
@@ -149,7 +134,6 @@ mod tests {
         assert_eq!(opened, unhex(rfc9180::PT));
     }
 
-    /// The vector seals with associated data, which slashfs's seals don't use.
     fn seal_with_aad(public_key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
         let recipient = <Kem as hpke::Kem>::PublicKey::from_bytes(public_key).unwrap();
         let mut rng = Fixed(unhex(rfc9180::IKM_E));

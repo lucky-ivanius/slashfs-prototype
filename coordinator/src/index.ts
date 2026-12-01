@@ -1,39 +1,3 @@
-/**
- * The Coordinator Worker (SPEC §4.2). It checks sign-in, counts uploaded bytes and pays for
- * 0G transactions. It never sees Drive content or unwrapped keys.
- *
- * Layout:
- * - `routes/`: one Hono sub-app per resource, mounted here.
- * - `middleware/`: request checks shared by routes (Clerk sign-in).
- * - `services/`: what a route does once the request is checked.
- * - `durable-objects/`: the Durable Object classes, exported below for wrangler.jsonc.
- * - `lib/`: 0G chain access, request parsing and errors.
- *
- * Routes:
- * - `GET /health`: liveness and the configured 0G network.
- * - `POST /v1/commits`: pays for one Commit's Packs, to a Drive in one of the caller's
- *   Workspaces.
- * - `/v1/account`: the caller's X25519 public key, kept at their first sign-in, the devices
- *   that have opened their Drives, and whether they copied their Recovery Key.
- * - `/v1/workspaces`: lists the caller's Workspaces, sets up their personal one, makes
- *   shared ones, which are Clerk Organizations, and lets a Workspace's Admins invite
- *   Members, seal the Workspace Key to those who joined, and make, list and remove its
- *   Agents. Once a Member is removed, a remaining
- *   Member's app stores the Workspace Key's next generation there.
- * - `/v1/invitations`: the invitations to shared Workspaces waiting for the caller, which
- *   Clerk keeps, and which they accept or decline (ADR-0022).
- * - `/v1/drives`: creates and lists the Drives of the caller's Workspaces, moves their
- *   Heads by compare-and-swap, and pushes each move over Live Sync WebSockets.
- *
- * - `POST /v1/webhooks/clerk`: Clerk's webhooks, signed with the endpoint's signing secret.
- *   A Member removed in Clerk loses access at once (ADR-0017).
- *
- * Every route but `/health` and the webhooks needs a Clerk sign-in token. The Drive and Commit routes also
- * take an Agent's Clerk API key (ADR-0018).
- *
- * Errors are JSON: `{ "error": "<code>", "message": "<sentence>", ...details }`.
- */
-
 import { Hono } from "hono";
 import { methodNotAllowed } from "hono/method-not-allowed";
 

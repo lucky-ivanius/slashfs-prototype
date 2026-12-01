@@ -1,15 +1,3 @@
-//! The macOS implementations of the platform pieces a mount needs.
-//!
-//! - [`NfsMounts`] serves a Drive over loopback NFS and mounts it with `mount_nfs`
-//!   (ADR-0001), through `slashfs-nfs`.
-//! - [`SysctlMemoryPressure`] reads the memory-pressure level macOS publishes.
-//! - [`mount_env`] puts them together, with the status sockets in the user's private
-//!   temporary folder and each view sized for this Mac's RAM.
-//!
-//! The secret store is each front end's own: the CLI keeps the legacy Keychain and the app
-//! the data protection keychain (ADR-0013). The app registers for login itself, through
-//! `SMAppService`.
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,17 +14,10 @@ use crate::mount::{
     MountAdapter, MountEnv, MountedAt, MountedDrive, ServedMount, Serving, Timings,
 };
 
-/// The most open files macOS lets a process ask for (`OPEN_MAX`).
 const OPEN_FILES_WANTED: libc::rlim_t = 10_240;
 
-/// What a mount needs on macOS: [`NfsMounts`], [`SysctlMemoryPressure`], the status sockets
-/// in [`status_dir`], and each view's read cache and Pending cap sized for this Mac's RAM
-/// (SPEC §5.4, §5.5). It also raises this process's open-file limit, which a busy mount's
-/// connections to 0G come close to.
-///
-/// # Errors
-///
-/// Returns an error if the Mac's RAM size can't be read.
+/// What a mount needs on macOS, with each view sized for this Mac's RAM. Also raises this
+/// process's open-file limit, which a busy mount's connections to 0G come close to
 pub fn mount_env() -> Result<MountEnv<NfsMounts>> {
     raise_open_file_limit();
     let ram = total_ram()?;
@@ -53,10 +34,9 @@ pub fn mount_env() -> Result<MountEnv<NfsMounts>> {
     })
 }
 
-/// Where the mounts' status sockets go: a folder in the user's private temporary folder,
-/// as macOS names it (`_CS_DARWIN_USER_TEMP_DIR`), whatever `TMPDIR` says. A process
-/// launchd starts may have no `TMPDIR`, and it must answer where a terminal looks.
 #[must_use]
+/// A folder in the user's private temporary folder as macOS names it, whatever `TMPDIR` says, so
+/// a process launchd starts answers where a terminal looks
 pub fn status_dir() -> PathBuf {
     user_temp_dir().join("slashfs")
 }
@@ -71,8 +51,6 @@ fn user_temp_dir() -> PathBuf {
             buf.len(),
         )
     };
-    // `len` counts the NUL; 0 means macOS has no answer, and more than fits means it did
-    // not fit.
     if len == 0 || len > buf.len() {
         return std::env::temp_dir();
     }
@@ -83,12 +61,6 @@ fn user_temp_dir() -> PathBuf {
     }
 }
 
-/// Where a Client keeps its records, such as the lost-Pending record (SPEC §5.7):
-/// `~/Library/Application Support/slashfs`.
-///
-/// # Errors
-///
-/// Returns an error if `HOME` is not set.
 pub fn records_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home)
@@ -97,11 +69,6 @@ pub fn records_dir() -> Result<PathBuf> {
         .join("slashfs"))
 }
 
-/// The Mac's physical RAM in bytes (`hw.memsize`).
-///
-/// # Errors
-///
-/// Returns an error if the sysctl can't be read.
 pub fn total_ram() -> Result<u64> {
     let mut ram: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
@@ -122,10 +89,6 @@ pub fn total_ram() -> Result<u64> {
     Ok(ram)
 }
 
-/// Raises the soft limit on open files. The 0G client keeps a pool of connections per
-/// storage node and Pack, and a busy mount was seen holding 189 sockets, close to the 256
-/// that launchd gives apps by default. Failing to raise it only risks `EMFILE` later, so it
-/// is a warning, not an error.
 fn raise_open_file_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -147,8 +110,6 @@ fn raise_open_file_limit() {
     }
 }
 
-/// The memory-pressure level macOS publishes as the sysctl
-/// `kern.memorystatus_vm_pressure_level`: 1 is normal, 2 is WARN and 4 is CRITICAL.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SysctlMemoryPressure;
 
@@ -171,8 +132,6 @@ impl MemoryPressureSignal for SysctlMemoryPressure {
     }
 }
 
-/// The pressure for a `kern.memorystatus_vm_pressure_level` value. Anything above WARN
-/// counts as CRITICAL; anything unknown below it counts as normal.
 fn pressure_of(level: libc::c_int) -> MemoryPressure {
     match level {
         ..=1 => MemoryPressure::Normal,
@@ -181,13 +140,10 @@ fn pressure_of(level: libc::c_int) -> MemoryPressure {
     }
 }
 
-/// Drives served over loopback NFS and mounted with `mount_nfs` (ADR-0001).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NfsMounts;
 
-/// A Drive [`NfsMounts`] serves. Dropping it stops the NFS server.
 pub struct NfsServed {
-    // Dropped after `server`'s task is aborted with it.
     runtime: tokio::runtime::Runtime,
     server: tokio::task::JoinHandle<io::Result<()>>,
     mountpoint: PathBuf,
@@ -238,15 +194,12 @@ impl MountAdapter for NfsMounts {
             .build()
             .context("starting the NFS server runtime")?;
         let server = runtime.block_on(async {
-            // Loopback only: nothing off this Mac can reach the server, and the firewall
-            // does not prompt for it (spike #1).
             let mut listener = NFSTcpListener::bind("127.0.0.1:0", DriveFs::new(view))
                 .await
                 .context("starting the NFS server")?;
             listener.with_export_name(&export);
             let port = listener.get_listen_port();
             let server = tokio::spawn(async move { listener.handle_forever().await });
-            // The server must be accepting before `mount_nfs` runs: it talks to it.
             if let Err(e) = mount::mount(&source, port, mountpoint).await {
                 server.abort();
                 return Err(anyhow::Error::from(e));
@@ -306,8 +259,6 @@ mod tests {
 
     #[test]
     fn the_status_sockets_are_in_the_users_temp_folder_whatever_tmpdir_says() {
-        // What macOS itself names that folder, from a process with no TMPDIR, as one
-        // launchd starts may run.
         let output = std::process::Command::new("/usr/bin/getconf")
             .arg("DARWIN_USER_TEMP_DIR")
             .env_remove("TMPDIR")

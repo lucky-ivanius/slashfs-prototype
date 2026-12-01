@@ -1,7 +1,3 @@
-//! The reminder to copy the Recovery Key, and the device IDs it counts (SPEC §5.8,
-//! ADR-0019): it shows while the account has opened Drives on only one device and the user
-//! hasn't copied the key.
-
 use std::sync::Arc;
 
 use slashfs_client::devices::{record_this_device, this_device};
@@ -17,7 +13,6 @@ fn app() -> ClerkApp {
     }
 }
 
-/// A device: its secret store, which keeps its device ID and its Master Keys.
 fn device() -> Arc<MemorySecrets> {
     Arc::new(MemorySecrets::default())
 }

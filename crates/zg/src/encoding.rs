@@ -1,22 +1,11 @@
-//! The JSON encodings 0G's RPC uses for bytes, in the shape the pinned 0G Rust SDK and
-//! the storage node write them (`serde(with = ...)` modules).
-//!
-//! - A hash (`H256` in the SDK) is `"0x"` and 64 lowercase hex digits. On decode the
-//!   prefix is optional and either case is accepted, as `impl-serde` does.
-//! - A 256-bit number (`U256`) is `"0x"` and its hex digits without leading zeros
-//!   (`"0x0"` for zero).
-//! - Segment data is standard, padded base64 (the SDK's `base64` module).
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::merkle::Hash;
 
-/// The hex digits after an optional `0x`.
 fn strip_0x(s: &str) -> &str {
     s.strip_prefix("0x").unwrap_or(s)
 }
 
-/// `"0x"` and the 64 hex digits of `hash`.
 pub(crate) fn hash_to_hex(hash: &Hash) -> String {
     format!("0x{}", hex::encode(hash))
 }
@@ -28,7 +17,6 @@ fn hash_from_hex<E: serde::de::Error>(s: &str) -> Result<Hash, E> {
     Ok(hash)
 }
 
-/// `"0x"` and the hex digits of the big-endian number `value`, without leading zeros.
 fn to_quantity(value: &Hash) -> String {
     let digits = hex::encode(value);
     match digits.trim_start_matches('0') {
@@ -37,20 +25,17 @@ fn to_quantity(value: &Hash) -> String {
     }
 }
 
-/// A hex number of up to 64 digits, after an optional `0x`, as 32 big-endian bytes.
 fn from_quantity<E: serde::de::Error>(s: &str) -> Result<Hash, E> {
     let invalid = || E::custom(format_args!("invalid 256-bit hex number {s:?}"));
     let digits = strip_0x(s);
     if digits.is_empty() || digits.len() > 64 {
         return Err(invalid());
     }
-    // Left-pad to 64 digits so odd lengths and short numbers decode.
     let mut value = [0; 32];
     hex::decode_to_slice(format!("{digits:0>64}"), &mut value).map_err(|_| invalid())?;
     Ok(value)
 }
 
-/// One hash as hex.
 pub(crate) mod hash {
     use super::{Deserialize, Deserializer, Hash, Serializer};
 
@@ -63,7 +48,6 @@ pub(crate) mod hash {
     }
 }
 
-/// A list of hashes as hex.
 pub(crate) mod hashes {
     use super::{Deserialize, Deserializer, Hash, Serialize, Serializer};
 
@@ -80,7 +64,6 @@ pub(crate) mod hashes {
     }
 }
 
-/// A list of 256-bit numbers as hex quantities, kept as 32 big-endian bytes.
 pub(crate) mod quantities {
     use super::{Deserialize, Deserializer, Hash, Serialize, Serializer};
 
@@ -97,7 +80,6 @@ pub(crate) mod quantities {
     }
 }
 
-/// Bytes as standard, padded base64.
 pub(crate) mod base64_bytes {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -116,8 +98,7 @@ pub(crate) mod base64_bytes {
     }
 }
 
-/// A JSON list, where `null` or a missing field means an empty one. The indexer is
-/// written in Go, which encodes an empty slice as `null`.
+/// A JSON list where `null` or a missing field means empty, as the Go indexer encodes it
 pub(crate) mod null_as_empty {
     use super::{Deserialize, Deserializer};
 

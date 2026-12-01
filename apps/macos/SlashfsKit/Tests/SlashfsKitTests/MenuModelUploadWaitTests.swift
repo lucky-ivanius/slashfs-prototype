@@ -2,8 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Quit and Sign Out unmount every Drive and wait, in one window, until
-/// each has uploaded what it had left (SPEC §5.8).
 @MainActor
 struct MenuModelUploadWaitTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -17,7 +15,6 @@ struct MenuModelUploadWaitTests {
         client.have([Self.work, Self.photos])
     }
 
-    /// A signed-in model with Work uploading 12.4 MB and Photos all uploaded.
     func uploading() async throws -> MenuModel {
         let model = MenuModel(
             client: client, toggles: toggles, progress: progress,
@@ -30,15 +27,12 @@ struct MenuModelUploadWaitTests {
         return model
     }
 
-    /// Starts `leaving`, held until the test lets the Drives finish unmounting.
     func waiting(_ leaving: @escaping @MainActor () async -> Void) async throws -> Task<Void, Never> {
         client.holdUnmountingAll()
         let task = Task { await leaving() }
         try await waitUntil { client.isUnmountingAll }
         return task
     }
-
-    // MARK: The wait window
 
     @Test func quittingWithNothingLeftToUploadNeverShowsTheWaitWindow() async throws {
         let model = try await uploading()
@@ -78,7 +72,6 @@ struct MenuModelUploadWaitTests {
 
         client.letUnmountingAllFinish()
         await quitting.value
-        // The window closes by itself, and the app quits.
         #expect(model.uploadWait == nil)
         #expect(model.isQuitting)
     }
@@ -102,7 +95,6 @@ struct MenuModelUploadWaitTests {
         let quitting = try await waiting { await model.quit() }
         #expect(model.uploadWaitWindowRequests == 0)
 
-        // Unmounting hands the Drive the writes the Mac still held, and it uploads them.
         client.report("work", .unmounting, pendingBytes: 5, pending: true)
         try await waitUntil { model.uploadWaitWindowRequests == 1 }
         client.report("work", .unmounting, pendingBytes: 3, pending: true)
@@ -124,8 +116,6 @@ struct MenuModelUploadWaitTests {
         client.letUnmountingAllFinish()
         await quitting.value
     }
-
-    // MARK: Leaving anyway
 
     @Test func quitAnywayWarnsWhatIsLostThenGivesUpOnIt() async throws {
         let model = try await uploading()
@@ -242,8 +232,6 @@ struct MenuModelUploadWaitTests {
         #expect(model.isQuitting)
     }
 
-    // MARK: Sign Out
-
     @Test func signingBackInAfterSignOutOpensTheDrivesWithNoRecoveryKey() async throws {
         let model = try await uploading()
         await model.signOut()
@@ -258,8 +246,6 @@ struct MenuModelUploadWaitTests {
         #expect(model.drives == .listed(DriveList(drives: [Self.work, Self.photos], unopened: 0)))
         #expect(client.mounts.sorted() == ["photos", "photos", "work", "work"])
     }
-
-    // MARK: Settings
 
     @Test func settingsSaysWhoThisMacIsSignedInAs() async throws {
         let model = try await uploading()

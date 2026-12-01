@@ -1,12 +1,3 @@
-//! Where the CLI keeps its secrets: the macOS legacy Keychain, as generic passwords.
-//!
-//! Each [`SecretKind`] is its own Keychain service. The sign-in session is kept under
-//! `com.slashfs.session`, one item per Clerk app, the Master Key under
-//! `com.slashfs.master-key`, one item per account, and the device ID under
-//! `com.slashfs.device-id`. The macOS app keeps its own secrets in
-//! the data protection keychain, so the two never share a sign-in or prompt for each other
-//! (ADR-0013).
-
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -15,20 +6,17 @@ use security_framework::passwords::{
 };
 use slashfs_client::{SecretKind, SecretStore};
 
-/// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
-/// The macOS legacy Keychain.
+/// The macOS legacy Keychain, kept apart from the app's data protection keychain
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Keychain;
 
 impl Keychain {
-    /// The Keychain, as the store the CLI hands to `slashfs-client`.
     pub fn shared() -> Arc<dyn SecretStore> {
         Arc::new(Self)
     }
 
-    /// The Keychain service secrets of `kind` are kept under.
     fn service(kind: SecretKind) -> &'static str {
         match kind {
             SecretKind::Session => "com.slashfs.session",
@@ -37,7 +25,6 @@ impl Keychain {
         }
     }
 
-    /// What secrets of `kind` are, for messages.
     fn description(kind: SecretKind) -> &'static str {
         match kind {
             SecretKind::Session => "the sign-in session",

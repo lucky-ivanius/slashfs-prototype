@@ -1,8 +1,3 @@
-//! In-memory stand-ins for the Coordinator, the secret store, the record store, the mount
-//! adapter and memory pressure, for tests. They let a front end, or this crate's own
-//! tests, exercise sign-in, Drives and mounts with no Keychain, no network and no real
-//! mount.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,20 +25,16 @@ use crate::records::RecordStore;
 use crate::secrets::{SecretKind, SecretStore};
 use crate::sign_in::{self, ClerkApp, Session};
 
-/// The account [`FakeDirectory::default`] signs in as.
 pub const TEST_USER: &str = "user_test";
 
-/// Locks `mutex`, even if a test thread panicked while holding it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A secret store in memory, as a Keychain would keep the secrets.
 #[derive(Debug, Default)]
 pub struct MemorySecrets(Mutex<HashMap<(SecretKind, String), Vec<u8>>>);
 
 impl MemorySecrets {
-    /// The Master Keys this store keeps for a Clerk app nobody signs in to for real.
     #[must_use]
     pub fn master_keys(self: &Arc<Self>) -> MasterKeys {
         let app = ClerkApp {
@@ -53,26 +44,15 @@ impl MemorySecrets {
         MasterKeys::for_app(&app, Arc::clone(self) as Arc<dyn SecretStore>)
     }
 
-    /// Keeps `session` as `app`'s session, as signing in would.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the session can't be encoded.
     pub fn sign_in(&self, app: &ClerkApp, session: &Session) {
         sign_in::save_session(app, self, session).expect("a session encodes");
     }
 
-    /// `app`'s session, if the store keeps one.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stored session is unreadable.
     #[must_use]
     pub fn session(&self, app: &ClerkApp) -> Option<Session> {
         sign_in::load_session(app, self).expect("the stored session is readable")
     }
 
-    /// Deletes every secret, as when the Keychain items are deleted.
     pub fn clear(&self) {
         lock(&self.0).clear();
     }
@@ -94,87 +74,53 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// One account's view of a Coordinator kept in memory: the account's public key, its
-/// personal Workspace, the shared Workspaces it belongs to, their Drives and their Agents,
-/// kept the way the Coordinator keeps them. [`another_account`](Self::another_account) signs
-/// another account in to the same Coordinator, so tests can share Workspaces between
-/// accounts, and the Coordinator refuses every account the Drives of Workspaces it isn't a
-/// Member of. Its Live Sync pushes every Head move to each connection on the Drive, as the
-/// Drive's Durable Object does, and can be cut off. [`as_agent`](Self::as_agent) reaches it as
-/// one of its Agents. Removing an Agent marks its Drives as needing a new Drive Key
-/// Generation, and Live Sync says so (ADR-0017). [`remove_in_clerk`](Self::remove_in_clerk)
-/// removes a Member as Clerk's webhook does: their Live Sync connections hear they were
-/// removed, and the Workspace and its Drives need a new generation. Members join by
-/// invitation (ADR-0022): an Admin invites an email address, the account with it accepts in
-/// Clerk ([`accept_in_clerk`](Self::accept_in_clerk)), and Admins then list it among the
-/// Workspace's new Members until one seals the Workspace Key to it.
+/// An in-memory Coordinator, signed in as one account. [`another_account`](Self::another_account)
+/// signs another account in to the same Coordinator
 #[derive(Debug)]
 pub struct FakeDirectory {
     user_id: String,
     coordinator: Arc<FakeCoordinator>,
-    /// The devices that have opened the account's Drives, by device ID.
     devices: Mutex<HashSet<DeviceId>>,
     recovery_key_copied: AtomicBool,
-    /// Records [`plant`](Self::plant) lists for this account as they are.
     planted: Mutex<Vec<DriveRecord>>,
-    /// How many of the next `create` calls fail as if the Coordinator were down.
     pub failing_creates: Mutex<usize>,
-    /// Whether reading the account's invitations fails as if the Coordinator were down.
     failing_invitations: AtomicBool,
 }
 
-/// What the Coordinator keeps, shared by every account signed in to it.
 #[derive(Debug, Default)]
 struct FakeCoordinator {
-    /// Each account's email address and public key, by Clerk user ID.
     accounts: Mutex<HashMap<String, FakeAccount>>,
     workspaces: Mutex<Vec<FakeWorkspace>>,
-    /// Shared with the Live Sync connections, which read the Head under the same lock as
-    /// moves push it, so they hear everything in the order it happened.
     drives: Arc<Mutex<Vec<DriveRecord>>>,
     live: Arc<FakeLiveSync>,
-    /// Every Workspace's Agents, shared with their [`FakeAgentDirectory`]s.
     agents: Arc<Mutex<Vec<FakeAgent>>>,
-    /// Whether Clerk lets nobody make shared Workspaces, as in the alpha.
     workspaces_off: AtomicBool,
-    /// How many Organizations have been made, for their IDs.
     organizations: AtomicU64,
-    /// The invitations waiting, by email address in lowercase.
     invitations: Mutex<Vec<(String, Invitation)>>,
 }
 
-/// One account, as Clerk and the Coordinator keep it.
 #[derive(Debug, Clone, Default)]
 struct FakeAccount {
     email: Option<String>,
     public_key: Option<[u8; 32]>,
 }
 
-/// One Workspace: a personal one, or a shared one, which is a Clerk Organization.
 #[derive(Debug, Clone)]
 struct FakeWorkspace {
     workspace_id: String,
     personal: bool,
     name: Option<String>,
-    /// The generation of its Workspace Key.
     generation: u32,
-    /// Each earlier Workspace Key, under the one after it.
     previous_keys: Vec<Vec<u8>>,
-    /// Whether a Member was removed since `generation` was made.
     needs_generation: bool,
-    /// Whether its Workspace Key is kept. A shared Workspace's Organization exists in Clerk
-    /// before that.
     set_up: bool,
     members: Vec<FakeMember>,
 }
 
-/// One Member of a Workspace, and the Workspace Key as they open it.
 #[derive(Debug, Clone)]
 struct FakeMember {
     user_id: String,
     admin: bool,
-    /// Wrapped under their Master Key in their personal Workspace, sealed to them in a
-    /// shared one. `None` until it is kept.
     key: Option<Vec<u8>>,
 }
 
@@ -183,9 +129,6 @@ impl FakeWorkspace {
         self.members.iter().find(|m| m.user_id == user_id)
     }
 
-    /// The Workspace as `user_id` lists it, if they are a Member and it is set up, with the
-    /// Members a new generation is to be sealed to, by their public keys in `accounts`,
-    /// while it needs one.
     fn record_for(
         &self,
         user_id: &str,
@@ -206,7 +149,6 @@ impl FakeWorkspace {
         } else {
             Vec::new()
         };
-        // Those who joined and wait for the Workspace Key, for an Admin to seal it to.
         let new_members = if member.admin && !self.personal && !self.needs_generation {
             self.members
                 .iter()
@@ -236,7 +178,6 @@ impl FakeWorkspace {
     }
 }
 
-/// One Agent as the fake keeps it: its record, its API key and its grants.
 #[derive(Debug, Clone)]
 struct FakeAgent {
     record: AgentRecord,
@@ -244,7 +185,6 @@ struct FakeAgent {
     grants: Vec<AgentGrant>,
 }
 
-/// The open Live Sync connections, and whether Live Sync is cut off.
 #[derive(Debug, Default)]
 struct FakeLiveSync {
     connections: Mutex<Vec<Listener>>,
@@ -252,24 +192,19 @@ struct FakeLiveSync {
     next_id: AtomicU64,
 }
 
-/// The Durable Object's end of one Live Sync connection.
 #[derive(Debug)]
 struct Listener {
     id: u64,
     drive_id: [u8; 32],
-    /// Who connected: a Clerk user ID, or `agent` for an Agent.
     caller: String,
     tx: mpsc::Sender<Heard>,
 }
 
 impl FakeLiveSync {
-    /// Tells every connection on Drive `drive_id` that its Head moved.
     fn push(&self, drive_id: &[u8; 32], head: Head) {
         self.say(drive_id, Heard::Moved(head));
     }
 
-    /// Tells each connection of `caller` on Drive `drive_id` that they were removed, and
-    /// closes it, as the Durable Object does.
     fn remove(&self, drive_id: &[u8; 32], caller: &str) {
         lock(&self.connections).retain(|listener| {
             let theirs = listener.drive_id == *drive_id && listener.caller == caller;
@@ -280,18 +215,15 @@ impl FakeLiveSync {
         });
     }
 
-    /// Tells every connection on Drive `drive_id` `heard`.
     fn say(&self, drive_id: &[u8; 32], heard: Heard) {
         for listener in lock(&self.connections).iter() {
             if listener.drive_id == *drive_id {
-                // A connection whose mount went has nobody to tell.
                 let _ = listener.tx.send(heard);
             }
         }
     }
 }
 
-/// What Live Sync says of `drive`'s Drive Key Generation.
 fn generation_heard(drive: &DriveRecord) -> Heard {
     Heard::Generation {
         generation: drive.generation,
@@ -299,7 +231,6 @@ fn generation_heard(drive: &DriveRecord) -> Heard {
     }
 }
 
-/// The refusal for a Workspace the caller is no Member of, or that isn't set up.
 fn no_workspace(workspace_id: &str) -> anyhow::Error {
     CoordinatorError::WorkspaceNotFound(format!("you have no Workspace with ID {workspace_id}"))
         .into()
@@ -312,8 +243,6 @@ impl Default for FakeDirectory {
 }
 
 impl FakeDirectory {
-    /// The account `user_id`, which is not set up yet: it has no public key, no personal
-    /// Workspace and no Drives, on a Coordinator of its own.
     #[must_use]
     pub fn for_user(user_id: &str) -> Self {
         Self::signed_in(user_id, Arc::default())
@@ -334,8 +263,6 @@ impl FakeDirectory {
         }
     }
 
-    /// Another account, `user_id`, whose slashfs account has the email address `email`,
-    /// signed in to the same Coordinator. It is not set up yet.
     #[must_use]
     pub fn another_account(&self, user_id: &str, email: &str) -> Self {
         let other = Self::signed_in(user_id, Arc::clone(&self.coordinator));
@@ -346,23 +273,14 @@ impl FakeDirectory {
         other
     }
 
-    /// Makes reading the account's invitations fail as if the Coordinator were down, or work
-    /// again.
     pub fn fail_invitations(&self, fail: bool) {
         self.failing_invitations.store(fail, Ordering::SeqCst);
     }
 
-    /// Makes Clerk let nobody make shared Workspaces, as in the alpha, or let them again.
     pub fn set_workspaces_off(&self, off: bool) {
         self.coordinator.workspaces_off.store(off, Ordering::SeqCst);
     }
 
-    /// Makes `user_id` a Member of the shared Workspace `workspace_id`, not an Admin, as
-    /// Clerk's dashboard can, with no Workspace Key sealed to them.
-    ///
-    /// # Panics
-    ///
-    /// Panics if there is no such Workspace.
     pub fn add_in_clerk(&self, workspace_id: &str, user_id: &str) {
         let mut workspaces = lock(&self.coordinator.workspaces);
         let workspace = workspaces
@@ -376,15 +294,6 @@ impl FakeDirectory {
         });
     }
 
-    /// Takes `user_id` out of the shared Workspace `workspace_id`, as Clerk's dashboard can,
-    /// and does what the Coordinator does when Clerk's webhook says so: forgets the
-    /// Workspace Key sealed to them, tells their Live Sync connections they were removed,
-    /// and, if a key was sealed to them, marks the Workspace and its Drives as needing a new
-    /// generation, which Live Sync tells every other mount (ADR-0017).
-    ///
-    /// # Panics
-    ///
-    /// Panics if there is no such Workspace.
     pub fn remove_in_clerk(&self, workspace_id: &str, user_id: &str) {
         let needed = {
             let mut workspaces = lock(&self.coordinator.workspaces);
@@ -409,8 +318,6 @@ impl FakeDirectory {
         }
     }
 
-    /// The Coordinator as the Agent whose API key is `api_key` reaches it. It refuses every
-    /// call once the Agent is removed, as the Coordinator does.
     #[must_use]
     pub fn as_agent(&self, api_key: &str) -> FakeAgentDirectory {
         FakeAgentDirectory {
@@ -421,7 +328,6 @@ impl FakeDirectory {
         }
     }
 
-    /// The grants of every Agent, by Agent ID, as the Drives' Durable Objects keep them.
     #[must_use]
     pub fn agent_grants(&self) -> Vec<([u8; 16], Vec<AgentGrant>)> {
         lock(&self.coordinator.agents)
@@ -430,7 +336,6 @@ impl FakeDirectory {
             .collect()
     }
 
-    /// The IDs of the Workspaces the account is a Member of.
     fn reachable(&self) -> Vec<String> {
         lock(&self.coordinator.workspaces)
             .iter()
@@ -439,8 +344,6 @@ impl FakeDirectory {
             .collect()
     }
 
-    /// The account's membership of `workspace_id`: whether it is an Admin, if it is a Member
-    /// of the Workspace, which must be set up.
     fn admin_of(&self, workspace_id: &str) -> Result<bool> {
         lock(&self.coordinator.workspaces)
             .iter()
@@ -449,7 +352,6 @@ impl FakeDirectory {
             .ok_or_else(|| no_workspace(workspace_id))
     }
 
-    /// Fails unless the account is an Admin of the set-up shared Workspace `workspace_id`.
     fn require_shared_admin(&self, workspace_id: &str) -> Result<()> {
         let personal = workspace_id == self.user_id;
         match self.admin_of(workspace_id)? {
@@ -459,8 +361,6 @@ impl FakeDirectory {
         }
     }
 
-    /// Every Drive the account reaches, as the Coordinator keeps it, each with the Agents a
-    /// new generation is to be sealed to while it needs one, then the planted ones.
     #[must_use]
     pub fn drives(&self) -> Vec<DriveRecord> {
         let reachable = self.reachable();
@@ -487,7 +387,6 @@ impl FakeDirectory {
         drives
     }
 
-    /// The Drive `drive_id`, as [`drives`](Self::drives) lists it.
     fn drive(&self, drive_id: &[u8; 32]) -> Result<DriveRecord> {
         self.drives()
             .into_iter()
@@ -495,7 +394,6 @@ impl FakeDirectory {
             .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
     }
 
-    /// The account's public key, once a Mac has stored it.
     #[must_use]
     pub fn account_key(&self) -> Option<[u8; 32]> {
         lock(&self.coordinator.accounts)
@@ -503,13 +401,11 @@ impl FakeDirectory {
             .and_then(|a| a.public_key)
     }
 
-    /// How many devices have opened the account's Drives.
     #[must_use]
     pub fn device_count(&self) -> usize {
         lock(&self.devices).len()
     }
 
-    /// The account's Workspaces that are set up, as the Coordinator lists them to it.
     #[must_use]
     pub fn workspaces(&self) -> Vec<WorkspaceRecord> {
         let accounts = lock(&self.coordinator.accounts);
@@ -519,18 +415,10 @@ impl FakeDirectory {
             .collect()
     }
 
-    /// Lists `record` among the account's Drives as it is, as a Coordinator that made it up
-    /// or moved it would.
     pub fn plant(&self, record: DriveRecord) {
         lock(&self.planted).push(record);
     }
 
-    /// Moves a Drive's Head as another writer's Commit would, and pushes the move over Live
-    /// Sync.
-    ///
-    /// # Panics
-    ///
-    /// Panics if there is no Drive `drive_id`.
     pub fn move_behind_the_clients_back(&self, drive_id: &[u8; 32], head: Head) {
         let mut drives = lock(&self.coordinator.drives);
         let drive = drives
@@ -541,19 +429,11 @@ impl FakeDirectory {
         self.coordinator.live.push(drive_id, head);
     }
 
-    /// Drops every Live Sync connection, and refuses new ones until
-    /// [`restore_live_sync`](Self::restore_live_sync), as when the network goes.
     pub fn cut_live_sync(&self) {
         self.coordinator.live.cut.store(true, Ordering::SeqCst);
         lock(&self.coordinator.live.connections).clear();
     }
 
-    /// Accepts the account's invitation to `workspace_id` in Clerk's hosted pages, as opening
-    /// its link does, which makes the account a Member with no Workspace Key yet.
-    ///
-    /// # Errors
-    ///
-    /// Fails, as Clerk's pages do, if no invitation to it is waiting for the account.
     pub fn accept_in_clerk(&self, workspace_id: &str) -> Result<()> {
         let email = self.email();
         let mut invitations = lock(&self.coordinator.invitations);
@@ -569,14 +449,12 @@ impl FakeDirectory {
         Ok(())
     }
 
-    /// The account's email address in lowercase, where its invitations go.
     fn email(&self) -> Option<String> {
         lock(&self.coordinator.accounts)
             .get(&self.user_id)
             .and_then(|a| a.email.as_deref().map(str::to_lowercase))
     }
 
-    /// Lets Live Sync connect again.
     pub fn restore_live_sync(&self) {
         self.coordinator.live.cut.store(false, Ordering::SeqCst);
     }
@@ -671,7 +549,6 @@ impl DriveDirectory for FakeDirectory {
             Some((g, _)) if g != drive.generation => {
                 bail!("the Drive Key was wrapped for another Workspace Key")
             }
-            // A removed Member still has the Workspace Key, so the Drive needs a new key too.
             Some((_, needed)) => needed,
         };
         let mut drives = lock(&self.coordinator.drives);
@@ -759,7 +636,6 @@ impl DriveDirectory for FakeDirectory {
         };
         let removed = agents.remove(i);
         drop(agents);
-        // Each of its Drives needs a new generation, and every mount of it hears so.
         let mut drives = lock(&self.coordinator.drives);
         for grant in &removed.grants {
             if let Some(drive) = drives.iter_mut().find(|d| d.drive_id == grant.drive_id)
@@ -898,7 +774,6 @@ impl DriveDirectory for FakeDirectory {
             .iter_mut()
             .find(|m| m.user_id == user_id)
             .ok_or_else(|| CoordinatorError::MemberNotFound("not a Member".into()))?;
-        // The first Admin's seal stays.
         if member.key.is_none() {
             member.key = Some(sealed_key.to_vec());
         }
@@ -918,7 +793,6 @@ impl HeadDirectory for FakeDirectory {
         head: Head,
         generation: u32,
     ) -> Result<()> {
-        // Refused, as by the Coordinator, to an account that isn't a Member.
         self.drive(drive_id)?;
         swap_head(
             &self.coordinator.drives,
@@ -946,7 +820,6 @@ impl HeadDirectory for FakeDirectory {
             )
             .into());
         }
-        // The Drive's lock is held throughout, as the Durable Object runs one call at a time.
         let mut agents = lock(&self.coordinator.agents);
         let mut drives = lock(&self.coordinator.drives);
         let drive = drives
@@ -1017,8 +890,6 @@ impl HeadDirectory for FakeDirectory {
         workspace_id: &str,
         next: &NewWorkspaceGeneration,
     ) -> Result<()> {
-        // The Workspace's lock is held throughout, as its Durable Object runs one call at a
-        // time.
         let mut workspaces = lock(&self.coordinator.workspaces);
         let workspace = workspaces
             .iter_mut()
@@ -1053,9 +924,6 @@ impl HeadDirectory for FakeDirectory {
     }
 }
 
-/// The Coordinator as one Agent of a [`FakeDirectory`]'s account reaches it: only the Drives
-/// it was made for, with their keys sealed to it, and their Heads, which it moves only if it
-/// is read-write. Every call is refused once the Agent is removed.
 #[derive(Debug)]
 pub struct FakeAgentDirectory {
     api_key: String,
@@ -1065,7 +933,6 @@ pub struct FakeAgentDirectory {
 }
 
 impl FakeAgentDirectory {
-    /// The Agent's grant on `drive_id`, recording that it connected.
     fn grant(&self, drive_id: &[u8; 32]) -> Result<AgentGrant> {
         self.signed_in()?
             .1
@@ -1074,8 +941,6 @@ impl FakeAgentDirectory {
             .ok_or_else(|| CoordinatorError::DriveNotFound("no such Drive".into()).into())
     }
 
-    /// The Agent's ID and grants, if its API key still signs it in, recording that it
-    /// connected.
     fn signed_in(&self) -> Result<([u8; 16], Vec<AgentGrant>)> {
         let mut agents = lock(&self.agents);
         let agent = agents
@@ -1156,8 +1021,6 @@ impl HeadDirectory for FakeAgentDirectory {
     }
 }
 
-/// Moves Drive `drive_id`'s Head from `expected` to `head` among `drives`, and pushes the
-/// move over Live Sync, as the Drive's Durable Object does.
 fn swap_head(
     drives: &Mutex<Vec<DriveRecord>>,
     live: &FakeLiveSync,
@@ -1187,8 +1050,6 @@ fn swap_head(
     Ok(())
 }
 
-/// Opens a Live Sync connection on Drive `drive_id` for `caller`, which first hears the Head
-/// now.
 fn connect_live_sync(
     drives: &Arc<Mutex<Vec<DriveRecord>>>,
     live: &Arc<FakeLiveSync>,
@@ -1202,7 +1063,6 @@ fn connect_live_sync(
     let head = current_head(&records, drive_id)?;
     let (tx, rx) = mpsc::channel();
     let id = live.next_id.fetch_add(1, Ordering::SeqCst);
-    // Said first, under the same lock as every move, as the Durable Object does.
     let _ = tx.send(Heard::Current(head));
     if let Some(drive) = records.iter().find(|d| d.drive_id == *drive_id) {
         let _ = tx.send(generation_heard(drive));
@@ -1222,7 +1082,6 @@ fn connect_live_sync(
     }))
 }
 
-/// The Head of Drive `drive_id` among `drives`.
 fn current_head(drives: &[DriveRecord], drive_id: &[u8; 32]) -> Result<Option<Head>> {
     Ok(drives
         .iter()
@@ -1231,7 +1090,6 @@ fn current_head(drives: &[DriveRecord], drive_id: &[u8; 32]) -> Result<Option<He
         .head)
 }
 
-/// A mount's end of one of [`FakeDirectory`]'s Live Sync connections.
 struct FakeLive {
     id: u64,
     drive_id: [u8; 32],
@@ -1269,12 +1127,10 @@ impl Drop for FakeLive {
     }
 }
 
-/// Records in memory, as a folder of files would keep them.
 #[derive(Debug, Default)]
 pub struct MemoryRecords(Mutex<HashMap<String, Vec<u8>>>);
 
 impl MemoryRecords {
-    /// The names of the records kept.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = lock(&self.0).keys().cloned().collect();
@@ -1299,12 +1155,10 @@ impl RecordStore for MemoryRecords {
     }
 }
 
-/// A memory-pressure level a test sets.
 #[derive(Debug, Default)]
 pub struct FakeMemoryPressure(Mutex<MemoryPressure>);
 
 impl FakeMemoryPressure {
-    /// Sets the level the device reports from now on.
     pub fn set(&self, level: MemoryPressure) {
         *lock(&self.0) = level;
     }
@@ -1316,28 +1170,21 @@ impl MemoryPressureSignal for FakeMemoryPressure {
     }
 }
 
-/// Saves a file into a served Drive, as an app would through the mount.
 type Saver = Arc<dyn Fn(&str, &[u8]) -> Result<()> + Send + Sync>;
 
-/// Reads a whole file of a served Drive, as an app would through the mount.
 type Reader = Arc<dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync>;
 
-/// One mount the fake mount table lists.
 struct FakeMount {
     tag: String,
-    /// How apps save into it, while a server serves it. `None` for a mount left by a
-    /// server that stopped.
     saver: Option<Saver>,
-    /// How apps read from it, while a server serves it.
     reader: Option<Reader>,
 }
 
-/// The mount table and the mount adapter, in memory. A served Drive takes saves through
-/// [`save`](Self::save), and leaves the table when unmounted, as by Eject in Finder.
+/// The mount table and mount adapter in memory. A served Drive takes saves through
+/// [`save`](Self::save)
 #[derive(Default)]
 pub struct FakeMounts {
     mounts: Mutex<HashMap<PathBuf, FakeMount>>,
-    /// Whether files are open on every mount, so only a forced unmount succeeds.
     busy: AtomicBool,
 }
 
@@ -1351,12 +1198,6 @@ impl std::fmt::Debug for FakeMounts {
 }
 
 impl FakeMounts {
-    /// Saves `content` as the file `name` at the top of the Drive mounted at
-    /// `mountpoint`, as an app would.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if nothing serves a Drive there, or the Drive refuses the save.
     pub fn save(&self, mountpoint: &Path, name: &str, content: &[u8]) -> Result<()> {
         let saver = lock(&self.mounts)
             .get(&canonical(mountpoint))
@@ -1365,12 +1206,6 @@ impl FakeMounts {
         saver(name, content)
     }
 
-    /// The whole content of the file `name` at the top of the Drive mounted at
-    /// `mountpoint`, as an app would read it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if nothing serves a Drive there, or it has no such file.
     pub fn read(&self, mountpoint: &Path, name: &str) -> Result<Vec<u8>> {
         let reader = lock(&self.mounts)
             .get(&canonical(mountpoint))
@@ -1379,19 +1214,15 @@ impl FakeMounts {
         reader(name)
     }
 
-    /// Whether a Drive is mounted at `mountpoint`.
     #[must_use]
     pub fn is_mounted(&self, mountpoint: &Path) -> bool {
         lock(&self.mounts).contains_key(&canonical(mountpoint))
     }
 
-    /// Unmounts the Drive at `mountpoint` from outside slashfs, as Eject in Finder does.
     pub fn eject(&self, mountpoint: &Path) {
         lock(&self.mounts).remove(&canonical(mountpoint));
     }
 
-    /// Leaves a mount of the Drive with tag `tag` at `mountpoint` with no server behind it,
-    /// as a Client killed while serving leaves it.
     pub fn leave_dead_mount(&self, mountpoint: &Path, tag: &str) {
         let mount = FakeMount {
             tag: tag.to_string(),
@@ -1401,14 +1232,11 @@ impl FakeMounts {
         lock(&self.mounts).insert(canonical(mountpoint), mount);
     }
 
-    /// Opens files on every mount, or closes them: while they are open, only a forced
-    /// unmount succeeds.
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::SeqCst);
     }
 }
 
-/// `path` as the mount table lists it: with its parent resolved.
 fn canonical(path: &Path) -> PathBuf {
     match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(parent)), Some(name)) => parent.join(name),
@@ -1416,7 +1244,6 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
-/// A Drive [`FakeMounts`] serves.
 pub struct FakeServed {
     mounts: Arc<FakeMounts>,
     mountpoint: PathBuf,
@@ -1442,7 +1269,6 @@ impl ServedMount for FakeServed {
 
 impl Drop for FakeServed {
     fn drop(&mut self) {
-        // The server is gone, so nothing takes saves any more.
         if let Some(mount) = lock(&self.mounts.mounts).get_mut(&self.mountpoint) {
             mount.saver = None;
             mount.reader = None;

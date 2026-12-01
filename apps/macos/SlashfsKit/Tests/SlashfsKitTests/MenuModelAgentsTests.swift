@@ -2,7 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// "Agents…" and its window, for an Admin (SPEC §5.8, ADR-0018).
 @MainActor
 struct MenuModelAgentsTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -35,8 +34,6 @@ struct MenuModelAgentsTests {
             lastConnectedAt: lastConnectedAt)
     }
 
-    // MARK: The menu
-
     @Test func agentsShowsInTheMenuAfterNewDriveOnceThisMacIsSetUp() async {
         let model = await started()
 
@@ -63,8 +60,6 @@ struct MenuModelAgentsTests {
         #expect(setUpModel.onboarding != nil)
         #expect(!setUpModel.menu.contains(.button("Agents…", .showAgents)))
     }
-
-    // MARK: The list
 
     @Test func theWindowListsEachAgentWithItsDrivesAccessAndLastConnection() async {
         client.haveAgents([
@@ -102,8 +97,6 @@ struct MenuModelAgentsTests {
 
         #expect(model.agents == .failed("the Coordinator is unreachable"))
     }
-
-    // MARK: New Agent
 
     @Test func newAgentOffersTheDrivesThisMacOpens() async {
         let model = await started()
@@ -191,8 +184,6 @@ struct MenuModelAgentsTests {
         #expect(model.agentProblem?.detail == "Clerk is down")
     }
 
-    // MARK: Remove
-
     @Test func removeTakesTheAgentOffTheList() async {
         let model = await started()
         await model.createAgent(named: "CI sandbox", drives: ["notes": .readWrite])
@@ -233,8 +224,6 @@ struct MenuModelAgentsTests {
         }
         #expect(still.count == 1)
     }
-
-    // MARK: Sign Out
 
     @Test func signingOutForgetsTheAgentsAndAnyTokenThatShows() async {
         let model = await started()

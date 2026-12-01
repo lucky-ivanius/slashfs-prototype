@@ -1,18 +1,12 @@
 import Foundation
 
-/// Whether the account's Drives are listed.
 public enum DrivesState: Equatable, Sendable {
-    /// Not signed in, or not asked yet.
     case notListed
-    /// Asking the Client.
     case listing
-    /// The Drives this Mac sees.
     case listed(DriveList)
-    /// The Client couldn't list them. It holds the Client's detail.
     case failed(String)
 }
 
-/// How the menu writes sizes and times.
 public struct MenuFormat: Sendable {
     public var locale: Locale
     public var timeZone: TimeZone
@@ -22,17 +16,14 @@ public struct MenuFormat: Sendable {
         self.timeZone = timeZone
     }
 
-    /// The user's own.
     public static var current: MenuFormat {
         MenuFormat(locale: .autoupdatingCurrent, timeZone: .autoupdatingCurrent)
     }
 
-    /// `bytes` as Finder writes a file's size, such as "12.4 MB".
     func size(_ bytes: UInt64) -> String {
         Int64(clamping: bytes).formatted(.byteCount(style: .file).locale(locale))
     }
 
-    /// The time of day of `date`, such as "10:41".
     func time(_ date: Date) -> String {
         var style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale)
         style.timeZone = timeZone
@@ -40,7 +31,6 @@ public struct MenuFormat: Sendable {
     }
 }
 
-/// Hands the Client's mount reports to the model, in the order the Client sends them.
 private final class MountUpdates: MountListener {
     let continuation: AsyncStream<[MountReport]>.Continuation
 
@@ -54,7 +44,6 @@ private final class MountUpdates: MountListener {
 }
 
 extension MountReport {
-    /// Whether the mount is over.
     var isOver: Bool {
         switch state {
         case .unmounted, .failed, .removed: true
@@ -62,7 +51,6 @@ extension MountReport {
         }
     }
 
-    /// Whether the Drive is mounted, so Finder can open it.
     var isMounted: Bool {
         switch state {
         case .mounted: true
@@ -71,11 +59,9 @@ extension MountReport {
     }
 }
 
-// MARK: - Drives and mounts
-
 extension MenuModel {
-    /// Mounts Drive `id` and remembers it for the next launch, or unmounts it and forgets
-    /// it. A Drive that won't unmount stays toggled on.
+    /// Mounts or unmounts the Drive and remembers it for the next launch. A Drive that won't
+    /// unmount stays toggled on
     public func setMounted(_ id: String, _ on: Bool) async {
         guard let client, case .signedIn = signIn, !isUnmountingAll else { return }
         problem = nil
@@ -94,23 +80,19 @@ extension MenuModel {
         }
     }
 
-    /// Opens Drive `id` in Finder, if it is mounted.
     public func openInFinder(_ id: String) {
         guard let report = mounts[id], report.isMounted else { return }
         openURL(URL(filePath: report.mountpoint, directoryHint: .isDirectory))
     }
 
-    /// Whether the menu bar icon shows a badge: while anything is not yet uploaded.
     public var showsBadge: Bool {
         mounts.values.contains { $0.pending }
     }
 
-    /// What VoiceOver says for the menu bar icon.
     public var iconDescription: String {
         showsBadge ? String(localized: "slashfs, uploading") : String(localized: "slashfs")
     }
 
-    /// Starts hearing the Client's mount reports.
     func watchMounts(_ client: any SlashfsClient) {
         let (stream, continuation) = AsyncStream.makeStream(of: [MountReport].self)
         updates = Task { [weak self] in
@@ -126,8 +108,6 @@ extension MenuModel {
         }
     }
 
-    /// Lists the Drives, and mounts the ones toggled on that aren't yet. `quietly`, as every
-    /// few minutes, the menu keeps the last list while it lists them, and if listing fails.
     func listDrives(quietly: Bool = false) async {
         guard let client else { return }
         if !quietly {
@@ -149,17 +129,14 @@ extension MenuModel {
         }
     }
 
-    /// Lists the Drives again without the menu showing it, as every few minutes: new
-    /// invitations show, Workspaces the user joined open once an Admin's app let them in, and
-    /// an Admin's app lets in the Members who joined.
+    /// Lists the Drives again without the menu showing it, so new invitations show and an
+    /// Admin's app lets in the Members who joined
     public func refresh() async {
         guard case .signedIn = signIn, onboarding == nil, !isUnmountingAll else { return }
         if case .listing = drives { return }
         await listDrives(quietly: true)
     }
 
-    /// Starts listing the Drives again every `refreshInterval`, for as long as the model
-    /// lives.
     func startRefreshing() {
         guard refreshing == nil else { return }
         let interval = refreshInterval
@@ -190,7 +167,6 @@ extension MenuModel {
         guard case .signedIn = signIn, !isUnmountingAll else { return }
         tellRemovals(in: reports, earlier: earlier)
         for report in reports where report.state == .unmounted && !endedHere.contains(report.driveId) {
-            // The app didn't unmount it, so the user did, as with Eject in Finder.
             if let before = earlier[report.driveId], !before.isOver, toggledOn.contains(report.driveId) {
                 remember(report.driveId, on: false)
             }
@@ -200,9 +176,6 @@ extension MenuModel {
         refreshRecoveryKeyReminderOnceMounted()
     }
 
-    /// Tells the user, once per mount, about each Drive the Client unmounted because the
-    /// account was removed from its Workspace, and stops mounting it. The Drives are listed
-    /// again, so the Workspace's go from the menu.
     private func tellRemovals(in reports: [MountReport], earlier: [String: MountReport]) {
         var removed = false
         for report in reports where report.state == .removed && earlier[report.driveId]?.state != .removed {
@@ -258,10 +231,7 @@ extension MenuModel {
     }
 }
 
-// MARK: - The menu's words for Drives
-
 extension MenuModel {
-    /// The top line: whether everything has reached 0G.
     var uploadEntries: [MenuEntry] {
         let reports = mounts.values
         if reports.contains(where: \.pending) {
@@ -279,9 +249,6 @@ extension MenuModel {
         }
     }
 
-    /// Each Drive with its state and its submenu, by name, or why there are none. Once the
-    /// account belongs to a shared Workspace, the Drives are grouped under each Workspace's
-    /// name, the personal one first.
     var driveEntries: [MenuEntry] {
         switch drives {
         case .notListed, .listing:
@@ -336,14 +303,12 @@ extension MenuModel {
         return .submenu(drive.name, subtitle: subtitle(on: on, report: report, id: drive.id), entries)
     }
 
-    /// Why Drive `id` didn't mount, if it didn't.
     func failure(of id: String) -> String? {
         if let failure = mountFailures[id] { return failure }
         if case .failed(let detail) = mounts[id]?.state { return detail }
         return nil
     }
 
-    /// The Drive's state, under its name.
     private func subtitle(on: Bool, report: MountReport?, id: String) -> String {
         if failure(of: id) != nil {
             return String(localized: "Couldn't mount")

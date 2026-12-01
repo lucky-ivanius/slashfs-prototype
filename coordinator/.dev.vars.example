@@ -1,19 +1,10 @@
-# Copy to .dev.vars (git-ignored) for local secrets when `vp dev` needs them.
-# Use Galileo-only values here: local development never talks to mainnet.
-# Deployed secrets are set per environment, never committed:
-#   vp exec wrangler secret put <NAME>                    # dev (Galileo)
-#   vp exec wrangler secret put <NAME> --env production   # production (mainnet)
-#
-# Required (wrangler.jsonc `secrets.required`):
+# Copy to .dev.vars. Galileo-only values, local dev never talks to mainnet
 
-# The hex private key of the sponsor wallet that pays for every 0G transaction
-# (SPEC §4.2). It exists only as a Cloudflare secret. Use a Galileo-only wallet here.
+# Hex private key of a Galileo-only sponsor wallet
 SPONSOR_PRIVATE_KEY=
 
-# The Clerk development instance's secret key (Clerk Dashboard > Configure > API keys),
-# which lets the Coordinator fetch the keys that sign sign-in tokens. Starts with sk_test_.
+# Clerk Dashboard > Configure > API keys, starts with sk_test_
 CLERK_SECRET_KEY=
-# The signing secret of the Clerk development instance's webhook endpoint (Clerk Dashboard >
-# Configure > Webhooks > the endpoint > Signing Secret), which checks that a webhook came
-# from Clerk. Starts with whsec_.
+
+# Clerk Dashboard > Configure > Webhooks > the endpoint > Signing Secret, starts with whsec_
 CLERK_WEBHOOK_SIGNING_SECRET=

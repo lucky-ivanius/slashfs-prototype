@@ -2,10 +2,6 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The menu bar item's icon, the /fs mark, with a badge while anything is not yet
-/// uploaded. It is drawn at launch, so it also has the model read whether this Mac is
-/// signed in, and opens the setup window, the wait for uploads and the Recovery Key whenever
-/// the model asks for them.
 struct MenuBarIcon: View {
     let model: MenuModel
 
@@ -30,8 +26,6 @@ struct MenuBarIcon: View {
 
     private static let plain = NSImage(resource: .menuBarIcon)
 
-    /// The mark with a dot at its top right, cut out of the mark so the two read apart. It
-    /// stays a template image, so macOS draws both in the menu bar's own colour.
     private static let badged: NSImage = {
         let mark = NSImage(resource: .menuBarIcon)
         let size = mark.size

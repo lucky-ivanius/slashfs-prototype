@@ -1,8 +1,3 @@
-//! Drive Key Generations through `slashfs-client`'s public API (issue #86, SPEC §5.6,
-//! ADR-0017): removing an Agent makes a Member's mount start a new generation, every mount
-//! takes it, and nothing Committed afterwards opens with the removed Agent's key. It runs
-//! against the in-memory Coordinator, the fake mount adapter and an in-RAM 0G.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +13,6 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 use slashfs_core::{CommitConfig, Head};
 
-/// Mount timings fast enough for tests. Commits start 20 ms after the last change.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -40,8 +34,6 @@ fn quick() -> Timings {
     }
 }
 
-/// One machine, a Mac or a sandbox: its mount table, its status sockets and a folder to
-/// mount in.
 struct Machine {
     env: Arc<MountEnv<Arc<FakeMounts>>>,
     mounts: Arc<FakeMounts>,
@@ -71,7 +63,6 @@ impl Machine {
         self.home.path().join("slashfs").join(name)
     }
 
-    /// Mounts `drive` through `directory`, a person's or an Agent's.
     fn mount(
         &self,
         storage: &Arc<FakeStorage>,
@@ -101,7 +92,6 @@ impl Machine {
     }
 }
 
-/// An Admin's account with Drive "Notes", on one Coordinator and one 0G.
 struct World {
     storage: Arc<FakeStorage>,
     directory: Arc<FakeDirectory>,
@@ -109,7 +99,6 @@ struct World {
     notes: NamedDrive,
 }
 
-/// An Agent of "Notes", and the Coordinator as its sandbox reaches it.
 struct Sandbox {
     id: [u8; 16],
     token: AgentToken,
@@ -129,7 +118,6 @@ impl World {
         }
     }
 
-    /// Makes a read-write Agent of "Notes", as "New Agent…" in the app does.
     fn make_agent(&self) -> Sandbox {
         let made = agents::create(
             self.directory.as_ref(),
@@ -151,7 +139,6 @@ impl World {
         agents::remove(self.directory.as_ref(), &self.notes.workspace_id, &agent.id).unwrap();
     }
 
-    /// "Notes" as a Mac of the account opens it now.
     fn open(&self) -> NamedDrive {
         drives::open(self.directory.as_ref(), &self.keys, "Notes").unwrap()
     }
@@ -164,7 +151,6 @@ impl World {
         self.directory.head(&self.notes.drive.id).unwrap()
     }
 
-    /// The Drive Key Generation "Notes" is at, and whether it needs a new one.
     fn generation(&self) -> (u32, bool) {
         let drive = self
             .directory
@@ -175,13 +161,11 @@ impl World {
         (drive.generation, drive.needs_generation)
     }
 
-    /// `name` in "Notes" at its Head now, read with `drive`'s keys.
     fn read_with(&self, drive: &NamedDrive, name: &str) -> slashfs_core::Result<Vec<u8>> {
         let head = self.head().expect("the Drive has a Head");
         slashfs_core::cat(self.storage.as_ref(), &drive.drive, head, name)
     }
 
-    /// Waits until `name` in "Notes" reads as `content` with the newest keys.
     fn wait_for(&self, name: &str, content: &[u8]) {
         eventually(&format!("{name} lands"), || {
             self.head().is_some()
@@ -224,17 +208,14 @@ fn removing_an_agent_makes_a_mounted_mac_start_a_new_generation_the_agent_cant_o
     mac.save("Notes", "after.txt", b"after the removal");
     world.wait_for("after.txt", b"after the removal");
 
-    // The key the removed Agent kept opens nothing Committed since.
     assert!(world.read_with(&kept_by_leaving, "after.txt").is_err());
     assert!(world.read_with(&kept_by_leaving, "before.txt").is_err());
-    // The newest key still opens what was Committed before.
     let newest = world.open();
     assert_eq!(newest.generation, 2);
     assert_eq!(
         world.read_with(&newest, "before.txt").unwrap(),
         b"before the removal"
     );
-    // The Agent left was sealed the new generation.
     let theirs = agents::open(staying.directory.as_ref(), &staying.token, "Notes").unwrap();
     assert_eq!(theirs.generation, 2);
     assert_eq!(
@@ -310,7 +291,6 @@ fn a_commit_made_before_the_mount_hears_of_the_new_generation_is_sealed_again_an
         agents::open(leaving.directory.as_ref(), &leaving.token, "Notes").unwrap();
     let mac = Machine::new();
     let mount = mac.mount(&world.storage, world.members_directory(), world.open());
-    // The Mac hears nothing: the new generation is made elsewhere.
     world.directory.cut_live_sync();
     world.remove(&leaving);
     let elsewhere = world.open();

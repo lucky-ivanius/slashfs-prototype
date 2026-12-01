@@ -1,19 +1,10 @@
-/**
- * Test sign-in tokens shaped like Clerk's OAuth access tokens (RFC 9068 JWTs), signed with
- * the per-run key pair that vite.config.ts puts in the test bindings, and a stand-in for
- * the Clerk Backend API endpoint that serves the matching public key.
- */
-
 import { env } from "cloudflare:workers";
 import { SignJWT, importPKCS8 } from "jose";
 
 type TokenOptions = {
   clientId?: string;
-  /** Seconds from now until the token expires; negative for an expired token. */
   expiresIn?: number;
-  /** Sign with a different PKCS#8 key than the one the Coordinator trusts. */
   signingKey?: string;
-  /** More claims, such as the Organization Clerk names in some tokens. */
   extraClaims?: Record<string, unknown>;
 };
 
@@ -23,13 +14,8 @@ export function testBinding(name: TestBinding): string {
   return (env as unknown as Record<TestBinding, string>)[name];
 }
 
-/** Where `@clerk/backend` fetches the instance's signing keys. */
 const CLERK_JWKS_URL = "https://api.clerk.com/v1/jwks";
 
-/**
- * Wraps a `fetch` so that Clerk's JWKS endpoint answers with the test key, and every other
- * request goes to `next`.
- */
 export function withClerkJwks(next: typeof fetch): typeof fetch {
   return async (input, init) => {
     const request = new Request(input, init);
@@ -62,7 +48,6 @@ export async function signInToken(userId: string, options: TokenOptions = {}): P
     .sign(key);
 }
 
-/** A fresh PKCS#8 RS256 private key that the Coordinator has never seen. */
 export async function foreignSigningKey(): Promise<string> {
   const pair = (await crypto.subtle.generateKey(
     {

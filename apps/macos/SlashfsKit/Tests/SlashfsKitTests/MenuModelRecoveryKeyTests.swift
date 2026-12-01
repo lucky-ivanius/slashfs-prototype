@@ -2,7 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// "Show Recovery Key" in Settings and the reminder to copy it (SPEC §5.8, ADR-0019).
 @MainActor
 struct MenuModelRecoveryKeyTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -24,8 +23,6 @@ struct MenuModelRecoveryKeyTests {
         await model.start()
         return model
     }
-
-    // MARK: The Recovery Key screen
 
     @Test func itShowsTheWordsAndTheCodeOnceTheOwnerConfirms() async {
         let model = await started()
@@ -140,8 +137,6 @@ struct MenuModelRecoveryKeyTests {
         #expect(model.recoveryKey == nil)
     }
 
-    // MARK: The reminder
-
     @Test func withOnlyOneMacTheMenuRemindsTheUserToCopyTheirKey() async {
         client.reminds(true)
 
@@ -170,7 +165,6 @@ struct MenuModelRecoveryKeyTests {
         let model = await started()
         #expect(model.remindsOfRecoveryKey)
 
-        // Another Mac mounts a Drive; this Mac hears it the next time it lists the Drives.
         client.reminds(false)
         let relaunched = await started()
 
@@ -183,7 +177,6 @@ struct MenuModelRecoveryKeyTests {
         let model = await started()
         #expect(model.remindsOfRecoveryKey)
 
-        // This Mac is the account's second: its mount records its device ID.
         client.reminds(false)
         client.report("work", .mounted)
 

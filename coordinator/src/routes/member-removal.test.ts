@@ -19,7 +19,6 @@ import {
   sharedWorkspace,
 } from "../test/workspaces.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -39,7 +38,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Alice, the Admin, and Bob, a Member, of a shared Workspace with one Drive. */
 async function team() {
   const alice = await newAccount(clerk, "removal");
   const bob = await newAccount(clerk, "removal");
@@ -49,7 +47,6 @@ async function team() {
   return { alice, bob, workspaceId, drive };
 }
 
-/** Takes `member` out of the Organization in Clerk's dashboard, which sends the webhook. */
 async function removeInClerk(workspaceId: string, member: Account): Promise<Response> {
   clerk.removeMember(workspaceId, member.userId);
   return sendWebhook(membershipDeleted(workspaceId, member.userId));
@@ -58,7 +55,6 @@ async function removeInClerk(workspaceId: string, member: Account): Promise<Resp
 describe("POST /v1/webhooks/clerk", () => {
   it("refuses a removed Member at once, though Clerk's earlier answer is still kept", async () => {
     const { bob, workspaceId, drive } = await team();
-    // Bob's membership is now kept for 5 minutes.
     expect((await call("GET", `/v1/drives/${drive}`, bob)).status).toBe(200);
 
     clerk.removeMember(workspaceId, bob.userId);
@@ -117,10 +113,8 @@ describe("POST /v1/webhooks/clerk", () => {
     const { alice, bob, workspaceId, drive } = await team();
     const id = messageId();
     await removeInClerk(workspaceId, bob);
-    // Bob is added back after the removal; the removal sent again must not take him out.
     const removed = await sendWebhook(membershipDeleted(workspaceId, bob.userId), { id });
     expect(removed.status).toBe(204);
-    // Alice's app makes the new Workspace Key, then lets Bob back in under it.
     const made = await call("POST", `/v1/workspaces/${workspaceId}/generations`, {
       ...alice,
       body: nextWorkspaceKey(2, [alice]),
@@ -140,7 +134,6 @@ describe("POST /v1/webhooks/clerk", () => {
     const { alice, bob, workspaceId, drive } = await team();
     await call("GET", `/v1/drives/${drive}`, bob);
 
-    // Clerk still counts Bob, as when he was added back before a late webhook arrived.
     const sent = await sendWebhook(membershipDeleted(workspaceId, bob.userId));
 
     expect(sent.status).toBe(204);
@@ -164,10 +157,8 @@ describe("POST /v1/webhooks/clerk", () => {
   });
 });
 
-/** What a Live Sync socket heard, and how it was closed, once it closes. */
 type Heard = { messages: unknown[]; closed: Promise<number> };
 
-/** Opens a Live Sync socket on Drive `id` as `account`, and collects what it hears. */
 async function listen(account: Account, id: Hex): Promise<Heard> {
   const response = await exports.default.fetch(`https://coordinator.test/v1/drives/${id}/live`, {
     headers: { authorization: account.authorization, upgrade: "websocket" },
@@ -185,7 +176,6 @@ async function listen(account: Account, id: Hex): Promise<Heard> {
   return { messages, closed };
 }
 
-/** Waits until `heard` has `count` messages, failing the test after a second. */
 async function until(heard: Heard, count: number): Promise<void> {
   const giveUp = Date.now() + 1000;
   while (heard.messages.length < count) {
@@ -205,7 +195,6 @@ type Listed = {
   members?: { userId: string; publicKey: Hex }[];
 };
 
-/** The Workspace `workspaceId` as `account` lists it. */
 async function workspaceOf(account: Account, workspaceId: string): Promise<Listed | undefined> {
   const listed = (await (await call("GET", "/v1/workspaces", account)).json()) as {
     workspaces: Listed[];
@@ -213,7 +202,6 @@ async function workspaceOf(account: Account, workspaceId: string): Promise<Liste
   return listed.workspaces.find((w) => w.workspaceId === workspaceId);
 }
 
-/** Alice, the Admin, Bob and Carol, Members, of a shared Workspace with one Drive. */
 async function team3() {
   const { alice, bob, workspaceId, drive } = await team();
   const carol = await newAccount(clerk, "removal");
@@ -221,7 +209,6 @@ async function team3() {
   return { alice, bob, carol, workspaceId, drive };
 }
 
-/** The next generation of the Workspace Key, sealed to `members`. */
 function nextWorkspaceKey(generation: number, members: Account[]) {
   return {
     generation,
@@ -380,8 +367,6 @@ describe("POST /v1/workspaces/:workspaceId/generations", () => {
 
   it("is sealed only to the Members Clerk still counts, though a webhook was missed", async () => {
     const { alice, bob, carol, workspaceId } = await team3();
-    // Carol leaves in Clerk, and her webhook never arrives. What Clerk said about her when
-    // she joined runs out.
     clerk.removeMember(workspaceId, carol.userId);
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
     await removeInClerk(workspaceId, bob);
@@ -418,7 +403,6 @@ describe("POST /v1/workspaces/:workspaceId/generations", () => {
 });
 
 describe("a Drive's next generation after a removal", () => {
-  /** The next Drive Key Generation of a Drive at generation 1, wrapped under `workspaceGeneration`. */
   function nextDriveKey(workspaceGeneration?: number) {
     return {
       generation: 2,

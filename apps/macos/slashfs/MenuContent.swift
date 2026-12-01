@@ -2,8 +2,6 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The menu bar menu: the model's items, then Settings and Quit. It is a native menu, so
-/// labels show as disabled items and keyboard and VoiceOver users get the menu they know.
 struct MenuContent: View {
     let model: MenuModel
 
@@ -15,13 +13,10 @@ struct MenuContent: View {
         Divider()
         Button("Settings…") {
             openSettings()
-            // A menu bar app isn't active, so its window would open behind the others.
             NSApplication.shared.activate()
         }
         .keyboardShortcut(",")
         Button("Quit slashfs") {
-            // The app delegate has every Drive upload what it has left first, in the wait
-            // window, as for a Quit from anywhere else.
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
@@ -62,7 +57,6 @@ struct MenuContent: View {
     }
 }
 
-/// Menu items for `entries`, submenus included.
 private struct MenuEntries: View {
     let entries: [MenuEntry]
     let perform: (MenuAction) -> Void
@@ -84,7 +78,6 @@ private struct MenuEntries: View {
                 .disabled(action == nil)
             case .submenu(let title, let subtitle, let entries):
                 Menu {
-                    // A submenu holds the same kinds of entries, so the view nests itself.
                     AnyView(MenuEntries(entries: entries, perform: perform))
                 } label: {
                     Text(verbatim: title)

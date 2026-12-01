@@ -2,39 +2,21 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The look of the app's own windows, from slashfs.com's design system (DESIGN.md in the
-/// slashfs-website repo): a dark ground, ink-tinted greys, 8% hairlines, and one lime
-/// action per screen. The menu stays a native menu and takes none of this.
 enum Brand {
-    /// The lime of the logo's slash. It fills the one primary button per screen and nothing
-    /// larger; text on it is `ground`.
     static let lime = Color(red: 0xCC / 255, green: 1, blue: 0)
-    /// The window's ground.
     static let ground = Color(red: 0x03 / 255, green: 0x08 / 255, blue: 0x0A / 255)
-    /// The one raised surface: cards, always edged with `hairline`.
     static let lifted = Color(red: 0x08 / 255, green: 0x0D / 255, blue: 0x0F / 255)
-    /// Headings and primary text.
     static let ink = Color(red: 0xFC / 255, green: 0xFC / 255, blue: 0xFE / 255)
-    /// Reading text and labels. 7.8:1 on the ground.
     static let ash = Color(red: 0x9F / 255, green: 0xA1 / 255, blue: 0xA3 / 255)
-    /// Every border.
     static let hairline = ink.opacity(0.08)
-    /// The hover fill of outline buttons and cards.
     static let hoverVeil = ink.opacity(0.04)
-    /// The border of outline buttons, at 3:1 on the ground.
     static let controlEdge = ink.opacity(0.36)
-    /// What went wrong. macOS's own red, lifted for the dark ground.
     static let problem = Color(red: 1, green: 0.42, blue: 0.38)
 
-    /// The UI's ease-out, for state changes the user caused.
     static let easeOut = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
-    /// The step change in the setup window.
     static let stepChange = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.26)
 }
 
-/// A 36pt button with a 6pt radius that scales to 0.97 while pressed. `.primary` is lime
-/// with dark text, for the one main action on a screen; `.outline` is the ground with a
-/// control edge.
 struct BrandButtonStyle: ButtonStyle {
     enum Kind { case primary, outline }
 
@@ -76,8 +58,6 @@ extension ButtonStyle where Self == BrandButtonStyle {
     static var outline: BrandButtonStyle { BrandButtonStyle(kind: .outline) }
 }
 
-/// A field on the dark ground: the lifted surface and a border that turns lime while it
-/// has the focus.
 struct BrandFieldStyle: ViewModifier {
     var isFocused: Bool
 
@@ -93,7 +73,6 @@ struct BrandFieldStyle: ViewModifier {
     }
 }
 
-/// A field's border: the control edge, or a 2pt lime ring while it has the focus.
 struct FieldBorder: View {
     var isFocused: Bool
 
@@ -103,7 +82,6 @@ struct FieldBorder: View {
     }
 }
 
-/// A button's title, with a spinner before it while its action waits for the Client.
 struct BusyLabel: View {
     let title: String
     let isBusy: Bool
@@ -119,15 +97,12 @@ struct BusyLabel: View {
 }
 
 extension OpenWindowAction {
-    /// Opens window `id` in front. A menu bar app isn't active, so its window would open
-    /// behind the others.
     @MainActor func inFront(id: String) {
         self(id: id)
         NSApplication.shared.activate()
     }
 }
 
-/// A problem: what went wrong in a line, and what to do about it under it.
 struct ProblemText: View {
     let title: String
     let detail: String?
@@ -159,7 +134,6 @@ struct ProblemText: View {
     }
 }
 
-/// A 1pt line between rows, at the hairline's 8% of the ink.
 struct Hairline: View {
     var body: some View {
         Rectangle()

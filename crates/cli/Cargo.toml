@@ -11,25 +11,18 @@ name = "slashfs"
 path = "src/main.rs"
 
 [features]
-# Commands default to 0G mainnet instead of Galileo. The published Linux CLI is built with it.
 mainnet = []
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 slashfs-core.workspace = true
-# Sign-in, Drives and mounts, shared with the macOS app (ADR-0013).
 slashfs-client.workspace = true
-# `mount` turns Ctrl-C and SIGTERM into unmounting.
 tokio = { version = "1", features = ["rt", "macros", "signal"] }
-# Server warnings to stderr. Never to a file (SPEC §1), and never file names (SPEC §10).
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
-# The commands only the internal macOS CLI has.
 [target.'cfg(target_os = "macos")'.dependencies]
-# The sign-in session and the Master Key live in the macOS Keychain, never in a file.
 security-framework = "3"
-# `slashfs recover` reads the Recovery Key from the terminal without echoing it.
 rpassword = "7"
 
 [dev-dependencies]

@@ -1,7 +1,3 @@
-//! Tests for the Drive view behind the mount, as it reads (issue #6, SPEC §5.4). They run
-//! against the in-RAM fake 0G, wrapped so a test can see every range the reader fetched
-//! and can stall the store to simulate a cut network.
-
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +6,6 @@ use slashfs_core::storage::{Storage, TxSeq, fake::FakeStorage};
 use slashfs_core::view::{DriveView, FETCH_WORKERS, NodeKind, ReaderConfig};
 use slashfs_core::{Drive, Error, Head, SourceDir, seed};
 
-/// A deterministic pseudo-random byte stream, so FastCDC finds several cut points.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed | 1;
     let mut out = Vec::with_capacity(len);
@@ -23,17 +18,13 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// The fake 0G, plus a log of every range read from it, the most reads that were ever in
-/// progress at once, and a switch that stalls reads.
 #[derive(Default)]
 struct Recording {
     inner: FakeStorage,
     reads: Mutex<Vec<Location>>,
     stalled: Mutex<bool>,
     unstalled: Condvar,
-    /// `(in progress now, most ever)`.
     concurrency: Mutex<(usize, usize)>,
-    /// How long each read takes, on top of a fixed 2 ms.
     latency: Mutex<Duration>,
 }
 
@@ -76,8 +67,6 @@ impl Storage for Recording {
             stalled = self.unstalled.wait(stalled).unwrap();
         }
         drop(stalled);
-        // Hold the read open briefly, as a network round trip would, so overlapping
-        // reads really overlap.
         let latency = *self.latency.lock().unwrap();
         std::thread::sleep(Duration::from_millis(2) + latency);
         self.reads.lock().unwrap().push(Location {
@@ -91,7 +80,6 @@ impl Storage for Recording {
     }
 }
 
-/// A Drive with a large file, a small file, an empty file and a sub-folder.
 struct Fixture {
     store: Arc<Recording>,
     drive: Drive,
@@ -128,11 +116,8 @@ fn reader(f: &Fixture, config: ReaderConfig) -> DriveView<Recording> {
     DriveView::new(Arc::clone(&f.store), &f.drive, Some(f.head), config)
 }
 
-/// Every Chunk location in the Drive, in file order per file, read straight from storage.
 struct Layout {
-    /// Chunk locations of each file, by path.
     files: Vec<(String, Vec<(Location, u64)>)>,
-    /// Folder node locations other than the root, by path.
     folders: Vec<(String, Location)>,
 }
 
@@ -256,12 +241,10 @@ fn reads_at_and_past_the_end_of_a_file_fetch_nothing_more() {
     let small = r.lookup(r.root(), "small.txt").expect("lookup");
     let empty = r.lookup(r.root(), "empty.dat").expect("lookup");
 
-    // A read that runs off the end is cut short and flagged as end of file.
     let (tail, eof) = r.read(small, 3_990, 1024 * 1024).expect("tail read");
     assert_eq!(tail, &f.small[3_990..]);
     assert!(eof);
 
-    // Quick Look reads up to 1 MiB past the end of small files (spike #1).
     f.store.clear();
     assert_eq!(
         r.read(small, 4_000, 128 * 1024).expect("past end"),
@@ -275,7 +258,6 @@ fn reads_at_and_past_the_end_of_a_file_fetch_nothing_more() {
     assert_eq!(f.store.reads(), vec![]);
 }
 
-/// Waits up to 2 s for `cond`, since read-ahead runs in the background.
 fn eventually(cond: impl Fn() -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < until {
@@ -287,7 +269,6 @@ fn eventually(cond: impl Fn() -> bool) -> bool {
     cond()
 }
 
-/// The index of the Chunk holding byte `pos` of a file with these Chunks.
 fn chunk_index_at(chunks: &[(Location, u64)], pos: u64) -> usize {
     let mut start = 0;
     for (i, (_, len)) in chunks.iter().enumerate() {
@@ -325,7 +306,6 @@ fn sequential_reads_fetch_the_next_four_chunks_ahead() {
         "read-ahead went further than 4 Chunks"
     );
 
-    // The Chunks fetched ahead are then served from RAM.
     f.store.clear();
     let ahead_start: u64 = chunks[..=last].iter().map(|c| c.1).sum();
     r.read(big, ahead_start, MIB)
@@ -376,7 +356,6 @@ fn a_read_that_0g_does_not_answer_times_out_and_the_late_chunk_is_still_cached()
         "timed out after {waited:?}"
     );
 
-    // The network comes back: the fetch that timed out finishes and fills the cache.
     f.store.stall(false);
     assert!(
         eventually(|| r.read(big, 0, 4096).is_ok()),
@@ -411,7 +390,6 @@ fn a_full_read_cache_evicts_the_least_recently_used_chunk() {
     assert!(chunks.len() > 9, "fixture too small for this test");
     let start_of = |i: usize| chunks[..i].iter().map(|c| c.1).sum::<u64>();
     let picked = [0, 3, 6, 9];
-    // Room for the last three picked Chunks, not all four.
     let capacity = picked[1..].iter().map(|&i| chunks[i].1).sum();
     let r = reader(
         &f,
@@ -437,8 +415,6 @@ fn a_full_read_cache_evicts_the_least_recently_used_chunk() {
 
 #[test]
 fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
-    // The macOS client retries a READ that failed with EIO straight away. Waiting out a
-    // second deadline would double what the app waits (seen on a real mount, issue #6).
     let f = fixture();
     let r = reader(&f, short_deadline());
     let big = r.lookup(r.root(), "big.bin").expect("lookup");
@@ -449,7 +425,6 @@ fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
     let retry = r.read(big, 0, 4096);
     let retry_took = retried.elapsed();
 
-    // Once a deadline has passed since giving up, a read waits for 0G again.
     std::thread::sleep(Duration::from_millis(350));
     let later = Instant::now();
     let late = r.read(big, 0, 4096);
@@ -457,8 +432,6 @@ fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
     f.store.stall(false);
 
     assert!(matches!(retry, Err(Error::Timeout)), "got {retry:?}");
-    // The retry waits an eighth of the deadline, 37.5 ms. Allowing up to half the deadline
-    // leaves room for a busy CI runner and still tells it from a second full deadline.
     assert!(
         retry_took < Duration::from_millis(150),
         "the retry waited {retry_took:?}"
@@ -472,8 +445,6 @@ fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
 
 #[test]
 fn listing_a_folder_of_many_files_keeps_the_number_of_fetches_in_flight_bounded() {
-    // A photo folder can hold thousands of files, and a listing fetches each one's
-    // Chunk-list node. Starting them all at once would start thousands of threads.
     let mut root = SourceDir::new();
     for i in 0..300 {
         root.insert_file(format!("img-{i:04}.jpg"), bytes(i, 64));
@@ -498,8 +469,6 @@ fn listing_a_folder_of_many_files_keeps_the_number_of_fetches_in_flight_bounded(
 
 #[test]
 fn a_read_someone_waits_for_goes_ahead_of_queued_read_ahead() {
-    // Read-ahead can queue more fetches than there are workers. A read that a caller is
-    // waiting for must not queue behind them, or it misses its deadline (seen on Galileo).
     let f = fixture();
     let layout = layout(&f);
     let chunks = layout.chunks_of("big.bin");
@@ -513,14 +482,9 @@ fn a_read_someone_waits_for_goes_ahead_of_queued_read_ahead() {
         },
     );
     let big = r.lookup(r.root(), "big.bin").expect("lookup");
-    // Both reads stay inside the first Chunk, so only the first fetches anything.
     let first_len = u32::try_from(chunks[0].1).unwrap();
     r.read(big, 0, first_len - 1).expect("first read");
 
-    // From here each fetch takes 300 ms, so all four read-ahead fetches the sequential
-    // read starts are slow. Queued behind them, the far read would wait at least
-    // 5 x 300 ms, past its 1 s deadline. Ahead of them it waits for the fetch the worker
-    // is on and its own, about 600 ms.
     *f.store.latency.lock().unwrap() = Duration::from_millis(300);
     r.read(big, u64::from(first_len - 1), 1)
         .expect("sequential read");

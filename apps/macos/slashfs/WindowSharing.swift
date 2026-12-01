@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Keeps the window out of screenshots and screen sharing while `hidesWindow`.
+/// Keeps the window out of screenshots and screen sharing while `hidesWindow`
 struct WindowSharing: NSViewRepresentable {
     let hidesWindow: Bool
 

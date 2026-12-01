@@ -9,10 +9,6 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 slashfs-core.workspace = true
-# Sign-in: OAuth 2.0 with PKCE against Clerk (SPEC §4.2). The same reqwest release as
-# slashfs-core and slashfs-zg, so there is one HTTP stack. `form` posts the token request;
-# `blocking` because sign-in and the Drive calls are synchronous; `json` reads Clerk's
-# userinfo answer.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,28 +17,19 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
-# The Recovery Key's 24 words are the Master Key as a BIP39 mnemonic (SPEC §5.1, ADR-0019).
 bip39 = { version = "3", default-features = false, features = ["std"] }
-# The Coordinator client is async; the Drive calls are not. A runtime runs its calls. A mount's
-# status socket answers on a runtime of its own, and the NFS server runs on another.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util"] }
-# Warnings a front end need not show, such as a memory-pressure watcher that could not
-# start. Never with file names (SPEC §10). The crate installs no subscriber.
 tracing = "0.1"
 
-# The macOS implementations of the platform traits: the loopback NFS mount (ADR-0001), the
-# memory-pressure sysctl, and the user's temporary folder.
 [target.'cfg(target_os = "macos")'.dependencies]
 slashfs-nfs.workspace = true
 nfsserve = "0.11"
 libc = "0.2"
 
-# The Linux implementations: the FUSE mount and the cgroup-aware RAM size and pressure.
 [target.'cfg(target_os = "linux")'.dependencies]
 slashfs-fuse.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-# A local fake Clerk and Coordinator.
 mockito = "1.7"
 tempfile = "3"

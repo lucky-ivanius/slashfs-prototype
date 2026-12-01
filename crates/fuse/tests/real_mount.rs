@@ -1,18 +1,3 @@
-//! Tests through a real FUSE mount (issue #85): the Linux kernel's FUSE client, `git` and the
-//! usual file calls against a Drive kept in the in-RAM fake 0G, with no Coordinator.
-//!
-//! They are ignored by default, like the NFS ones: they need `/dev/fuse`, permission to
-//! mount (root, or `fusermount3` from the fuse3 package) and `git` on the `PATH`. CI runs
-//! them in the `rust-linux` job. Run them by hand with:
-//!
-//! ```sh
-//! cargo test -p slashfs-fuse --test real_mount -- --ignored --test-threads=1
-//! ```
-//!
-//! A remount here is what `slashfs unmount` and `slashfs mount` do: unmount, wait until
-//! everything is Committed, then serve a fresh view from the new Head with nothing kept
-//! in RAM.
-
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -27,7 +12,6 @@ use slashfs_core::view::{DriveView, Heard, ReaderConfig};
 use slashfs_core::{CommitConfig, CommitRecord, Committer, Drive, Error, Head, HeadStore};
 use slashfs_fuse::mount::{self, Served, State};
 
-/// The Drive's Head as its Durable Object keeps it: moved only by compare-and-swap.
 #[derive(Default)]
 struct Heads(Mutex<Option<Head>>);
 
@@ -63,7 +47,6 @@ impl HeadStore for Heads {
     }
 }
 
-/// A Drive that outlives its mounts.
 struct Backend {
     store: Arc<FakeStorage>,
     heads: Arc<Heads>,
@@ -88,7 +71,6 @@ impl Backend {
     }
 }
 
-/// One mount of the Drive: its view, its Committer, the FUSE session and the mountpoint.
 struct Mount {
     view: Arc<DriveView<FakeStorage>>,
     committer: Option<Committer<FakeStorage>>,
@@ -96,7 +78,6 @@ struct Mount {
     dir: PathBuf,
 }
 
-/// Commits after half a second of quiet, so the tests do not wait SPEC's 2 s.
 fn quick() -> CommitConfig {
     CommitConfig {
         idle: Duration::from_millis(500),
@@ -106,12 +87,10 @@ fn quick() -> CommitConfig {
 }
 
 impl Mount {
-    /// Serves the Drive as of its Head and mounts it at `dir`.
     fn new(backend: &Backend, dir: &Path) -> Self {
         Self::with(backend, dir, false)
     }
 
-    /// [`Mount::new`], read-only if `read_only`, as a read-only Agent's mount is.
     fn with(backend: &Backend, dir: &Path, read_only: bool) -> Self {
         let mut view = DriveView::new(
             Arc::clone(&backend.store),
@@ -142,7 +121,6 @@ impl Mount {
         self.dir.join(rel)
     }
 
-    /// Waits until everything saved so far is Committed, and returns the last Commit.
     fn settle(&self) -> Option<CommitRecord> {
         assert!(
             self.view.wait_until_committed(Duration::from_secs(60)),
@@ -152,7 +130,6 @@ impl Mount {
         self.view.status().last_commit
     }
 
-    /// Unmounts, Commits everything Pending, and mounts the Drive again from its Head.
     fn remount(mut self, backend: &Backend) -> Self {
         self.unmount();
         let dir = self.dir.clone();
@@ -221,7 +198,6 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// This repository, which the `git clone` test copies.
 fn this_repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -263,7 +239,6 @@ fn the_drive_shows_in_the_mount_table_as_a_slashfs_fuse_mount() {
     let listed = mount::mounted_at(dir.path()).unwrap().expect("listed");
 
     assert!(listed.is_drive(), "{listed:?}");
-    // `fuse.slashfs` through `fusermount3`; plain `fuse` when root mounts with mount(2).
     assert!(
         ["fuse", "fuse.slashfs"].contains(&listed.fs_type.as_str()),
         "{listed:?}"
@@ -326,7 +301,6 @@ fn moving_a_folder_of_many_files_through_the_mount_is_one_commit_with_no_file_co
     let last = m.settle().unwrap();
     assert_eq!(backend.store.commits().len(), commits + 1);
     assert_eq!(last.new_chunks, 0, "{last:?}");
-    // The root and `archive`: the moved folder and its files stay where they are.
     assert_eq!(last.nodes, 2, "{last:?}");
     let m = m.remount(&backend);
     assert_eq!(names(dir.path()), ["archive"]);
@@ -346,7 +320,6 @@ fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_beh
     fs::write(m.path("notes.md"), b"first draft").unwrap();
     let m = m.remount(&backend);
 
-    // An app that still has the original open while it saves, as editors do.
     let mut original = fs::File::open(m.path("notes.md")).unwrap();
     fs::write(m.path(".notes.md.swp"), b"final version").unwrap();
     fs::rename(m.path(".notes.md.swp"), m.path("notes.md")).unwrap();
@@ -362,8 +335,6 @@ fn a_save_renamed_over_an_open_original_keeps_it_readable_and_leaves_nothing_beh
     drop(original);
 
     let m = m.remount(&backend);
-    // Nothing is left over from the save, such as the hidden name the original had while
-    // it was open.
     assert_eq!(names(dir.path()), ["notes.md"]);
     assert_eq!(fs::read(m.path("notes.md")).unwrap(), b"final version");
 }
@@ -383,7 +354,6 @@ fn a_file_removed_while_open_can_still_be_read_and_written_until_it_closes() {
         .open(m.path("tmp/scratch"))
         .unwrap();
     fs::remove_file(m.path("tmp/scratch")).unwrap();
-    // Its folder empties, as it would on a local disk.
     fs::remove_dir(m.path("tmp")).unwrap();
     open.write_all(b", and more").unwrap();
     open.seek(SeekFrom::Start(0)).unwrap();
@@ -463,9 +433,6 @@ fn a_file_another_writer_changes_reads_anew_through_the_mount_even_while_open() 
     open.read_to_string(&mut read).unwrap();
     assert_eq!(read, "first!");
 
-    // Another writer, with a view of its own, changes the file to the same size and
-    // Commits; Live Sync then tells this mount what the Head is, as it does once the
-    // mount's own Commit has landed.
     let other = Arc::new(DriveView::new(
         Arc::clone(&backend.store),
         &backend.drive,
@@ -484,11 +451,8 @@ fn a_file_another_writer_changes_reads_anew_through_the_mount_even_while_open() 
     assert!(other.wait_until_committed(Duration::from_secs(30)));
     committer.stop();
     m.view.follow(Heard::Current(backend.heads.get())).unwrap();
-    // Once the kernel's cached attributes expire.
     std::thread::sleep(Duration::from_millis(1500));
 
-    // Through the handle opened before, first: a fresh open would drop the cached pages
-    // anyway.
     open.seek(SeekFrom::Start(0)).unwrap();
     read.clear();
     open.read_to_string(&mut read).unwrap();

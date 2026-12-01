@@ -1,49 +1,22 @@
-//! The boundary between the engine and 0G Storage (SPEC §4.1).
-//!
-//! The engine never talks to 0G directly. It commits Packs and reads byte ranges from
-//! them through the [`Storage`] trait. The [`zero_g`] implementation talks to 0G through
-//! `slashfs-zg`, slashfs's own 0G client (ADR-0007); the [`fake`] implementation keeps Packs
-//! in RAM so the engine's tests run without the network (an issue #5 acceptance
-//! criterion).
-//!
-//! Reads are expressed as byte ranges within a Pack. Because 0G serves data in 256 KiB
-//! segments built from 256-byte sectors (SPEC §7), a range is planned into the segments
-//! that cover it (see [`plan_segments`]) so a read fetches only the covering segments,
-//! never the whole Pack (SPEC §5.4).
-
 use crate::error::Result;
 use crate::pack::Pack;
 
-/// Bytes per 0G flow entry (sector): 256 bytes (SPEC §7).
 pub const SECTOR_SIZE: u64 = 256;
-/// Sectors per 256 KiB segment (SPEC §7).
 pub const SECTORS_PER_SEGMENT: u64 = 1024;
-/// Bytes per 0G segment: 256 KiB (SPEC §7).
 pub const SEGMENT_SIZE: u64 = SECTOR_SIZE * SECTORS_PER_SEGMENT;
 
-/// Where a Pack landed on 0G: the Flow transaction sequence number that names it.
-///
-/// A Manifest reference locates data by this sequence number plus an offset and length
-/// within the Pack (SPEC §5.3).
+/// The Flow transaction sequence number that names a Pack on 0G
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TxSeq(pub u64);
 
-/// One storage-node segment request covering part of a byte range (SPEC §5.4).
-///
-/// `skip`/`take` carve the requested bytes out of the segment-aligned response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentRequest {
-    /// The Pack-local segment index to fetch.
     pub segment: u64,
-    /// Bytes to drop from the front of the segment.
     pub skip: u64,
-    /// Bytes to keep after `skip`.
     pub take: u64,
 }
 
-/// Maps the byte range `[offset, offset + length)` within a Pack to the segment
-/// requests that cover it, split so no request crosses a 256 KiB segment boundary
-/// (each segment is served by its own storage-node RPC, SPEC §5.4).
+/// Splits a byte range of a Pack into requests that each stay inside one 256 KiB segment
 #[must_use]
 pub fn plan_segments(offset: u64, length: u64) -> Vec<SegmentRequest> {
     let mut reqs = Vec::new();
@@ -63,39 +36,12 @@ pub fn plan_segments(offset: u64, length: u64) -> Vec<SegmentRequest> {
     reqs
 }
 
-/// The 0G Storage backend the engine commits Packs to and reads ranges from.
-///
-/// It is synchronous so the engine stays simple and can be mocked; the real 0G backend
-/// ([`zero_g`]) bridges to the async `slashfs-zg` client internally.
-///
-/// 0G assigns a Pack's transaction sequence number when the Commit's transaction lands,
-/// not before. Manifest nodes therefore point into their own Commit with Pack-relative
-/// references (see [`crate::manifest::PackRef`]), and the engine learns the absolute
-/// numbers from [`commit`](Storage::commit).
+/// The 0G backend the engine commits Packs to and reads ranges from. Its calls block
 pub trait Storage {
-    /// Commits a Drive's Packs in one 0G transaction and returns their sequence numbers.
-    ///
-    /// Several Packs in one Commit are submitted together with `batchSubmit` (SPEC §5.2,
-    /// ADR-0004), so they get consecutive sequence numbers. Each Pack carries the
-    /// `drive_id` as its 0G tag so a lost Head can be rebuilt from the chain (SPEC §5.3).
-    /// The returned numbers line up with `packs` in order. The call returns once every
-    /// Pack can be read back.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Storage`](crate::error::Error::Storage) if the submission or
-    /// upload fails.
+    /// Submits a Drive's Packs in one 0G transaction tagged with `drive_id`, and returns once each
+    /// Pack can be read back. The sequence numbers are consecutive, in `packs` order
     fn commit(&self, drive_id: &[u8; 32], packs: &[Pack]) -> Result<Vec<TxSeq>>;
 
-    /// Reads the byte range `[offset, offset + length)` from the Pack named by `tx_seq`.
-    ///
-    /// The real backend fetches only the covering 256 KiB segments (SPEC §5.4). The
-    /// returned buffer is exactly `length` bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Storage`](crate::error::Error::Storage) if the Pack is unknown or
-    /// a segment cannot be fetched.
     fn read_range(&self, tx_seq: TxSeq, offset: u64, length: u64) -> Result<Vec<u8>>;
 }
 
@@ -121,7 +67,6 @@ mod tests {
 
     #[test]
     fn a_range_spanning_a_boundary_splits_into_two_requests() {
-        // Start 100 bytes before the first boundary, run 300 bytes past it.
         let offset = SEGMENT_SIZE - 100;
         let reqs = plan_segments(offset, 400);
         assert_eq!(

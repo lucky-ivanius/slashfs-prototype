@@ -1,10 +1,7 @@
-//! Small async helpers, so the crate needs no `futures` dependency.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
-/// Runs `futures` concurrently on the current task and returns their outputs in order.
 pub(crate) async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut pending: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
     let mut outputs: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
@@ -34,7 +31,6 @@ mod tests {
     #[tokio::test]
     async fn outputs_come_back_in_input_order() {
         let outputs = join_all((0..5).map(|i| async move {
-            // Later futures finish first.
             for _ in 0..(5 - i) {
                 tokio::task::yield_now().await;
             }

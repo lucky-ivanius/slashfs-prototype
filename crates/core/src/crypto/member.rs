@@ -1,45 +1,21 @@
-//! Workspace Keys sealed to the Members of a shared Workspace (SPEC §5.1, ADR-0016).
-//!
-//! A shared Workspace's Workspace Key is sealed with HPKE ([`super::hpke`]) to each Member's
-//! account public key, which comes from their Master Key ([`MasterKey::account_public_key`]).
-//! The HPKE `info` names the Workspace and its Drive Key Generation, so a sealed key opens
-//! only for the Workspace and generation it was sealed for, and the Coordinator can't pass
-//! one Workspace's key off as another's. The Member opens it with
-//! [`MasterKey::open_workspace_key`].
-//!
-//! Removing a Member starts a new generation of the Workspace Key (ADR-0017). Each new
-//! Workspace Key holds the previous one, encrypted under it, so a Member who opens the newest
-//! opens every older one, and with them every Drive Key wrapped under one ([`WorkspaceKeys`]).
-
 use std::sync::Arc;
 
 use super::hpke::{open, seal};
 use super::{Key, MasterKey, WorkspaceKey, derive, framed, open_bound, seal_bound};
 use crate::error::{Error, Result};
 
-/// What every Member's HPKE `info` starts with.
 const INFO_MEMBER_WORKSPACE_KEY: &[u8] = b"slashfs/v1/member-workspace-key";
 
-/// HKDF `info` for the key, derived from a Workspace Key, that encrypts the previous
-/// generation's Workspace Key (ADR-0017).
 const INFO_PREVIOUS_WORKSPACE_KEY: &[u8] = b"slashfs/v1/previous-workspace-key";
 
-/// Every generation of one shared Workspace's Workspace Key, from the first to the newest
-/// (ADR-0017).
-///
-/// The Coordinator keeps the newest sealed to each Member and, for each generation from the
-/// second on, the previous Workspace Key encrypted under that generation's: its *previous
-/// key*. [`open`](Self::open) unrolls them from the newest. Each previous key is bound to its
-/// Workspace and its generation, so the Coordinator can't pass one Workspace's chain off as
-/// another's or reorder it. `Debug` output leaves the keys out.
+/// Every generation of a shared Workspace's Workspace Key, the first to the newest. `Debug`
+/// leaves the keys out
 #[derive(Clone)]
 pub struct WorkspaceKeys {
-    /// Generation 1 first, the newest last. Never empty.
     keys: Vec<Arc<WorkspaceKey>>,
 }
 
 impl WorkspaceKeys {
-    /// A Workspace's keys at its first generation, with only `key`.
     #[must_use]
     pub fn first(key: WorkspaceKey) -> Self {
         Self {
@@ -47,14 +23,9 @@ impl WorkspaceKeys {
         }
     }
 
-    /// A Workspace's keys at `generation`, from its newest Workspace Key and every previous
-    /// key, in generation order: `previous_keys[0]` is the one generation 2 holds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Decrypt`] if `generation` is 0, the chain doesn't have
-    /// `generation - 1` previous keys, or one of them doesn't open with the generation that
-    /// holds it, for this Workspace.
+    /// Opens a Workspace's keys from its newest Workspace Key and its previous keys,
+    /// `previous_keys[0]` being the one generation 2 holds. Fails with [`Error::Decrypt`] if the
+    /// chain is short, reordered, changed or for another Workspace
     pub fn open(
         workspace_id: &str,
         generation: u32,
@@ -80,13 +51,8 @@ impl WorkspaceKeys {
         Ok(Self { keys })
     }
 
-    /// The next generation: a fresh random Workspace Key that holds the newest one. Returns
-    /// the keys at that generation and its previous key, for the Coordinator.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Encrypt`] if the Workspace already has `u32::MAX` generations, its ID
-    /// is longer than 65,535 bytes, or the AEAD backend rejects the input.
+    /// Starts the next generation with a fresh Workspace Key that holds the newest one. Returns the
+    /// new keys and the previous key for the Coordinator to keep
     pub fn next(&self, workspace_id: &str) -> Result<(Self, Vec<u8>)> {
         let generation = self.generation().checked_add(1).ok_or(Error::Encrypt)?;
         let key = WorkspaceKey::generate();
@@ -97,19 +63,16 @@ impl WorkspaceKeys {
         Ok((Self { keys }, previous_key))
     }
 
-    /// The newest generation, from 1.
     #[must_use]
     pub fn generation(&self) -> u32 {
         u32::try_from(self.keys.len()).expect("a Workspace has at most u32::MAX generations")
     }
 
-    /// The newest generation's Workspace Key, which is what the Coordinator keeps sealed.
     #[must_use]
     pub fn newest(&self) -> &WorkspaceKey {
         self.keys.last().expect("never empty")
     }
 
-    /// The Workspace Key of `generation`, from 1, if the Workspace has it.
     #[must_use]
     pub fn at(&self, generation: u32) -> Option<&WorkspaceKey> {
         let index = usize::try_from(generation.checked_sub(1)?).ok()?;
@@ -125,26 +88,18 @@ impl std::fmt::Debug for WorkspaceKeys {
     }
 }
 
-/// The key, derived from `holder`, that encrypts the Workspace Key before it.
 fn previous_key_key(holder: &WorkspaceKey) -> Key {
     Key::clone_from_slice(&derive(&holder.0, INFO_PREVIOUS_WORKSPACE_KEY))
 }
 
-/// The associated data that binds a previous key to its Workspace and to the generation that
-/// holds it. `None` if the Workspace ID is too long to frame.
 fn previous_key_binding(workspace_id: &str, held_by: u32) -> Option<Vec<u8>> {
     let mut aad = framed(workspace_id)?;
     aad.extend_from_slice(&held_by.to_be_bytes());
     Some(aad)
 }
 
-/// Seals a shared Workspace's Workspace Key to a Member's account public key, for
-/// `workspace_id` at `generation`.
-///
-/// # Errors
-///
-/// Returns [`Error::Encrypt`] if `public_key` is not a usable X25519 key or the Workspace ID
-/// is longer than 65,535 bytes.
+/// Seals a shared Workspace's Workspace Key to a Member's account public key with HPKE. It opens
+/// only for `workspace_id` at `generation`
 pub fn seal_workspace_key(
     public_key: &[u8; 32],
     workspace_id: &str,
@@ -157,13 +112,6 @@ pub fn seal_workspace_key(
 }
 
 impl MasterKey {
-    /// Opens the Workspace Key of shared Workspace `workspace_id` that
-    /// [`seal_workspace_key`] sealed to this account's public key at `generation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Decrypt`] if `sealed` was sealed to another account, for another
-    /// Workspace or generation, or has been changed.
     pub fn open_workspace_key(
         &self,
         workspace_id: &str,
@@ -176,8 +124,6 @@ impl MasterKey {
     }
 }
 
-/// The HPKE `info` for one Workspace at one generation. `None` if the Workspace ID is too
-/// long to frame.
 fn info(workspace_id: &str, generation: u32) -> Option<Vec<u8>> {
     let mut info = INFO_MEMBER_WORKSPACE_KEY.to_vec();
     info.extend_from_slice(&framed(workspace_id)?);
@@ -227,8 +173,6 @@ mod tests {
         let (second, held_by_2) = first.next(ACME).unwrap();
         let old = WorkspaceKey(first.newest().to_bytes());
 
-        // The removed Member has only the first key: as the newest it opens no chain that
-        // leads to the second, and the second's own previous key is no use to it.
         assert!(WorkspaceKeys::open(ACME, 2, old, std::slice::from_ref(&held_by_2)).is_err());
         let newest = || WorkspaceKey(second.newest().to_bytes());
         let refused = [

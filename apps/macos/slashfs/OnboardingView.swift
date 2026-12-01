@@ -2,9 +2,6 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The setup window: one step of setting slashfs up at a time, as `MenuModel` says (SPEC
-/// §5.8, ADR-0019). It shows nothing about the Recovery Key unless it needs one. It closes
-/// itself once this Mac is set up.
 struct OnboardingView: View {
     static let windowID = "onboarding"
 
@@ -37,7 +34,6 @@ struct OnboardingView: View {
         .tint(Brand.lime)
         .preferredColorScheme(.dark)
         .animation(reduceMotion ? .easeOut(duration: 0.2) : Brand.stepChange, value: stepKey)
-        // Screen sharing and screenshots leave out the window while the Recovery Key is typed.
         .background(WindowSharing(hidesWindow: model.onboarding == .enterRecoveryKey))
         .onChange(of: model.onboarding == nil) { _, isSetUp in
             if isSetUp { dismissWindow(id: Self.windowID) }
@@ -57,15 +53,12 @@ struct OnboardingView: View {
         }
     }
 
-    /// The new step rises 8pt as it fades in; the old one only fades. Reduced motion keeps
-    /// the fade.
     private var transition: AnyTransition {
         reduceMotion
             ? .opacity
             : .asymmetric(insertion: .opacity.combined(with: .offset(y: 8)), removal: .opacity)
     }
 
-    /// Which step shows, without its details, so only a change of step animates.
     private var stepKey: String {
         switch model.onboarding {
         case .signIn: "signIn"
@@ -80,10 +73,6 @@ struct OnboardingView: View {
     }
 }
 
-// MARK: - The layout every step shares
-
-/// A heading, a lead under it, the step's content, and its buttons at the bottom right,
-/// the main one last.
 private struct StepLayout<Content: View, Actions: View>: View {
     let title: String
     var lead: String?
@@ -117,7 +106,6 @@ private struct StepLayout<Content: View, Actions: View>: View {
     }
 }
 
-/// The step's problem, if it has one.
 private struct StepProblem: View {
     let problem: SetupProblem?
 
@@ -128,8 +116,6 @@ private struct StepProblem: View {
         }
     }
 }
-
-// MARK: - The steps
 
 private struct SignInStep: View {
     let model: MenuModel
@@ -313,8 +299,6 @@ private struct NetworkPromptStep: View {
     }
 }
 
-/// The prompt macOS shows, drawn light as macOS draws it, so the user knows it when it
-/// comes. It is a picture: nothing in it can be pressed.
 private struct NetworkVolumeAlert: View {
     private let alertInk = Color(white: 0.1)
     private let alertGrey = Color(white: 0.45)
@@ -397,7 +381,6 @@ private struct CantContinueStep: View {
     }
 }
 
-/// What the window shows for the moment before it closes.
 private struct SetUpStep: View {
     var body: some View {
         StepLayout(title: String(localized: "This Mac is set up")) {

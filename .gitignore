@@ -2,8 +2,6 @@
 /.build
 .DS_Store
 
-# Secrets stay out of git. Local Worker secrets live in coordinator/.dev.vars (see
-# coordinator/.dev.vars.example); deployed ones are set with `wrangler secret put`.
 .env
 .env.*
 .dev.vars

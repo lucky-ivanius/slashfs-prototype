@@ -11,15 +11,12 @@ import { bearer, foreignSigningKey, withClerkJwks } from "../test/sign-in.ts";
 const GIB = 1024 ** 3;
 const SPONSOR = privateKeyToAccount(env.SPONSOR_PRIVATE_KEY as Hex).address;
 
-// One chain for the whole file: the sponsor wallet's nonce outlives a single test, as it
-// does on a real chain.
 const chain = new FakeChain({
   rpcUrl: env.ZG_EVM_RPC,
   chainId: Number(env.ZG_CHAIN_ID),
   flow: getAddress(env.ZG_FLOW_CONTRACT),
 });
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -35,13 +32,11 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user ID no other test has used, so each test counts uploaded bytes from zero. */
 function newUser(): string {
   users += 1;
   return `user_test${users}`;
 }
 
-/** A new user's sign-in, and a Drive they own that no other test uses. */
 async function newOwner(): Promise<{ user: string; drive: Hex }> {
   const userId = newUser();
   const drive = driveId(0x1000 + users);
@@ -54,7 +49,6 @@ function root(n: number): Hex {
   return `0x${(0xa000 + n).toString(16).padStart(64, "0")}`;
 }
 
-/** A Pack of `length` bytes described by nodes of the given heights. */
 function pack(length: number, heights: number[]) {
   return { length, nodes: heights.map((height, i) => ({ root: root(height * 100 + i), height })) };
 }
@@ -113,7 +107,6 @@ describe("POST /v1/commits ownership", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: "drive_not_found" });
     expect(chain.sent).toEqual([]);
-    // Bob's count is untouched: his first Commit to his own Drive counts from zero.
     const own = driveId(0x5000 + users);
     await createDrive(bob, own);
     const counted = await commit({ driveId: own, packs: [pack(1, [10])] }, bob);
@@ -135,7 +128,6 @@ describe("POST /v1/commits uploaded bytes", () => {
   it("counts the sectors in nodes, even when length understates them", async () => {
     const { user, drive } = await newOwner();
 
-    // One byte of claimed length, but a node covering 2^20 sectors (256 MiB).
     const response = await commit({ driveId: drive, packs: [pack(1, [20])] }, user);
 
     expect(response.status).toBe(200);
@@ -144,7 +136,6 @@ describe("POST /v1/commits uploaded bytes", () => {
 
   it("lands a Commit that takes an account past 100 GiB, and keeps counting", async () => {
     const { user, drive } = await newOwner();
-    // 2^28 sectors is 64 GiB.
     const first = await commit({ driveId: drive, packs: [pack(1, [28])] }, user);
     expect(first.status).toBe(200);
     chain.sent.length = 0;
@@ -186,7 +177,6 @@ describe("POST /v1/commits uploaded bytes", () => {
 
     const response = await commit({ driveId: drive, packs: [pack(1, [10])] }, user);
 
-    // The transaction landed, so the Commit did too, and it was paid for exactly once.
     expect(response.status).toBe(200);
     const body = (await response.json()) as { txHash: Hex; txSeqs: number[]; usedBytes: number };
     expect(chain.sent).toHaveLength(1);
@@ -233,7 +223,6 @@ describe("POST /v1/commits concurrency", () => {
 
   it("recovers when something else used the sponsor wallet's next nonce", async () => {
     const { user, drive } = await newOwner();
-    // Make sure the Coordinator has a nonce in hand, then spend it behind its back.
     expect((await commit({ driveId: drive, packs: [pack(1, [3])] }, user)).status).toBe(200);
     chain.useNonceElsewhere(SPONSOR);
     chain.sent.length = 0;
@@ -279,7 +268,6 @@ describe("POST /v1/commits for a signed-in user", () => {
     expect(body.txSeqs).toHaveLength(2);
     expect(body.txSeqs[1]).toBe(body.txSeqs[0]! + 1);
 
-    // The Coordinator, not the client, sets the tag and the submitter.
     expect(sent!.from).toBe(SPONSOR);
     expect(sent!.submissions.map((s) => s.data.tags)).toEqual([drive, drive]);
     expect(sent!.submissions.map((s) => s.submitter)).toEqual([SPONSOR, SPONSOR]);
@@ -288,7 +276,6 @@ describe("POST /v1/commits for a signed-in user", () => {
       { root: packs[1]!.nodes[0]!.root, height: 1n },
       { root: packs[1]!.nodes[1]!.root, height: 0n },
     ]);
-    // 2^18 + 2 + 1 sectors at the Market's price.
     expect(sent!.value).toBe((262_144n + 3n) * chain.pricePerSector);
   });
 });

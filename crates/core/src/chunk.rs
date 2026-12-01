@@ -1,30 +1,15 @@
-//! FastCDC content-defined chunking (SPEC §5.2).
-//!
-//! File content is cut into Chunks with FastCDC at the SPEC §6 sizes: minimum
-//! 256 KiB, average 1 MiB, maximum 4 MiB. Content-defined boundaries mean an edit near
-//! the start of a file reshuffles only the Chunks around the edit, not every Chunk after
-//! it, so dedup (ADR-0002) stays effective across edits.
-
-/// FastCDC minimum Chunk size: 256 KiB (SPEC §6).
 pub const MIN_SIZE: u32 = 256 * 1024;
-/// FastCDC average (target) Chunk size: 1 MiB (SPEC §6).
 pub const AVG_SIZE: u32 = 1024 * 1024;
-/// FastCDC maximum Chunk size: 4 MiB (SPEC §6).
 pub const MAX_SIZE: u32 = 4 * 1024 * 1024;
 
-/// A plaintext Chunk cut from a file: its byte offset within the file and its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainChunk<'a> {
-    /// The Chunk's offset within the source file.
     pub offset: u64,
-    /// The Chunk's plaintext bytes, borrowed from the source.
     pub data: &'a [u8],
 }
 
-/// Cuts `content` into Chunks at the SPEC §6 FastCDC sizes.
-///
-/// The returned Chunks borrow from `content` and, concatenated in order, reconstruct it
-/// exactly. An empty input yields no Chunks.
+/// Cuts `content` into FastCDC Chunks, deterministically. The Chunks borrow from `content` and
+/// concatenate back to it
 #[must_use]
 pub fn chunk_file(content: &[u8]) -> Vec<PlainChunk<'_>> {
     if content.is_empty() {
@@ -58,7 +43,6 @@ mod tests {
 
     #[test]
     fn chunks_concatenate_back_to_the_original() {
-        // 20 MiB of pseudo-random bytes so FastCDC finds several cut points.
         let content = pseudo_random(20 * 1024 * 1024);
         let chunks = chunk_file(&content);
         assert!(chunks.len() > 1, "large random input should split");
@@ -80,7 +64,6 @@ mod tests {
         for (i, c) in chunks.iter().enumerate() {
             let len = c.data.len() as u32;
             assert!(len <= MAX_SIZE, "chunk {i} over max: {len}");
-            // Every chunk but the last must be at least the minimum size.
             if i + 1 < chunks.len() {
                 assert!(len >= MIN_SIZE, "chunk {i} under min: {len}");
             }
@@ -95,7 +78,6 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    /// A cheap deterministic pseudo-random byte stream for tests (no crate needed).
     fn pseudo_random(len: usize) -> Vec<u8> {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut out = Vec::with_capacity(len);

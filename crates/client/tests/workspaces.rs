@@ -1,9 +1,3 @@
-//! Shared Workspaces through `slashfs-client`'s public API (SPEC §4.2, §5.1, ADR-0016,
-//! ADR-0022): an Admin makes one and invites another account by its email, that account
-//! accepts, an Admin's app seals the Workspace Key to it, and it mounts and writes the
-//! Workspace's Drives. It runs against the in-memory Coordinator, which several accounts
-//! sign in to, the fake mount adapter and an in-RAM 0G.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +13,6 @@ use slashfs_core::coordinator::{CoordinatorError, DriveAccess};
 use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::ReaderConfig;
 
-/// Mount timings fast enough for tests. Commits start 20 ms after the last change.
 fn quick() -> Timings {
     Timings {
         mount_poll: Duration::from_millis(5),
@@ -41,8 +34,6 @@ fn quick() -> Timings {
     }
 }
 
-/// One person's Mac: their account at the Coordinator, the Master Keys its Keychain keeps, and
-/// a mount table with a folder to mount in.
 struct Mac {
     directory: Arc<FakeDirectory>,
     keys: MasterKeys,
@@ -53,8 +44,6 @@ struct Mac {
 }
 
 impl Mac {
-    /// A Mac signed in as `directory`'s account, which sets slashfs up with a first Drive
-    /// called `first`, as onboarding does.
     fn set_up(directory: FakeDirectory, first: &str) -> Self {
         let mounts = Arc::new(FakeMounts::default());
         let sockets = tempfile::tempdir().unwrap();
@@ -80,12 +69,10 @@ impl Mac {
         self.home.path().join("slashfs").join(name)
     }
 
-    /// The Drive called `name`, as this Mac opens it.
     fn open(&self, name: &str) -> NamedDrive {
         drives::open(self.directory.as_ref(), &self.keys, name).unwrap()
     }
 
-    /// Mounts the Drive called `name`, and waits until it is mounted.
     fn mount(&self, storage: &Arc<FakeStorage>, name: &str) -> MountHandle {
         let handle = mount::start(
             &self.env,
@@ -108,7 +95,6 @@ impl Mac {
             .workspaces
     }
 
-    /// The names of the Drives this Mac opens, in order.
     fn drive_names(&self) -> Vec<String> {
         let mut names: Vec<_> = drives::list(self.directory.as_ref(), &self.keys)
             .unwrap()
@@ -126,14 +112,11 @@ impl Mac {
             .invitations
     }
 
-    /// Invites `email` to the Workspace `workspace_id`, as this Mac's Admin does.
     fn invite(&self, workspace_id: &str, email: &str) -> anyhow::Result<()> {
         workspaces::invite(self.directory.as_ref(), &self.keys, workspace_id, email)
     }
 }
 
-/// Alice, who makes the shared Workspace "Acme" with a Drive "Plans", and Bob, who has his
-/// own account, on one Coordinator and one 0G.
 struct Team {
     storage: Arc<FakeStorage>,
     alice: Mac,
@@ -160,8 +143,6 @@ impl Team {
         }
     }
 
-    /// Alice invites Bob, Bob accepts, and Alice's app lists the Drives, which seals the
-    /// Workspace Key to him.
     fn add_bob(&self) {
         self.alice.invite(&self.acme.id, "bob@example.com").unwrap();
         self.bob.directory.accept_in_clerk(&self.acme.id).unwrap();
@@ -224,7 +205,6 @@ fn an_admin_invites_an_account_which_accepts_and_once_an_admins_app_lists_it_mou
         ["Bob's"],
         "Bob waits until an Admin's app seals the Workspace Key to him"
     );
-    // Alice's app lists the Drives, as the menu does.
     team.alice.workspaces();
 
     let bobs = drives::list(team.bob.directory.as_ref(), &team.bob.keys).unwrap();
@@ -554,7 +534,6 @@ fn a_drive_name_another_of_the_accounts_drives_has_is_taken_in_every_workspace()
     );
 }
 
-/// Bob, with a personal Drive "Docs", is added to Acme, where Alice made another "Docs".
 fn bob_with_two_docs() -> (Team, NamedDrive) {
     let team = Team::new();
     drives::init(team.bob.directory.as_ref(), &team.bob.keys, "Docs").unwrap();
@@ -600,7 +579,6 @@ fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_wor
     let lab = workspaces::create(team.alice.directory.as_ref(), &team.alice.keys, "Lab").unwrap();
     let alice = &team.alice;
     drives::create(alice.directory.as_ref(), &alice.keys, &lab.id, "Data").unwrap();
-    // Alice's own check refuses a second "Data", so it comes from another Member of Acme.
     let carol = Mac::set_up(
         alice
             .directory

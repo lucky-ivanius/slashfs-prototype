@@ -2,9 +2,6 @@ import AppKit
 import SlashfsKit
 import SwiftUI
 
-/// The window "Show Recovery Key" opens, once the Mac's owner has confirmed: the 24 words and
-/// the code, which both stand for the Master Key, each with Copy (SPEC §5.8, ADR-0019). It
-/// stays out of screenshots and screen sharing, and the model forgets the key when it closes.
 struct RecoveryKeyView: View {
     static let windowID = "recovery-key"
 
@@ -62,7 +59,6 @@ struct RecoveryKeyView: View {
         .preferredColorScheme(.dark)
         .background(WindowSharing(hidesWindow: true))
         .onAppear {
-            // A window macOS restored at launch has no key to show.
             if model.recoveryKey == nil { dismissWindow(id: Self.windowID) }
         }
         .onChange(of: model.recoveryKey == nil) { _, isGone in
@@ -72,7 +68,6 @@ struct RecoveryKeyView: View {
     }
 }
 
-/// One form of the key: its title and Copy above it, then the key.
 private struct KeyForm<Content: View>: View {
     let title: String
     let form: RecoveryKeyForm
@@ -96,7 +91,6 @@ private struct KeyForm<Content: View>: View {
     }
 }
 
-/// The 24 words in four columns, read across, each with its number in mono.
 struct WordGrid: View {
     let words: [String]
 

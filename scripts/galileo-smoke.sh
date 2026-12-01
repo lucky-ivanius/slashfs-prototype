@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# The Galileo smoke test (ADR-0007, issue #8): a real `slashfs seed` into a named Drive, then
-# `slashfs cat` of every file in separate runs, against 0G Galileo through the dev Coordinator. It
-# then seeds again, so the Drive's Head moves on by compare-and-swap from the first Commit.
-#
-# It signs in with your own `slashfs login` session and uses your own Master Key from the
-# macOS Keychain, so run `slashfs login` first. The first time, it makes the Drive
-# `galileo-smoke` in your account; if this is your first Drive, `slashfs init` makes your
-# Master Key (`slashfs recovery-key` shows it). Each run commits about 2.5 MiB, counted as your uploaded bytes and paid
-# with the dev Coordinator's gas. Run it from anywhere:
-#
-#   scripts/galileo-smoke.sh
-#
-# SLASHFS_SMOKE_DRIVE names another Drive to use. SLASHFS_COORDINATOR_URL, SLASHFS_CLERK_ISSUER and
-# SLASHFS_CLERK_CLIENT_ID override the built-in Galileo Coordinator and Clerk app, as they do for
-# `slashfs` itself.
+# Seeds a Drive on 0G Galileo through the dev Coordinator, reads every file back, then seeds again.
+# Run `slashfs login` first, then `scripts/galileo-smoke.sh` from anywhere. Each run commits about
+# 2.5 MiB. SLASHFS_SMOKE_DRIVE picks the Drive, `galileo-smoke` by default
 
 set -euo pipefail
 
@@ -25,7 +13,6 @@ name="${SLASHFS_SMOKE_DRIVE:-galileo-smoke}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Make the Drive unless an earlier run did. Only `init`'s messages are read here.
 if ! "$slashfs" init "$name" 2>"$work/init.log"; then
   if ! grep -q "already have a Drive named" "$work/init.log"; then
     cat "$work/init.log" >&2
@@ -33,7 +20,6 @@ if ! "$slashfs" init "$name" 2>"$work/init.log"; then
   fi
 fi
 
-# A tiny file, one that spans several 256 KiB segments and a few Chunks, and a nested one.
 drive="$work/drive"
 mkdir -p "$drive/nested/dir"
 printf 'hello from the slashfs smoke test\n' >"$drive/tiny.txt"
@@ -52,11 +38,9 @@ check_every_file() {
   done
 }
 
-# `seed` reads every file back in the same run too, before it moves the Head.
 "$slashfs" seed "$name" "$drive"
 check_every_file
 
-# A second Commit: one file changes, the others' Chunks are already in the Drive.
 printf 'changed by the second seed\n' >"$drive/tiny.txt"
 "$slashfs" seed "$name" "$drive"
 check_every_file

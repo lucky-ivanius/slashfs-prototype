@@ -1,5 +1,3 @@
-/** `GET /health`: liveness and the configured 0G network. Needs no sign-in. */
-
 import { Hono } from "hono";
 
 import type { AppEnv } from "../types.ts";

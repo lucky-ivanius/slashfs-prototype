@@ -1,15 +1,3 @@
-//! Mounting a served Drive with FUSE, finding it in the mount table, and unmounting it.
-//!
-//! A Drive mounts with the source `slashfs-<tag>`, so its mounts are easy to tell apart from
-//! other FUSE mounts. Its type is `fuse.slashfs` through `fusermount3`, and plain `fuse` when
-//! root mounts it with mount(2), which leaves the subtype out. Mounts are found in `/proc/self/mountinfo`,
-//! which the kernel writes without touching the mounted Drive.
-//!
-//! As root with `CAP_SYS_ADMIN`, as in most sandboxes, `fuser` mounts with mount(2); any
-//! other user mounts through the fuse3 package's `fusermount3`. [`unmount`] does the same:
-//! umount2(2), then `fusermount3 -u` if that is not allowed. Before mounting, [`serve`]
-//! checks for what FUSE needs and says what is missing as a [`FuseUnavailable`].
-
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -25,34 +13,23 @@ use slashfs_core::view::DriveView;
 
 use crate::DriveFs;
 
-/// Every mount source the adapter uses starts with this.
 pub const SOURCE_PREFIX: &str = "slashfs-";
 
-/// The FUSE subtype of every mount, which makes its type `fuse.slashfs` where the mount
-/// helper sets it.
 const SUBTYPE: &str = "slashfs";
 
-/// The kernel's FUSE device.
 const FUSE_DEVICE: &str = "/dev/fuse";
 
-/// The mount table of this process's mount namespace.
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 
-/// The mount helpers of the fuse3 and fuse packages, in the order they are tried.
 const HELPERS: [&str; 2] = ["fusermount3", "fusermount"];
 
-/// How many threads answer the kernel. Each may wait on 0G for up to the view's 4 s
-/// deadline, so there are enough for a busy `git` while some of them wait.
 const THREADS: usize = 16;
 
-/// The mount source for a Drive, from a short, non-secret form of its ID.
 #[must_use]
 pub fn source(drive_tag: &str) -> String {
     format!("{SOURCE_PREFIX}{drive_tag}")
 }
 
-/// The Drive tag a mount's source was made from with [`source`], or `None` if it is not a
-/// slashfs mount.
 #[must_use]
 pub fn drive_tag_of(source_name: &str) -> Option<&str> {
     source_name
@@ -60,44 +37,29 @@ pub fn drive_tag_of(source_name: &str) -> Option<&str> {
         .filter(|tag| !tag.is_empty())
 }
 
-/// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
-    /// What is mounted, as the mount table names it.
     pub source: String,
-    /// Where.
     pub mountpoint: PathBuf,
-    /// The file system type, such as `fuse.slashfs` or `ext4`.
     pub fs_type: String,
 }
 
 impl MountEntry {
-    /// Whether this is a slashfs Drive's mount.
     #[must_use]
     pub fn is_drive(&self) -> bool {
         self.fs_type.starts_with("fuse") && drive_tag_of(&self.source).is_some()
     }
 }
 
-/// Every mount in this process's mount namespace, in the order they were made.
 fn mounts() -> io::Result<Vec<MountEntry>> {
     Ok(parse_mountinfo(&std::fs::read(MOUNTINFO)?))
 }
 
-/// The mounts of slashfs Drives.
-///
-/// # Errors
-///
-/// Returns an error if the mount table can't be read.
 pub fn slashfs_mounts() -> io::Result<Vec<MountEntry>> {
     Ok(mounts()?.into_iter().filter(MountEntry::is_drive).collect())
 }
 
-/// Whatever is mounted at `mountpoint`, on top if several are, compared as given.
-///
-/// # Errors
-///
-/// Returns an error if the mount table can't be read.
+/// Whatever is mounted at `mountpoint`, the top one if several are, compared as given
 pub fn mounted_at(mountpoint: &Path) -> io::Result<Option<MountEntry>> {
     Ok(mounts()?
         .into_iter()
@@ -105,12 +67,10 @@ pub fn mounted_at(mountpoint: &Path) -> io::Result<Option<MountEntry>> {
         .find(|m| m.mountpoint == mountpoint))
 }
 
-/// The mounts listed in `mountinfo`, the text of `/proc/<pid>/mountinfo` (proc(5)).
 fn parse_mountinfo(mountinfo: &[u8]) -> Vec<MountEntry> {
     mountinfo
         .split(|&b| b == b'\n')
         .filter_map(|line| {
-            // Fields up to the optional ones, then " - ", then the type and the source.
             let at = line.windows(3).position(|w| w == b" - ")?;
             let (head, tail) = (&line[..at], &line[at + 3..]);
             let mountpoint = head.split(|&b| b == b' ').nth(4)?;
@@ -126,7 +86,6 @@ fn parse_mountinfo(mountinfo: &[u8]) -> Vec<MountEntry> {
         .collect()
 }
 
-/// A mount table field with its `\ooo` octal escapes (of space, tab, newline and `\`) undone.
 fn unescape(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut i = 0;
@@ -149,57 +108,40 @@ fn unescape(field: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What a mount needs that this machine is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
-    /// There is no `/dev/fuse`: the kernel has no FUSE, or a container was started without
-    /// the device.
     Device,
-    /// `/dev/fuse` is there but can't be opened.
     DeviceAccess,
-    /// Not root, and no `fusermount3` to mount with.
     Helper,
-    /// The mount was refused: root without `CAP_SYS_ADMIN`, or a security profile that
-    /// forbids mounting.
     Permission,
 }
 
-/// FUSE can't mount here, for the reason given. A front end words what to do about it.
 #[derive(Debug, thiserror::Error)]
 #[error("FUSE can't mount here: {missing:?}")]
 pub struct FuseUnavailable {
-    /// What is missing.
     pub missing: Missing,
-    /// The error that showed it, if there was one.
     #[source]
     pub source: Option<io::Error>,
 }
 
-/// Why [`serve`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    /// FUSE can't mount here.
     #[error(transparent)]
     Unavailable(FuseUnavailable),
-    /// The mount failed for another reason.
     #[error("mounting with FUSE")]
     Failed(#[source] io::Error),
 }
 
-/// How a served Drive is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Mounted and served.
     Mounted,
-    /// Unmounted, by the Client or by the user.
     Unmounted,
-    /// The FUSE session ended while the Drive was still mounted. Calls on it fail with
-    /// `ENOTCONN` until it is force-unmounted.
+    /// The FUSE session ended while still mounted. Calls fail with `ENOTCONN` until a forced
+    /// unmount
     Stopped,
 }
 
-/// A Drive mounted and served over FUSE. Dropping it unmounts the Drive, if it still is,
-/// and ends the session.
+/// A Drive mounted and served over FUSE. Dropping it unmounts the Drive and ends the session
 pub struct Served {
     session: Option<BackgroundSession>,
     ended: Arc<AtomicBool>,
@@ -217,15 +159,7 @@ impl fmt::Debug for Served {
 }
 
 impl Served {
-    /// How the mount is doing now.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the mount table can't be read.
     pub fn state(&self) -> io::Result<State> {
-        // The session is read first: an unmount takes the Drive out of the mount table
-        // before the session ends, so a session that ended while the table still lists
-        // the Drive really stopped while mounted.
         let ended = self.ended.load(Ordering::SeqCst);
         let listed = mounted_at(&self.mountpoint)?.is_some_and(|m| m.source == self.source);
         Ok(match (listed, ended) {
@@ -238,19 +172,12 @@ impl Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        // An unmounted Drive's session has ended or ends now; one still mounted is
-        // unmounted first. Either way this waits a few seconds at most.
         drop(self.session.take());
     }
 }
 
-/// Serves `view` over FUSE and mounts it at `mountpoint`, with `tag` naming the mount so it
-/// can be found again in the mount table. A read-only view mounts read-only.
-///
-/// # Errors
-///
-/// Returns [`ServeError::Unavailable`] if this machine lacks something FUSE needs, and
-/// [`ServeError::Failed`] if the mount fails otherwise.
+/// Serves `view` at `mountpoint`, with `tag` naming the mount. A read-only view mounts
+/// read-only
 pub fn serve<S: Storage + Send + Sync + 'static>(
     view: Arc<DriveView<S>>,
     tag: &str,
@@ -283,11 +210,6 @@ pub fn serve<S: Storage + Send + Sync + 'static>(
     })
 }
 
-/// Whether `/dev/fuse` is there and can be opened, as every FUSE mount needs.
-///
-/// # Errors
-///
-/// Returns what is missing if it is not.
 pub fn check_device() -> Result<(), FuseUnavailable> {
     let path = Path::new(FUSE_DEVICE);
     if !path.exists() {
@@ -307,9 +229,7 @@ pub fn check_device() -> Result<(), FuseUnavailable> {
         })
 }
 
-/// What a failed mount says about this machine.
 fn mount_error(err: io::Error) -> ServeError {
-    // `fuser` mounts with mount(2) when it may, and through a helper otherwise.
     if !is_root() && helper().is_none() {
         return ServeError::Unavailable(FuseUnavailable {
             missing: Missing::Helper,
@@ -325,14 +245,11 @@ fn mount_error(err: io::Error) -> ServeError {
     ServeError::Failed(err)
 }
 
-/// Whether `err`, from mount(2) or `fusermount3`, says mounting is not allowed here.
 fn refused(err: &io::Error) -> bool {
     if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
         return true;
     }
     let text = err.to_string();
-    // Root without `CAP_SYS_ADMIN` falls back on a helper: none at all, or one the kernel
-    // refuses as well.
     err.kind() == io::ErrorKind::PermissionDenied
         || text.contains("no FUSE mount helper found")
         || text.contains("Operation not permitted")
@@ -344,7 +261,6 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// The first of [`HELPERS`] on the `PATH`, or in the usual folders.
 fn helper() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::env::split_paths(&path)
@@ -362,13 +278,7 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// Unmounts whatever is mounted at `mountpoint`. With `force`, it is detached even if
-/// files are open on it, and the Drive goes once they close or its server ends.
-///
-/// # Errors
-///
-/// Returns an error if the unmount fails, for example `EBUSY` because files are open and
-/// `force` is off.
+/// With `force`, the mount is detached even with files open, and goes once they close
 pub fn unmount(mountpoint: &Path, force: bool) -> io::Result<()> {
     let path = CString::new(mountpoint.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -381,7 +291,6 @@ pub fn unmount(mountpoint: &Path, force: bool) -> io::Result<()> {
     if err.raw_os_error() != Some(libc::EPERM) {
         return Err(err);
     }
-    // Not root: the setuid helper unmounts FUSE mounts its user made.
     let helper = helper().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -403,7 +312,6 @@ pub fn unmount(mountpoint: &Path, force: bool) -> io::Result<()> {
     ))
 }
 
-/// The error a failed `fusermount3 -u` reported on stderr.
 fn helper_error(helper: &OsStr, stderr: &str) -> io::Error {
     if stderr.contains("busy") {
         return io::Error::from_raw_os_error(libc::EBUSY);

@@ -1,27 +1,3 @@
-//! The persistent 0G Storage backend (SPEC §4.1, §5.4, §5.5).
-//!
-//! [`ZeroGStorage`] commits Packs to a real 0G network and reads byte ranges back through
-//! storage-node segment RPC, so a Drive seeded in one process can be read in another.
-//!
-//! - **Commit** (SPEC §5.5 step 4): each Pack's 0G Merkle tree is computed here, and the
-//!   [Coordinator](crate::coordinator) gets each Pack's `length` and submission `nodes`. It sends
-//!   all of the Commit's Packs in one Flow `batchSubmit` (ADR-0004), tagged with the Drive
-//!   ID, pays for it, and returns each Pack's sequence number. This client then uploads
-//!   the segments with their proofs to storage nodes, which is unsigned RPC, and returns
-//!   once every Pack is finalized. It holds no wallet and never talks to an EVM node.
-//! - **Read:** a range is split into per-segment calls (see
-//!   [`plan_segments`](super::plan_segments)), each asking only for the 256-byte sectors
-//!   that cover it with `zgs_downloadSegmentByTxSeq`. The calls run in parallel and each
-//!   goes to a node whose shard holds that segment (SPEC §5.4). The indexer gateway is not
-//!   used.
-//!
-//! The Merkle tree, segment proofs, shard configs and the storage-node and indexer RPC
-//! all come from `slashfs-zg`, slashfs's own 0G client (ADR-0007). This module only turns
-//! Packs into `slashfs-zg` calls.
-//!
-//! `slashfs-zg` is async; this type owns a Tokio runtime and blocks on it, so the
-//! [`Storage`] trait stays synchronous. Do not call it from inside another Tokio runtime.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -41,51 +17,35 @@ use crate::pack::Pack;
 
 use super::{SECTOR_SIZE, SECTORS_PER_SEGMENT, SegmentRequest, Storage, TxSeq, plan_segments};
 
-/// Segments per storage-node upload call (the 0G SDK's default).
 const UPLOAD_TASK_SIZE: usize = 10;
 
-/// Packs of one Commit that upload at the same time (the 0G SDK's default batch).
 const PACKS_IN_FLIGHT: usize = 10;
 
-/// Upload calls of one Pack in flight at a time. With [`PACKS_IN_FLIGHT`] Packs, at most
-/// 10 × 4 × 10 segments (100 MiB of segment data) are held for upload at once.
 const UPLOADS_IN_FLIGHT: usize = 4;
 
-/// How often to ask storage nodes whether a Pack has appeared or been finalized. The SDKs
-/// poll at 1 s (SPEC §7).
 const LOG_POLL: Duration = Duration::from_secs(1);
 
-/// How long storage nodes may take to see a landed transaction's log entry.
 const LOG_ENTRY_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// How long storage nodes may take to finalize a Pack once its segments are uploaded.
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The longest one [`read_range`](Storage::read_range) may take. A mount gives up on a
-/// read after 4 s (SPEC §5.4), but the fetch behind it holds a reader thread, and while
-/// it runs every later request for the same item joins it. Without this bound a dropped
-/// connection keeps a Chunk failing until the HTTP client's own timeout, well after the
-/// network is back.
+/// Bounds one `read_range`, so a dropped connection doesn't keep a Chunk failing long after
+/// the network is back
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How calls that may wait are retried: node discovery and every call of a Commit after
-/// the Coordinator has paid. These are the 0G SDK's defaults (5 attempts, 5 s apart), so a
-/// brief outage does not waste a paid-for Commit. Reads are not retried; they try the
-/// next node instead, within [`READ_TIMEOUT`].
+/// Retries node discovery and every Commit call after the Coordinator paid, so a brief
+/// outage doesn't waste a paid Commit. Reads try the next node instead
 const RPC_RETRY: Retry = Retry {
     attempts: 5,
     interval: Duration::from_secs(5),
 };
 
-/// Where a 0G network's services live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZeroGConfig {
-    /// The storage indexer, used only to discover storage nodes (SPEC §5.4).
     pub indexer: String,
 }
 
 impl ZeroGConfig {
-    /// The 0G-Galileo testnet, for development (SPEC §2).
     #[must_use]
     pub fn galileo() -> Self {
         Self {
@@ -93,7 +53,6 @@ impl ZeroGConfig {
         }
     }
 
-    /// 0G mainnet, for the alpha (SPEC §2).
     #[must_use]
     pub fn mainnet() -> Self {
         Self {
@@ -102,30 +61,22 @@ impl ZeroGConfig {
     }
 }
 
-/// A [`Storage`] backed by a real 0G network.
+/// A [`Storage`] backed by a real 0G network. It blocks on its own Tokio runtime, so don't
+/// call it from inside another one
 pub struct ZeroGStorage {
     runtime: tokio::runtime::Runtime,
-    /// Pays for Commits. `None` for a read-only backend.
     coordinator: Option<CoordinatorClient>,
     indexer: IndexerClient,
-    /// The indexer's trusted storage nodes, the fallback for every read.
     trusted: Vec<StorageNodeClient>,
-    /// Read routes keyed by Pack sequence number, filled on first read (or by `commit`).
     routes: Mutex<HashMap<u64, Arc<PackRoute>>>,
 }
 
-/// How to read one Pack: where it sits in the Flow and which nodes to ask.
 struct PackRoute {
-    /// The Pack's first segment in the global Flow, which decides each segment's shard.
     start_segment: u64,
-    /// The Pack's size in bytes.
     size: u64,
-    /// Nodes to try, most likely holders first.
     nodes: Vec<StorageNodeClient>,
 }
 
-/// A Pack ready to Commit: its bytes, its 0G Merkle tree, and what the Coordinator needs to
-/// submit it.
 struct PreparedPack<'a> {
     bytes: &'a [u8],
     tree: MerkleTree,
@@ -133,9 +84,6 @@ struct PreparedPack<'a> {
 }
 
 impl<'a> PreparedPack<'a> {
-    /// Computes a Pack's 0G Merkle tree and submission `nodes`. Only the client can,
-    /// because the Coordinator never sees Pack bytes (SPEC §4.2). The Coordinator sets the tags
-    /// and the submitter.
     fn new(bytes: &'a [u8]) -> anyhow::Result<Self> {
         let tree = MerkleTree::new(bytes).context("computing a Pack's Merkle tree")?;
         let submission = PackSubmission {
@@ -151,15 +99,8 @@ impl<'a> PreparedPack<'a> {
 }
 
 impl ZeroGStorage {
-    /// Connects to the 0G network in `config` and discovers its storage nodes.
-    ///
-    /// `coordinator` pays for Commits on behalf of the signed-in user. Pass `None` for a
-    /// read-only backend; [`commit`](Storage::commit) then fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Storage`] if the runtime cannot start, the indexer cannot be
-    /// reached, or it lists no usable storage nodes.
+    /// Connects to the 0G network in `config` and discovers its storage nodes. With no
+    /// `coordinator` the backend is read-only and `commit` fails
     pub fn connect(config: ZeroGConfig, coordinator: Option<CoordinatorClient>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -192,8 +133,6 @@ impl ZeroGStorage {
             .iter()
             .map(|p| PreparedPack::new(p.bytes()))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        // One node per shard, so every segment has somewhere to go. They are picked before
-        // the Coordinator pays, as the 0G SDK does, so an unreachable indexer costs nothing.
         let clients = with_retries(RPC_RETRY, || self.indexer.select_nodes(1, &[]))
             .await
             .context("selecting storage nodes for upload")?;
@@ -205,7 +144,6 @@ impl ZeroGStorage {
             !clients.is_empty() && check_replica(&shards, 1),
             "the 0G indexer offered no set of storage nodes that covers every shard"
         );
-        // The nodes we upload to hold each Pack before the indexer knows about it.
         let nodes = merge_nodes(&clients, &self.trusted);
 
         let submissions: Vec<PackSubmission> =
@@ -262,7 +200,6 @@ impl ZeroGStorage {
         Ok(pieces.concat())
     }
 
-    /// Returns the read route for a Pack, looking it up on first use.
     async fn route(&self, tx_seq: TxSeq) -> anyhow::Result<Arc<PackRoute>> {
         if let Some(found) = self.lock_routes().get(&tx_seq.0) {
             return Ok(Arc::clone(found));
@@ -290,8 +227,6 @@ impl ZeroGStorage {
             (None, None) => bail!("Pack {} is not on 0G", tx_seq.0),
         };
 
-        // Ask the indexer which nodes hold this Pack (SPEC §5.4), once per Pack. If it
-        // does not know yet, every trusted node is still tried.
         let located = match self
             .indexer
             .get_file_locations(&info.tx.data_merkle_root)
@@ -314,7 +249,6 @@ impl ZeroGStorage {
     }
 
     fn lock_routes(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<PackRoute>>> {
-        // The map is only a cache, so a panic elsewhere cannot leave it inconsistent.
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -344,7 +278,6 @@ impl Storage for ZeroGStorage {
     }
 }
 
-/// Connects to the indexer and builds clients for its trusted storage nodes.
 async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<StorageNodeClient>)> {
     let indexer = IndexerClient::new(indexer_url)
         .with_context(|| format!("connecting to the 0G indexer at {indexer_url}"))?;
@@ -359,8 +292,8 @@ async fn discover(indexer_url: &str) -> anyhow::Result<(IndexerClient, Vec<Stora
     Ok((indexer, trusted))
 }
 
-/// Waits until every upload node has the log entry for Pack `seq`, and checks that it names
-/// the Pack we built. Returns each node's view of it, in `clients` order.
+/// Waits until every upload node has Pack `seq`'s log entry, and checks that it names the
+/// Pack built here. Returns each node's view of it, in `clients` order
 async fn wait_for_log_entry(
     clients: &[StorageNodeClient],
     seq: TxSeq,
@@ -398,7 +331,6 @@ async fn wait_for_log_entry(
     }
 }
 
-/// Waits until every upload node has finalized Pack `seq`.
 async fn wait_until_finalized(clients: &[StorageNodeClient], seq: TxSeq) -> anyhow::Result<()> {
     let deadline = Instant::now() + FINALIZE_TIMEOUT;
     loop {
@@ -430,12 +362,6 @@ async fn file_infos(
     .await
 }
 
-/// Uploads a Pack's segments, with their proofs, to the nodes whose shards hold them. This
-/// is plain storage-node RPC and needs no wallet (SPEC §7). `infos` is each node's
-/// [`FileInfo`] for the Pack, in `clients` order.
-///
-/// It follows the 0G SDK's segment uploader: each node gets the segments of its shard, up
-/// to [`UPLOAD_TASK_SIZE`] per call, and nodes that already finalized the Pack get none.
 async fn upload_segments(
     clients: &[StorageNodeClient],
     infos: &[FileInfo],
@@ -444,7 +370,6 @@ async fn upload_segments(
     upload_segments_with(clients, infos, pack, RPC_RETRY).await
 }
 
-/// [`upload_segments`] with its retry policy given, so tests need not wait.
 async fn upload_segments_with(
     clients: &[StorageNodeClient],
     infos: &[FileInfo],
@@ -459,7 +384,6 @@ async fn upload_segments_with(
         let shard = client.shard_config();
         let step =
             usize::try_from(shard.num_shard).context("a storage node has too many shards")?;
-        // Segment numbers are global for sharding, and Pack-relative in the upload.
         let global = segment_range(info.tx.start_entry_index, info.tx.size);
         let mut segment = shard.next_segment_index(global.start);
         while segment < global.end {
@@ -470,8 +394,6 @@ async fn upload_segments_with(
                 segment.saturating_add(shard.num_shard.saturating_mul(UPLOAD_TASK_SIZE as u64));
         }
     }
-    // Each call holds its segments' bytes and their JSON encoding until it returns, so
-    // only a few run at once.
     futures::stream::iter(tasks)
         .map(|(client, first, step)| async move {
             let segments = segment_batch(pack, first, step)?;
@@ -479,7 +401,6 @@ async fn upload_segments_with(
                 return Ok(());
             }
             match with_retries(retry, || client.upload_segments(&segments)).await {
-                // A node that already has a segment turns the upload down; that is success.
                 Err(e) if !e.is_duplicate_upload() => Err(anyhow::Error::new(e)
                     .context(format!("uploading segments of a Pack to {}", client.url()))),
                 _ => Ok(()),
@@ -490,8 +411,6 @@ async fn upload_segments_with(
         .await
 }
 
-/// Up to [`UPLOAD_TASK_SIZE`] segments of a Pack with their proofs: segment `first`, then
-/// every `step`th one after it, stopping at the Pack's last data segment.
 fn segment_batch(
     pack: &PreparedPack<'_>,
     first: usize,
@@ -508,7 +427,6 @@ fn segment_batch(
         .collect()
 }
 
-/// Fetches one segment-bounded piece of a range from whichever node serves it.
 async fn fetch_piece(
     route: &PackRoute,
     tx_seq: TxSeq,
@@ -516,7 +434,6 @@ async fn fetch_piece(
 ) -> anyhow::Result<Vec<u8>> {
     let (start_entry, end_entry) = entry_range(req);
     let want = ((end_entry - start_entry) * SECTOR_SIZE) as usize;
-    // `start_segment` comes from a storage node, so a bad one must not overflow.
     let global_segment = route
         .start_segment
         .checked_add(req.segment)
@@ -535,7 +452,6 @@ async fn fetch_piece(
                 let skip = (req.skip % SECTOR_SIZE) as usize;
                 return Ok(sectors[skip..skip + req.take as usize].to_vec());
             }
-            // A node that does not hold the segment answers null; try the next one.
             Ok(_) => {}
             Err(e) => last_error = Some(e),
         }
@@ -553,7 +469,6 @@ async fn fetch_piece(
     }
 }
 
-/// The Pack-relative 256-byte entries `[start, end)` that cover a segment request.
 fn entry_range(req: SegmentRequest) -> (u64, u64) {
     let base = req.segment * SECTORS_PER_SEGMENT;
     let start = base + req.skip / SECTOR_SIZE;
@@ -571,8 +486,6 @@ impl PackRoute {
     }
 }
 
-/// Builds clients from indexer node records, sharing the indexer's connection pool and
-/// skipping any record with a bad URL or shard config.
 fn clients_for(indexer: &IndexerClient, nodes: &[ShardedNode]) -> Vec<StorageNodeClient> {
     nodes
         .iter()
@@ -580,8 +493,6 @@ fn clients_for(indexer: &IndexerClient, nodes: &[ShardedNode]) -> Vec<StorageNod
         .collect()
 }
 
-/// `first` then `rest`, without repeating a node. Nodes are the same when their URLs, as
-/// the indexer lists them, are.
 fn merge_nodes(first: &[StorageNodeClient], rest: &[StorageNodeClient]) -> Vec<StorageNodeClient> {
     let mut out: Vec<StorageNodeClient> = Vec::with_capacity(first.len() + rest.len());
     for node in first.iter().chain(rest) {
@@ -592,19 +503,14 @@ fn merge_nodes(first: &[StorageNodeClient], rest: &[StorageNodeClient]) -> Vec<S
     out
 }
 
-/// How often to try a call, and how long to wait between tries.
 #[derive(Debug, Clone, Copy)]
 struct Retry {
     attempts: u32,
     interval: Duration,
 }
 
-/// Runs `call` until it succeeds, fails for a reason another try cannot fix, or has been
-/// tried `retry.attempts` times. `slashfs-zg` never retries on its own.
-///
-/// Only transport failures are retried: no answer, or an HTTP error status from something
-/// in front of the node. A JSON-RPC error is the node's considered answer, such as a
-/// rejected proof or a duplicate upload, so it is returned at once.
+/// Retries only transport failures. A JSON-RPC error is the node's real answer, such as a
+/// rejected proof, so it returns at once
 async fn with_retries<T, F, Fut>(retry: Retry, mut call: F) -> slashfs_zg::Result<T>
 where
     F: FnMut() -> Fut,
@@ -629,10 +535,6 @@ fn is_transient(err: &slashfs_zg::Error) -> bool {
     )
 }
 
-/// Turns a backend error into the engine's, keeping the whole cause chain as text.
-///
-/// `slashfs-zg` and the Coordinator client return their own error types; this module wraps
-/// them in `anyhow` to add context, and the public API still only exposes [`Error`].
 fn storage_error(err: anyhow::Error) -> Error {
     Error::Storage(format!("{err:#}"))
 }
@@ -653,9 +555,6 @@ mod tests {
         prepared.submission.nodes.iter().map(|n| n.height).collect()
     }
 
-    // 0G pads a file to a multiple of nextPow2(sectors)/16 sectors (at least 1), then
-    // splits it into subtrees of falling power-of-two size (SPEC §7).
-
     #[test]
     fn a_pack_of_one_byte_is_one_single_sector_node() {
         assert_eq!(heights(1), vec![0]);
@@ -668,13 +567,11 @@ mod tests {
 
     #[test]
     fn a_pack_of_seventeen_sectors_pads_to_eighteen() {
-        // nextPow2(17) = 32, so it pads to a multiple of 2 sectors: 16 + 2.
         assert_eq!(heights(17 * 256), vec![4, 1]);
     }
 
     #[test]
     fn a_pack_just_over_one_segment_pads_to_an_eighth_more() {
-        // 1025 sectors: nextPow2 = 2048, so it pads to a multiple of 128: 1024 + 128.
         assert_eq!(heights(SEGMENT_SIZE as usize + 1), vec![10, 7]);
     }
 
@@ -688,24 +585,18 @@ mod tests {
         let bytes = vec![9u8; 4 * SEGMENT_SIZE as usize];
         let prepared = PreparedPack::new(&bytes).unwrap();
 
-        // Storage nodes only accept segments whose proofs match the root the Flow
-        // contract recorded, which it derives from these nodes.
         assert_eq!(prepared.submission.nodes.len(), 1);
         assert_eq!(prepared.submission.nodes[0].height, 12);
         assert_eq!(prepared.submission.nodes[0].root, prepared.tree.root());
     }
 
-    /// What a fake storage node answers to each `zgs_uploadSegments` call.
     #[derive(Clone, Copy)]
     enum Answer {
         Accept,
-        /// The node's error for a segment it already holds.
         Duplicate,
-        /// A JSON-RPC error that is not a duplicate.
         Reject,
     }
 
-    /// A fake storage node that records every segment uploaded to it.
     async fn fake_storage_node(
         shard_id: u64,
         num_shard: u64,
@@ -785,11 +676,9 @@ mod tests {
 
     #[tokio::test]
     async fn every_segment_reaches_the_node_of_its_shard_once_with_a_proof_that_checks_out() {
-        // 25 whole segments and 1000 bytes more: 26 segments, the last cut to 4 sectors.
         let size = 25 * SEGMENT_SIZE as usize + 1000;
         let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
         let pack = PreparedPack::new(&bytes).unwrap();
-        // The Pack starts at global segment 3, so shard 1 holds its even segments.
         let info = file_info(&pack, 3);
         let (_node0, shard0, got0) = fake_storage_node(0, 2, Answer::Accept).await;
         let (_node1, shard1, got1) = fake_storage_node(1, 2, Answer::Accept).await;
@@ -813,7 +702,6 @@ mod tests {
             assert_eq!(segment.data, expected, "segment {}", segment.index);
             assert_eq!(segment.file_size, size);
             assert_eq!(segment.root, pack.tree.root());
-            // What a storage node checks before it accepts a segment.
             segment
                 .validate()
                 .unwrap_or_else(|e| panic!("segment {}: {e}", segment.index));
@@ -822,7 +710,6 @@ mod tests {
 
     #[tokio::test]
     async fn each_upload_call_carries_at_most_the_task_size_in_segments() {
-        // One shard, so one node gets all 25 segments, in calls of up to 10.
         let size = 25 * SEGMENT_SIZE as usize;
         let bytes = vec![5u8; size];
         let pack = PreparedPack::new(&bytes).unwrap();
@@ -861,7 +748,6 @@ mod tests {
             .await
             .unwrap();
 
-        // A duplicate is not retried.
         assert_eq!(got.lock().unwrap().len(), 3);
     }
 
@@ -955,8 +841,6 @@ mod tests {
         assert_eq!(tries.load(Ordering::Relaxed), 1);
     }
 
-    /// A fake storage node that serves sectors of `pack` (Flow transaction 77) if it
-    /// `holds` them, and answers null otherwise, as a node outside the Pack's shard does.
     async fn fake_download_node(
         pack: &Arc<Vec<u8>>,
         holds: bool,
@@ -1001,8 +885,6 @@ mod tests {
     #[tokio::test]
     async fn a_read_asks_only_the_node_whose_shard_holds_the_segment() {
         let bytes = pack_bytes(2 * SEGMENT_SIZE as usize);
-        // The Pack starts at global segment 5, so its segment 1 is global segment 6, which
-        // shard 0 of 2 holds.
         let (_a, asked, shard0) = fake_download_node(
             &bytes,
             true,
@@ -1091,7 +973,6 @@ mod tests {
             skip: 300,
             take: 100,
         };
-        // Bytes [300, 400) of segment 2 sit in sector 1 of that segment.
         assert_eq!(entry_range(req), (2 * 1024 + 1, 2 * 1024 + 2));
     }
 

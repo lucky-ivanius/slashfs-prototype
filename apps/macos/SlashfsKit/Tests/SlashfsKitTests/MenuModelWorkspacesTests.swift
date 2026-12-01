@@ -2,15 +2,11 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Where a model opened web pages, in order.
 @MainActor
 final class OpenedURLs {
     var urls: [URL] = []
 }
 
-/// Shared Workspaces in the menu and their windows (SPEC §5.8, ADR-0016, ADR-0022): Drives
-/// grouped by Workspace once the account belongs to a shared one, "New Workspace…",
-/// "Invite Member…" for an Admin, and the invitations waiting for the account.
 @MainActor
 struct MenuModelWorkspacesTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -30,7 +26,6 @@ struct MenuModelWorkspacesTests {
         return model
     }
 
-    /// The menu's item titles, submenus by their titles, without dividers.
     func titles(_ model: MenuModel) -> [String] {
         model.menu.compactMap {
             switch $0 {
@@ -43,8 +38,6 @@ struct MenuModelWorkspacesTests {
             }
         }
     }
-
-    // MARK: Grouping
 
     @Test func drivesAreNotGroupedWhileTheAccountHasOnlyItsPersonalWorkspace() async {
         client.have([Self.notes])
@@ -77,8 +70,6 @@ struct MenuModelWorkspacesTests {
         let acme = shown.firstIndex(of: "Acme")
         #expect(acme.map { shown[$0 + 1] } == "No Drives yet")
     }
-
-    // MARK: New Workspace…
 
     @Test func newWorkspaceShowsOnlyWhileTheAccountMayMakeOne() async {
         client.have([Self.notes])
@@ -124,8 +115,6 @@ struct MenuModelWorkspacesTests {
         #expect(model.workspaceProblem == nil)
     }
 
-    // MARK: New Drive… in a Workspace
-
     @Test func newDriveMakesTheDriveInTheChosenWorkspace() async {
         client.belong(to: [Self.acme])
         client.have([Self.notes])
@@ -156,8 +145,6 @@ struct MenuModelWorkspacesTests {
 
         #expect(model.newDriveWorkspaces.map(model.name(of:)) == ["Personal", "Acme", "Lab"])
     }
-
-    // MARK: Invite Member…
 
     @Test func inviteMemberShowsOnlyForAnAdminOfASharedWorkspace() async {
         client.have([Self.notes])
@@ -223,8 +210,6 @@ struct MenuModelWorkspacesTests {
         #expect(client.invitedMembers.isEmpty)
     }
 
-    // MARK: Invitations
-
     static let invitation = InvitationInfo(
         workspaceId: "org_acme", workspaceName: "Acme", invitedByName: "Alice Admin",
         invitedAt: Date(timeIntervalSince1970: 1_780_000_000),
@@ -281,7 +266,6 @@ struct MenuModelWorkspacesTests {
         #expect(opened.urls.map(\.absoluteString) == [Self.invitation.acceptUrl])
         #expect(titles(model).contains("Invitation to Acme"), "until Clerk says they joined")
 
-        // They accept in Clerk's pages in the browser; the menu checks again soon.
         let acme = WorkspaceInfo(id: "org_acme", name: "Acme", personal: false, admin: false)
         client.joinInClerk([acme])
         for _ in 0..<200 where !titles(model).contains("Joining Acme…") {
@@ -292,7 +276,6 @@ struct MenuModelWorkspacesTests {
         #expect(shown.contains("Joining Acme…"))
         #expect(shown.contains("Its Drives show once an Admin’s slashfs lets you in"))
 
-        // An Admin's app sealed the Workspace Key, and the next listing opens it.
         client.joinInClerk([])
         client.belong(to: [acme])
         client.have([Self.notes, Self.plans])
@@ -349,8 +332,6 @@ struct MenuModelWorkspacesTests {
         #expect(titles(model).contains("Invitation to Acme"))
         #expect(model.drives != .listing)
     }
-
-    // MARK: Agents of shared Workspaces
 
     @Test func newAgentOffersOnlyTheDrivesOfWorkspacesTheAccountIsAnAdminOf() async {
         client.belong(to: [Self.acme, Self.lab])

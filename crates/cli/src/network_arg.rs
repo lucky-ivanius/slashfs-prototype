@@ -1,22 +1,15 @@
-//! The `--network` option. `slashfs-client` has no `clap`, so its [`Network`] gets this
-//! stand-in for the command line.
-
 use clap::ValueEnum;
 use slashfs_client::Network;
 
-/// Where a Drive lives (SPEC §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum NetworkArg {
-    /// 0G-Galileo testnet (development).
+    /// 0G Galileo testnet, for development
     Galileo,
-    /// 0G mainnet (alpha).
+    /// 0G mainnet (alpha)
     Mainnet,
 }
 
 impl NetworkArg {
-    /// The network a command uses when `--network` is not given: Galileo, where development
-    /// happens, or 0G mainnet in a build with the `mainnet` feature, as the published Linux
-    /// CLI is.
     pub const DEFAULT: Self = if cfg!(feature = "mainnet") {
         Self::Mainnet
     } else {

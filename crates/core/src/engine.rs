@@ -1,25 +1,3 @@
-//! The Commit pipeline and the read path (SPEC §5.4, §5.5).
-//!
-//! [`seed`] commits a [`SourceDir`] to a [`Storage`] as one Drive and returns its new
-//! [`Head`]. [`read`] fetches a byte range of a file back, and [`cat`] reads a whole
-//! file. Everything the engine handles stays in RAM (SPEC §1).
-//!
-//! ## How a Commit is laid out
-//!
-//! All of a Commit's encrypted Chunks and Manifest nodes ride in one set of Packs
-//! submitted together (ADR-0004). Items are appended depth-first, so every Chunk and
-//! child node lands before the node that points at it.
-//!
-//! 0G assigns the Packs' transaction sequence numbers only when the Commit lands, so a
-//! node points into its own Commit with a Pack-relative reference: "`n` Packs before the
-//! Pack holding me" (SPEC §5.3, [`PackRef::Relative`]). To fill that in, the engine must
-//! know which Pack the node itself lands in before sealing it. Both kinds of reference
-//! encode to the same width, so the node's size is known before its references are, and
-//! [`PackSet::next_pack_index`] says where a node of that size goes.
-//!
-//! Chunks already present in the Drive are not re-uploaded: their IDs are recognised from
-//! the previous Head and their existing absolute locations are reused (ADR-0002).
-
 use std::collections::HashMap;
 
 use crate::chunk::chunk_file;
@@ -30,22 +8,13 @@ use crate::pack::{Pack, PackSet, PackSlot};
 use crate::source::{SourceDir, SourceEntry};
 use crate::storage::{Storage, TxSeq};
 
-/// A Drive as a client holds it: its ID and its Drive Keys, one per Drive Key Generation
-/// (SPEC §5.1, ADR-0017).
-///
-/// The newest Drive Key reaches the client wrapped under its Workspace Key, or sealed to an
-/// Agent, from the Drive's Durable Object, with the older ones encrypted under it; this is
-/// them once opened. Its `Debug` output leaves the keys out.
 #[derive(Clone)]
 pub struct Drive {
-    /// The random 32-byte Drive ID carried in every Pack's 0G tag (SPEC §5.2).
     pub id: [u8; 32],
-    /// The Drive Keys.
     pub keys: DriveKeys,
 }
 
 impl Drive {
-    /// A new Drive with a random Drive ID and Drive Key, at its first generation.
     #[must_use]
     pub fn generate() -> Self {
         Self {
@@ -63,28 +32,15 @@ impl std::fmt::Debug for Drive {
     }
 }
 
-/// A Drive's Head: where the root folder node of its latest Manifest lives (SPEC §5.3).
-///
-/// It lives in the Drive's Durable Object and moves only by compare-and-swap. It holds no
-/// secret: the node it points at is sealed under the Drive Key.
+/// Where the root folder node of a Drive's latest Manifest lives. It moves only by
+/// compare-and-swap and holds no secret
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
-    /// Where the root folder node lives.
     pub root: Location,
 }
 
-/// Commits `dir` to `storage` as the whole content of `drive`, and returns its new
-/// [`Head`].
-///
-/// Pass the Drive's current Head as `prior` to commit a new version of it; Chunks it
-/// already holds are recognised and not re-uploaded (ADR-0002). Pass `None` for a Drive's
-/// first Commit. Moving the Head to the result is the caller's job.
-///
-/// # Errors
-///
-/// Returns an [`Error`] if encryption, Pack layout or the Commit fails, or
-/// [`Error::Storage`] if the backend does not return one consecutive sequence number per
-/// Pack.
+/// Commits `dir` as the whole content of `drive` and returns the new Head, without moving the
+/// Head. Pass the current Head as `prior` so Chunks the Drive already holds aren't uploaded again
 pub fn seed<S: Storage>(
     storage: &S,
     drive: &Drive,
@@ -93,7 +49,6 @@ pub fn seed<S: Storage>(
 ) -> Result<Head> {
     let cipher = drive.keys.cipher();
 
-    // Chunks already in the Drive, from the previous Head, so they are not re-uploaded.
     let known = match prior {
         Some(h) => read_known_chunks(storage, &cipher, h.root)?,
         None => HashMap::new(),
@@ -112,17 +67,8 @@ pub fn seed<S: Storage>(
     })
 }
 
-/// Reads the byte range `[offset, offset + length)` of the file at `path` in `drive` as of
-/// `head`.
-///
-/// Only the Chunks that cover the range are fetched and decrypted (SPEC §5.4). `path` is
-/// slash-separated and relative to the Drive root.
-///
-/// # Errors
-///
-/// Returns [`Error::NotFound`] or [`Error::WrongKind`] if the path does not name a file,
-/// [`Error::RangeOutOfBounds`] if the range runs past the file, or [`Error::Decrypt`] if a
-/// Chunk fails its integrity check.
+/// Reads `[offset, offset + length)` of the file at `path`, fetching only the Chunks that cover
+/// it. Fails with [`Error::RangeOutOfBounds`] if the range runs past the file
 pub fn read<S: Storage>(
     storage: &S,
     drive: &Drive,
@@ -136,19 +82,12 @@ pub fn read<S: Storage>(
     read_file_range(storage, &cipher, &file, holder, offset, length)
 }
 
-/// Reads a whole file at `path` in `drive` as of `head`.
-///
-/// # Errors
-///
-/// Same as [`read`].
 pub fn cat<S: Storage>(storage: &S, drive: &Drive, head: Head, path: &str) -> Result<Vec<u8>> {
     let cipher = drive.keys.cipher();
     let (file, holder) = resolve_file(storage, &cipher, head.root, path)?;
     read_file_range(storage, &cipher, &file, holder, 0, file.size)
 }
 
-/// Fetches and decrypts the Chunks of `file` that cover a byte range. `holder` is the
-/// Pack the file node was read from, which its Pack-relative references count from.
 fn read_file_range<S: Storage>(
     storage: &S,
     cipher: &Cipher,
@@ -168,25 +107,19 @@ fn read_file_range<S: Storage>(
     Ok(out)
 }
 
-// --- Commit layout ----------------------------------------------------------
-
-/// The result of laying out one Commit.
 struct Built {
     packs: Vec<Pack>,
     root: PackSlot,
 }
 
-/// Where an item a node points at lives.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target {
-    /// In a Pack from an earlier Commit.
     Earlier(Location),
-    /// In this Commit's Pack set.
     InCommit(PackSlot),
 }
 
 impl Target {
-    /// The reference to store in a node that lands in Pack `holder` of this Commit.
+    /// The reference to store in a node that lands in Pack `holder` of this Commit
     pub(crate) fn to_ref(self, holder: usize) -> Ref {
         match self {
             Self::Earlier(location) => Ref::absolute(location),
@@ -204,10 +137,6 @@ impl Target {
     }
 }
 
-/// Lays out a whole Commit into Packs, sealing every Chunk and Manifest node.
-///
-/// `chunks` starts as the Chunks already in the Drive and gains each new Chunk as it is
-/// sealed, so a Chunk repeated within one seed is also stored once.
 fn build_commit(
     cipher: &Cipher,
     dir: &SourceDir,
@@ -221,7 +150,6 @@ fn build_commit(
     })
 }
 
-/// Builds a folder node and all its descendants, returning where the folder node landed.
 fn build_dir(
     cipher: &Cipher,
     dir: &SourceDir,
@@ -254,7 +182,6 @@ fn build_dir(
     Ok(slot)
 }
 
-/// Builds a file node, chunking and (unless already present) sealing each Chunk.
 fn build_file(
     cipher: &Cipher,
     bytes: &[u8],
@@ -264,7 +191,6 @@ fn build_file(
     let mut parts = Vec::new();
     for plain in chunk_file(bytes) {
         let id = cipher.chunk_id(plain.data);
-        // Reuse a Chunk already in the Drive (prior Head) or already added this Commit.
         let target = match chunks.get(&id) {
             Some(&existing) => existing,
             None => {
@@ -295,20 +221,14 @@ fn build_file(
     Ok(slot)
 }
 
-/// Seals a Manifest node and appends it to the Pack set. Returns where it landed and the
-/// node as it was sealed.
-///
-/// `build` makes the node for a given holder Pack index, and `encode` turns it into
-/// plaintext. Its length does not depend on the index (references are fixed-width), so
-/// the engine encodes once to learn the size, asks the set which Pack a node of that size
-/// lands in, then builds and encodes it for real with that index.
+/// Seals a Manifest node into the Pack set and returns where it landed. References are
+/// fixed-width, so a first encoding gives the size, which picks the Pack it lands in
 pub(crate) fn append_node<N>(
     cipher: &Cipher,
     set: &mut PackSet,
     build: impl Fn(usize) -> N,
     encode: impl Fn(&N) -> Result<Vec<u8>>,
 ) -> Result<(PackSlot, N)> {
-    // Any index at or after every handed-out slot is a valid probe.
     let probe = encode(&build(set.next_pack_index(0)))?;
     let holder = set.next_pack_index((probe.len() + SEAL_OVERHEAD) as u64);
     let node = build(holder);
@@ -319,8 +239,7 @@ pub(crate) fn append_node<N>(
     Ok((slot, node))
 }
 
-/// Checks the backend returned one consecutive sequence number per Pack, which
-/// Pack-relative references depend on (ADR-0004: one `batchSubmit` per Commit).
+/// Checks for one consecutive sequence number per Pack, which Pack-relative references need
 pub(crate) fn check_consecutive(seqs: &[TxSeq], pack_count: usize) -> Result<()> {
     let consecutive = seqs
         .windows(2)
@@ -333,25 +252,18 @@ pub(crate) fn check_consecutive(seqs: &[TxSeq], pack_count: usize) -> Result<()>
     Ok(())
 }
 
-// --- Reading ----------------------------------------------------------------
-
-/// Fetches the sealed bytes at an absolute location.
 fn fetch<S: Storage>(storage: &S, location: Location) -> Result<Vec<u8>> {
     storage.read_range(location.tx_seq, location.offset, location.length)
 }
 
-/// Fetches, decrypts and decodes the folder node at `location`.
 fn load_folder<S: Storage>(storage: &S, cipher: &Cipher, location: Location) -> Result<FolderNode> {
     FolderNode::decode(&cipher.open_manifest(&fetch(storage, location)?)?)
 }
 
-/// Fetches, decrypts and decodes the file node at `location`.
 fn load_file<S: Storage>(storage: &S, cipher: &Cipher, location: Location) -> Result<FileNode> {
     FileNode::decode(&cipher.open_manifest(&fetch(storage, location)?)?)
 }
 
-/// Walks `path` from the root folder down to the file node it names. Returns the node
-/// and the Pack it was read from, which its Chunk references are relative to.
 fn resolve_file<S: Storage>(
     storage: &S,
     cipher: &Cipher,
@@ -393,8 +305,6 @@ fn resolve_file<S: Storage>(
     unreachable!("the loop returns on the last component")
 }
 
-/// Walks a Drive's Manifest from `root` and collects every Chunk ID it already holds,
-/// with its absolute location, so a re-seed can skip re-uploading Chunks (ADR-0002).
 fn read_known_chunks<S: Storage>(
     storage: &S,
     cipher: &Cipher,
@@ -405,7 +315,6 @@ fn read_known_chunks<S: Storage>(
     Ok(known)
 }
 
-/// Depth-first walk that records every Chunk a folder subtree references.
 fn collect_chunks<S: Storage>(
     storage: &S,
     cipher: &Cipher,
@@ -431,7 +340,6 @@ fn collect_chunks<S: Storage>(
     Ok(())
 }
 
-/// A fresh random Drive ID (SPEC §5.3).
 fn random_drive_id() -> [u8; 32] {
     use rand::RngCore;
     let mut id = [0u8; 32];

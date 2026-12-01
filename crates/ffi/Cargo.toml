@@ -8,11 +8,8 @@ publish.workspace = true
 
 [lib]
 name = "slashfs_ffi"
-# The app links the static library, inside an XCFramework (apps/macos/scripts/build-rust.sh).
 crate-type = ["lib", "staticlib"]
 
-# Generates the Swift bindings from the built library. Only the build script needs it, so
-# the library itself never pulls in UniFFI's code generators.
 [[bin]]
 name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
@@ -24,16 +21,11 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 anyhow = "1"
 slashfs-client.workspace = true
-# The 0G storage the mounts share.
 slashfs-core.workspace = true
 thiserror = "2"
-# The async calls wait on a thread that runs the blocking sign-in, with no runtime of their
-# own: Swift drives the futures.
 tokio = { version = "1", features = ["sync"] }
 uniffi = "0.32"
-# A warning when this Mac's device ID can't be recorded. The app installs no subscriber.
 tracing = "0.1"
 
-# The app's secrets live in the data protection keychain (ADR-0013).
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", features = ["OSX_10_15"] }

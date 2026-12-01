@@ -14,7 +14,6 @@ import {
 } from "../test/drives.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -36,7 +35,6 @@ afterEach(() => {
 type Admin = { userId: string; authorization: string };
 
 let users = 0;
-/** A Clerk user no other test has used, with their personal Workspace set up. */
 async function newAdmin(): Promise<Admin> {
   users += 1;
   const userId = `user_generations${users}`;
@@ -46,7 +44,6 @@ async function newAdmin(): Promise<Admin> {
 }
 
 let drives = 0;
-/** A Drive in the Admin's personal Workspace that no other test uses. */
 async function newDrive(admin: Admin): Promise<Hex> {
   drives += 1;
   const id = driveId(0x6e40 + drives);
@@ -54,12 +51,10 @@ async function newDrive(admin: Admin): Promise<Hex> {
   return id;
 }
 
-/** Stand-in bytes for a Drive Key sealed to an Agent. The Coordinator can't open it. */
 function sealedKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(96)}`;
 }
 
-/** Stand-in bytes for a previous Drive Key encrypted under the next one. */
 function previousKey(n: number): Hex {
   return `0x${n.toString(16).padStart(2, "0").repeat(72)}`;
 }
@@ -67,7 +62,6 @@ function previousKey(n: number): Hex {
 type Agent = { agentId: Hex; authorization: string; publicKey: Hex };
 
 let agents = 0;
-/** Makes a read-write Agent of the Admin's Workspace for `ids`, at generation 1. */
 async function makeAgent(admin: Admin, ids: Hex[]): Promise<Agent> {
   agents += 1;
   const key = publicKey(0x40 + agents);
@@ -115,7 +109,6 @@ async function getDrive(caller: { authorization: string }, id: Hex): Promise<Dri
   return (await call("GET", `/v1/drives/${id}`, caller)).json();
 }
 
-/** A new generation of Drive `id` sealed to `to`, as a Member's app makes it. */
 function generation(n: number, to: Agent[], key = wrappedKey(n)) {
   return {
     generation: n,
@@ -140,7 +133,6 @@ function moveHead(caller: { authorization: string }, id: Hex, body: unknown): Pr
   return call("PUT", `/v1/drives/${id}/head`, { authorization: caller.authorization, body });
 }
 
-/** Opens a Live Sync socket on Drive `id` and returns the messages it hears, as they come. */
 async function listen(caller: { authorization: string }, id: Hex): Promise<unknown[]> {
   const response = await exports.default.fetch(`https://coordinator.test/v1/drives/${id}/live`, {
     headers: { authorization: caller.authorization, upgrade: "websocket" },
@@ -155,7 +147,6 @@ async function listen(caller: { authorization: string }, id: Hex): Promise<unkno
   return heard;
 }
 
-/** Waits until `heard` has `count` messages, failing the test after a second. */
 async function heardAtLeast(heard: unknown[], count: number): Promise<void> {
   await vi.waitFor(
     () => {

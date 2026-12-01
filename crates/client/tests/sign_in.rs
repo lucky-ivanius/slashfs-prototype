@@ -1,6 +1,3 @@
-//! Signing in with Clerk and refreshing the access token, against a `mockito` Clerk and an
-//! in-memory secret store.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,9 +26,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// A browser that signs the user in: it follows the sign-in URL straight to the redirect,
-/// sending back `query` (with `{state}` replaced by the request's state). It records what
-/// it was asked to open.
 fn browser(
     query: &'static str,
     opened: Arc<Mutex<Option<url::Url>>>,
@@ -93,7 +87,6 @@ fn login_exchanges_the_code_with_its_pkce_verifier_and_stores_the_session() {
     assert_eq!(opened.path(), "/oauth/authorize");
     assert_eq!(query_param(&opened, "client_id"), "slashfs-cli");
     assert_eq!(query_param(&opened, "code_challenge_method"), "S256");
-    // The verifier sent to Clerk is the one the challenge was made from.
     assert_eq!(
         query_param(&opened, "code_challenge"),
         URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.lock().unwrap().as_bytes()))
@@ -243,7 +236,6 @@ fn a_session_is_kept_apart_for_each_clerk_app() {
     assert!(err.to_string().contains("slashfs login"), "{err}");
 }
 
-/// A store signed in to `app`, with a Master Key for `user_1`.
 fn signed_in_with_a_master_key(app: &ClerkApp) -> (Arc<MemorySecrets>, MasterKey) {
     let secrets = Arc::new(MemorySecrets::default());
     secrets.sign_in(
@@ -282,20 +274,16 @@ fn signing_out_when_signed_out_does_nothing() {
     sign_in::sign_out(&app(&clerk), &MemorySecrets::default()).unwrap();
 }
 
-/// The `redirect_uri` a sign-in URL sends the browser back to.
 fn redirect_uri(sign_in_url: &str) -> url::Url {
     let url = url::Url::parse(sign_in_url).unwrap();
     url::Url::parse(&query_param(&url, "redirect_uri")).unwrap()
 }
 
-/// Whether anything still listens where `redirect` points.
 fn is_listening(redirect: &url::Url) -> bool {
     let addr = (redirect.host_str().unwrap(), redirect.port().unwrap());
     std::net::TcpStream::connect(addr).is_ok()
 }
 
-/// Comes back from the sign-in page at `sign_in_url` with `query`, as a browser would
-/// once the user finishes there.
 fn come_back(sign_in_url: &str, query: &str) {
     let url = url::Url::parse(sign_in_url).unwrap();
     let target = format!(
@@ -326,7 +314,6 @@ fn a_sign_in_keeps_the_session_and_names_the_account() {
     let secrets = MemorySecrets::default();
 
     let sign_in = SignIn::start(&app).unwrap();
-    // The profile is what names the account.
     let scopes = query_param(&url::Url::parse(sign_in.url()).unwrap(), "scope");
     assert!(scopes.split(' ').any(|s| s == "profile"), "{scopes}");
     come_back(sign_in.url(), "code=the-code&state={state}");

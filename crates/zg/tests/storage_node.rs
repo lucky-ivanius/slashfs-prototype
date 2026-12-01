@@ -1,6 +1,3 @@
-//! `StorageNodeClient` against a fake storage node: the exact JSON-RPC requests it sends,
-//! and the decoding of responses in the shapes the node and the 0G SDK use.
-
 mod common;
 
 use common::{answer, hash, hash_hex, only_call, sample};
@@ -36,8 +33,6 @@ async fn a_client_reports_its_url_and_shard_config() {
 #[tokio::test]
 async fn file_info_is_looked_up_by_sequence_number() {
     let (mut server, client) = node().await;
-    // A storage node's `FileInfo`, with the fields this client ignores (`merkleNodes`,
-    // `pruned`) that newer nodes send.
     let (_mock, calls) = answer(
         &mut server,
         "zgs_getFileInfoByTxSeq",
@@ -133,7 +128,6 @@ async fn file_info_encodes_as_the_sdk_does() {
 #[tokio::test]
 async fn sectors_are_downloaded_by_sequence_number_as_base64() {
     let (mut server, client) = node().await;
-    // "AAEC" is base64 for [0, 1, 2].
     let (_mock, calls) = answer(
         &mut server,
         "zgs_downloadSegmentByTxSeq",
@@ -201,7 +195,6 @@ async fn the_shard_config_call_sends_no_params() {
 async fn uploaded_segments_carry_the_sdks_wire_format_and_proofs_that_check_out() {
     let (mut server, client) = node().await;
     let (_mock, calls) = answer(&mut server, "zgs_uploadSegments", json!({ "result": null })).await;
-    // Three segments and 1000 bytes: the last segment is cut to 4 sectors.
     let file = sample(3 * slashfs_zg::SEGMENT_SIZE + 1000);
     let tree = MerkleTree::new(&file).unwrap();
     let segments: Vec<SegmentWithProof> = (0..data_segments(file.len()))
@@ -232,7 +225,6 @@ async fn uploaded_segments_carry_the_sdks_wire_format_and_proofs_that_check_out(
     );
     assert_eq!(last["index"], 3);
     assert_eq!(last["fileSize"], file.len());
-    // 4 sectors of base64: 1024 bytes are 1368 characters with padding.
     assert_eq!(last["data"].as_str().unwrap().len(), 1368);
     let proof = tree.proof(3).unwrap();
     assert_eq!(
@@ -243,7 +235,6 @@ async fn uploaded_segments_carry_the_sdks_wire_format_and_proofs_that_check_out(
         })
     );
 
-    // What the node decodes is what was built, and every segment checks out.
     let decoded: Vec<SegmentWithProof> = serde_json::from_value(params[0].clone()).unwrap();
     assert_eq!(decoded, segments);
     for segment in &decoded {
@@ -254,7 +245,6 @@ async fn uploaded_segments_carry_the_sdks_wire_format_and_proofs_that_check_out(
 #[tokio::test]
 async fn a_json_rpc_error_keeps_its_code_message_and_data() {
     let (mut server, client) = node().await;
-    // What a storage node answers for an upload to a finalized file.
     let (_mock, _) = answer(
         &mut server,
         "zgs_uploadSegments",
@@ -433,7 +423,6 @@ async fn a_response_of_the_wrong_shape_is_a_decode_error_with_its_cause() {
 
 #[tokio::test]
 async fn an_unreachable_node_is_an_http_error_with_its_cause() {
-    // Bind a port, then free it, so nothing listens there.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

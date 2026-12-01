@@ -1,14 +1,3 @@
-/**
- * Pays for one Commit (SPEC §4.2, §5.5 step 3): check the user reaches the Drive, count their
- * uploaded bytes, send every Pack in one `batchSubmit` from the sponsor wallet, and read
- * each Pack's sequence number from the receipt. Moving the Head is a separate call, once the
- * Packs are finalized.
- *
- * The bytes are counted before anything is sent and taken back if the node refuses the
- * transaction or it reverts. A transaction whose send reply was lost, or that was not seen
- * in time, stays counted, because it may still land.
- */
-
 import {
   type Address,
   type Hex,
@@ -24,41 +13,34 @@ import { batchSubmitCalldata, flowAbi, marketAbi, submissionIndexes } from "../l
 import type { Caller } from "../types.ts";
 import { getDrive, readOnly } from "./drives.ts";
 
-/** Gas headroom over the node's estimate, in percent (the 0G SDKs use the same). */
 const GAS_BUFFER_PERCENT = 120n;
 
-/** How often to ask for the receipt. 0G makes a block about every 0.84 s (SPEC §7). */
 const RECEIPT_POLL_MS = 500;
 
-/** How long to wait for the receipt before giving the client the hash and an error. */
 const RECEIPT_TIMEOUT_MS = 60_000;
 
-/** The response to a landed Commit. */
 export type CommitResult = {
-  /** The Commit's Flow transaction. */
   txHash: Hex;
-  /** Each Pack's sequence number, in request order. They are consecutive (ADR-0006). */
   txSeqs: number[];
-  /** The user's uploaded bytes after this Commit. */
   usedBytes: number;
 };
 
 const markets = new Map<Address, Promise<Address>>();
 
+/**
+ * Counts the bytes, sends every Pack in one `batchSubmit` and waits for the receipt. The count is
+ * taken back only if 0G refuses the transaction or it reverts
+ */
 export async function submitCommit(
   env: CloudflareBindings,
   caller: Caller,
   request: CommitRequest,
 ): Promise<CommitResult> {
-  // Only the Members of a Drive's Workspace, and its read-write Agents, may add to it, so
-  // nobody else's Packs carry its tag or spend the sponsor wallet.
   const drive = await getDrive(env, caller, request.driveId);
   if ("access" in drive && drive.access !== "read_write") {
     throw readOnly();
   }
 
-  // An Agent's uploads count against the account that owns its Workspace: for a personal
-  // Workspace, its ID is that account's.
   const account = caller.kind === "agent" ? caller.workspaceId : caller.userId;
   const bytes = chargedBytes(request);
   const usage = env.USER_USAGE.getByName(account);
@@ -83,7 +65,6 @@ export async function submitCommit(
     if (result.outcome === "refused") {
       throw new Error(result.reason);
     }
-    // A lost reply leaves the outcome to the chain: wait for the receipt as if it was sent.
     hash = result.hash;
   } catch (error) {
     await usage.remove(bytes);
@@ -94,7 +75,6 @@ export async function submitCommit(
   try {
     receipt = await waitForReceipt(client, hash);
   } catch (error) {
-    // If the transaction was dropped, later Commits must not queue behind its nonce.
     await wallet.forgetNonce();
     throw error;
   }
@@ -118,7 +98,6 @@ export async function submitCommit(
   };
 }
 
-/** The Market contract's price per sector, with the Market's address cached per isolate. */
 async function pricePerSector(client: PublicClient, flow: Address): Promise<bigint> {
   let market = markets.get(flow);
   if (market === undefined) {

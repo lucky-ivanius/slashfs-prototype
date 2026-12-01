@@ -1,29 +1,18 @@
 import Foundation
 
-/// The Agents an Admin has, as the Agents window shows them.
 public enum AgentsState: Equatable, Sendable {
-    /// Not asked yet, or not signed in.
     case notListed
-    /// Asking the Client.
     case listing
-    /// The Agents, newest first.
     case listed([AgentInfo])
-    /// The Client couldn't list them. It holds the Client's detail.
     case failed(String)
 }
 
-/// Why "New Agent…" or "Remove" didn't go on.
 public enum AgentProblem: Equatable, Sendable {
     case nameInvalid(DriveNameProblem)
-    /// No Drive was picked.
     case needsDrives
-    /// The Drives picked are in more than one Workspace.
     case severalWorkspaces
-    /// The account is no Admin of the Drives' Workspace.
     case notAdmin
-    /// Making the Agent failed some other way. It holds the Client's detail.
     case createFailed(String)
-    /// Removing the Agent named `agent` failed. It holds the Client's detail.
     case removeFailed(agent: String, String)
 
     init(creating error: any Error) {
@@ -37,7 +26,6 @@ public enum AgentProblem: Equatable, Sendable {
             }
     }
 
-    /// What went wrong, in a line.
     public var title: String {
         switch self {
         case .nameInvalid(.empty): String(localized: "Give the Agent a name")
@@ -55,7 +43,6 @@ public enum AgentProblem: Equatable, Sendable {
         }
     }
 
-    /// The Client's detail, if there is one.
     public var detail: String? {
         switch self {
         case .nameInvalid, .needsDrives, .severalWorkspaces, .notAdmin: nil
@@ -64,22 +51,17 @@ public enum AgentProblem: Equatable, Sendable {
     }
 }
 
-// MARK: - The Agents window
-
 extension MenuModel {
-    /// Whether "Agents…" shows in the menu: for an Admin, once this Mac is set up. Every
-    /// account is the Admin of its personal Workspace.
+    /// True once this Mac is set up, since every account is the Admin of its personal Workspace
     public var isAdmin: Bool {
         guard case .signedIn = signIn, onboarding == nil, case .listed = drives else { return false }
         return true
     }
 
-    /// "Agents…", for an Admin.
     var agentsEntries: [MenuEntry] {
         isAdmin ? [.button(String(localized: "Agents…"), .showAgents)] : []
     }
 
-    /// Lists the Agents, as when the Agents window opens.
     public func listAgents() async {
         guard let client, isAdmin else { return }
         if case .listed = agents {} else { agents = .listing }
@@ -93,16 +75,13 @@ extension MenuModel {
         }
     }
 
-    /// The Drives an Agent can be made for: the ones this Mac opens, in the Workspaces the
-    /// account is an Admin of.
     public var agentDriveOptions: [DriveInfo] {
         guard case .listed(let list) = drives else { return [] }
         let admin = Set(list.workspaces.filter(\.admin).map(\.id))
         return list.drives.filter { admin.contains($0.workspaceId) }
     }
 
-    /// Makes an Agent called `name` for `choices`, a Drive ID and its access each. Once it is
-    /// made, its token shows, once. Returns whether it was made.
+/// Makes an Agent for `choices`, access by Drive ID. Its token shows in `newAgent` once
     @discardableResult
     public func createAgent(named name: String, drives choices: [String: AgentAccess]) async -> Bool {
         guard let client, isAdmin, !isCreatingAgent else { return false }
@@ -128,26 +107,22 @@ extension MenuModel {
         }
     }
 
-    /// Copies the new Agent's token.
     public func copyAgentToken() {
         guard let newAgent else { return }
         copy(newAgent.token)
         copiedAgentToken = true
     }
 
-    /// Forgets the new Agent's token, as when the Admin is done with it. It can't be shown
-    /// again.
+    /// Forgets the new Agent's token for good. It can't be shown again
     public func hideAgentToken() {
         newAgent = nil
         copiedAgentToken = false
     }
 
-    /// Clears what went wrong with the last "New Agent…" or "Remove".
     public func clearAgentProblem() {
         agentProblem = nil
     }
 
-    /// Removes `agent`. Its token stops working at once.
     public func removeAgent(_ agent: AgentInfo) async {
         guard let client, isAdmin, !removingAgents.contains(agent.id) else { return }
         removingAgents.insert(agent.id)
@@ -166,8 +141,6 @@ extension MenuModel {
         }
     }
 
-    /// The Agent's Drives and what it may do with each, such as
-    /// "Notes: read and write · Docs: read-only".
     public func drivesLine(of agent: AgentInfo) -> String {
         agent.drives.map { drive in
             let name = drive.name ?? String(localized: "A Drive this Mac doesn’t open")
@@ -176,13 +149,11 @@ extension MenuModel {
         .joined(separator: " · ")
     }
 
-    /// When the Agent last connected, such as "Last connected 3 May 2026 at 10:41".
     public func lastConnectedLine(of agent: AgentInfo) -> String {
         guard let at = agent.lastConnectedAt else { return String(localized: "Never connected") }
         return String(localized: "Last connected \(format.dateAndTime(at))")
     }
 
-    /// What an Agent may do with a Drive, in a few words.
     public static func accessWord(_ access: AgentAccess) -> String {
         switch access {
         case .readWrite: String(localized: "read and write")
@@ -190,7 +161,6 @@ extension MenuModel {
         }
     }
 
-    /// Forgets the Agents and any token that shows, as at Sign Out.
     func forgetAgents() {
         agents = .notListed
         agentProblem = nil
@@ -199,7 +169,6 @@ extension MenuModel {
 }
 
 extension MenuFormat {
-    /// The date and time of `date`, such as "3 May 2026 at 10:41".
     func dateAndTime(_ date: Date) -> String {
         var style = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale)
         style.timeZone = timeZone

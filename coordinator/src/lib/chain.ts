@@ -1,5 +1,3 @@
-/** The 0G chain the Worker is configured for (wrangler.jsonc), through viem. */
-
 import {
   type Address,
   type PublicClient,
@@ -29,13 +27,7 @@ export function flowAddress(env: CloudflareBindings): Address {
   return getAddress(env.ZG_FLOW_CONTRACT);
 }
 
-/**
- * The sponsor wallet that pays for every 0G transaction (SPEC §4.2). Its key only ever
- * exists as the SPONSOR_PRIVATE_KEY Cloudflare secret.
- *
- * @throws {CoordinatorError} 500 if the secret is missing or is not a private key. The cause is
- *   not attached, because it could echo part of the key.
- */
+/** The error it throws leaves out the cause, which could echo part of the key */
 export function sponsorAccount(env: CloudflareBindings): PrivateKeyAccount {
   try {
     return privateKeyToAccount(env.SPONSOR_PRIVATE_KEY as `0x${string}`);

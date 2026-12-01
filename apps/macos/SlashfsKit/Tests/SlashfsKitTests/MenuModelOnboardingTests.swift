@@ -2,9 +2,6 @@ import Foundation
 import SlashfsKit
 import Testing
 
-/// Setting slashfs up at first launch, with no phrase to see (SPEC §5.8, ADR-0019): a new
-/// account, a Mac that iCloud Keychain gave the Master Key, a Mac that needs the Recovery
-/// Key, and "New Drive…".
 @MainActor
 struct MenuModelOnboardingTests {
     let client = FakeClient(account: Account(name: "Ada Lovelace"))
@@ -28,7 +25,6 @@ struct MenuModelOnboardingTests {
         return model
     }
 
-    /// Signs in on `client`, with the browser coming back for Ada.
     func signedIn(_ model: MenuModel, on client: FakeClient) async throws {
         let signingIn = Task { await model.startSignIn() }
         try await waitUntil { client.isWaitingForBrowser }
@@ -39,8 +35,6 @@ struct MenuModelOnboardingTests {
     func mountpoint(_ id: String) -> URL {
         URL(filePath: "/Users/ada/slashfs/\(id)", directoryHint: .isDirectory)
     }
-
-    // MARK: Where it starts
 
     @Test func aMacNobodyIsSignedInToStartsAtSignInAndAsksForTheWindow() async {
         let model = await started(client: FakeClient())
@@ -78,8 +72,6 @@ struct MenuModelOnboardingTests {
         #expect(model.menu.contains(.button("Continue Setup…", .showOnboarding)))
         #expect(!model.menu.contains(.button("New Drive…", .newDrive)))
     }
-
-    // MARK: A new account
 
     @Test func aNewUserNamesTheirDriveAndReachesItInFinderWithoutSeeingAKey() async throws {
         let client = FakeClient()
@@ -145,8 +137,6 @@ struct MenuModelOnboardingTests {
         #expect(model.onboardingProblem == .needsRecoveryKey)
     }
 
-    // MARK: A Mac that iCloud Keychain gave the Master Key
-
     @Test func signingInOnAMacThatHasTheMasterKeySkipsNamingAndPicksDrivesToMount() async throws {
         let client = FakeClient()
         let model = await started(client: client)
@@ -177,8 +167,6 @@ struct MenuModelOnboardingTests {
 
         #expect(model.onboarding == nil)
     }
-
-    // MARK: A Mac without the Master Key
 
     @Test(arguments: [MenuModelOnboardingTests.words, FakeClient.key.code])
     func theRecoveryKeyAsWordsOrAsTheCodeListsTheDrivesToPickThenMountsThem(recoveryKey: String)
@@ -275,8 +263,6 @@ struct MenuModelOnboardingTests {
         #expect(model.onboarding == .pickDrives([Self.work]))
     }
 
-    // MARK: Resuming
-
     @Test func quittingAtTheNetworkPromptResumesThereWithoutSigningIn() async {
         let model = await started()
         await model.createFirstDrive(named: "Work")
@@ -312,7 +298,6 @@ struct MenuModelOnboardingTests {
     @Test func quittingWhileTheDrivesMountResumesMountingThem() async throws {
         let model = await started()
         await model.createFirstDrive(named: "Work")
-        // Quit while the Drive is still mounting.
         await model.continuePastNetworkPrompt()
 
         let relaunched = await started()
@@ -336,8 +321,6 @@ struct MenuModelOnboardingTests {
         #expect(progress.progress == nil)
         #expect(!other.mounts.contains("work"))
     }
-
-    // MARK: New Drive…
 
     @Test func aSetUpMacOffersNewDriveUnderItsDrives() async {
         client.have([Self.work])

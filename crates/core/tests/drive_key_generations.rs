@@ -1,9 +1,3 @@
-//! Tests for Drive Key Generations in the Commit pipeline (issue #86, SPEC §5.1, §5.6,
-//! ADR-0017). A writer mounts the Drive through its view and Committer, against an in-RAM
-//! fake 0G and a fake Coordinator that, like the Drive's Durable Object, refuses a Head
-//! move sealed with an older generation than the Drive's. Removing an Agent is the
-//! Coordinator moving the Drive to a new generation behind the writer's back.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,13 +7,10 @@ use slashfs_core::storage::fake::FakeStorage;
 use slashfs_core::view::{DriveView, NodeKind, ROOT, ReaderConfig};
 use slashfs_core::{CommitConfig, Committer, Drive, Error, Head, HeadStore, Result, Storage};
 
-/// The Drive's Durable Object: its Head, moved by compare-and-swap, and its keys at the
-/// newest generation.
 struct Coordinator {
     drive_id: [u8; 32],
     head: Mutex<Option<Head>>,
     keys: Mutex<DriveKeys>,
-    /// How many Head moves it refused as sealed with an older generation.
     refused: Mutex<usize>,
 }
 
@@ -37,8 +28,6 @@ impl Coordinator {
         *self.head.lock().unwrap()
     }
 
-    /// An Agent is removed and a Member's app makes the next generation. Returns the keys
-    /// the removed Agent had.
     fn remove_an_agent(&self) -> DriveKeys {
         let mut keys = self.keys.lock().unwrap();
         let (next, _previous_key) = keys.next(&self.drive_id).unwrap();
@@ -96,7 +85,6 @@ impl Fixture {
         }
     }
 
-    /// Mounts the Drive with `keys`, as of the Head the Coordinator has now.
     fn mount_with(&self, keys: DriveKeys) -> Writer {
         let drive = Drive {
             id: self.drive.id,
@@ -121,20 +109,16 @@ impl Fixture {
         Writer { view, committer }
     }
 
-    /// Mounts the Drive with the keys the Coordinator hands out now.
     fn mount(&self) -> Writer {
         self.mount_with(self.coordinator.keys.lock().unwrap().clone())
     }
 
-    /// The sealed bytes at `at`.
     fn sealed(&self, at: Location) -> Vec<u8> {
         self.store
             .read_range(at.tx_seq, at.offset, at.length)
             .unwrap()
     }
 
-    /// Where the root folder, the node of file `name` in it and that file's Chunks live,
-    /// read with `cipher`.
     fn locations(&self, cipher: &Cipher, name: &str) -> (Location, Location, Vec<Location>) {
         let root = self.coordinator.head().unwrap().root;
         let folder =
@@ -181,7 +165,6 @@ impl Writer {
     }
 }
 
-/// Bytes that cut into several Chunks, the same each time for the same `seed`.
 fn content(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
@@ -195,7 +178,6 @@ fn a_commit_sealed_with_the_old_generation_is_refused_sealed_again_and_lands() {
     writer.save("before.txt", b"written before the removal");
     writer.commit();
 
-    // The writer still has the old keys when it saves this.
     fixture.coordinator.remove_an_agent();
     writer.save("after.txt", b"written after the removal");
     writer.commit();
@@ -237,7 +219,6 @@ fn what_is_committed_after_the_removal_does_not_open_with_the_removed_agents_key
             Err(Error::Decrypt)
         ));
     }
-    // A mount with the removed key can't even list the Drive now.
     let outsider = fixture.mount_with(removed);
     assert!(outsider.view.list(ROOT).is_err());
 }
@@ -252,7 +233,6 @@ fn every_earlier_pack_opens_with_the_newest_key_and_its_chunks_are_not_uploaded_
 
     fixture.coordinator.remove_an_agent();
     fixture.coordinator.remove_an_agent();
-    // A Mac that mounts now gets generation 3, with the older two encrypted under it.
     let writer = fixture.mount();
     assert_eq!(writer.view.generation(), 3);
     assert_eq!(writer.read("early.bin"), early);

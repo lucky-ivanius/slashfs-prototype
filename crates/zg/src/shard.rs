@@ -1,27 +1,16 @@
-//! How 0G shards the Flow across storage nodes (SPEC §5.4).
-//!
-//! A storage node with shard config `shard_id`/`num_shard` holds every global segment
-//! whose index is `shard_id` modulo `num_shard`, where `num_shard` is a power of two. A set
-//! of nodes "covers" the Flow `r` times when every segment is on at least `r` of them.
-//! This follows the 0G Rust SDK's `common/shard.rs`.
-
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use serde::{Deserialize, Serialize};
 
-/// Which segments of the Flow a storage node holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardConfig {
-    /// The node's shard, below `num_shard`.
     pub shard_id: u64,
-    /// How many shards the Flow is split into. A power of two.
     pub num_shard: u64,
 }
 
 impl Default for ShardConfig {
-    /// One shard: the node holds every segment.
     fn default() -> Self {
         Self {
             shard_id: 0,
@@ -31,22 +20,18 @@ impl Default for ShardConfig {
 }
 
 impl ShardConfig {
-    /// Whether 0G allows this config: `num_shard` is a power of two and `shard_id` is
-    /// below it.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.num_shard.is_power_of_two() && self.shard_id < self.num_shard
     }
 
-    /// Whether a node with this config holds global segment `segment`.
     #[must_use]
     pub fn has_segment(&self, segment: u64) -> bool {
         self.num_shard < 2 || segment % self.num_shard == self.shard_id
     }
 
-    /// The first global segment from `first` on that a node with this config holds,
-    /// saturating at `u64::MAX`. An invalid config holds no segment, so it gets
-    /// `u64::MAX`.
+    /// The first segment from `first` on that this config holds. An invalid config gets
+    /// `u64::MAX`
     #[must_use]
     pub fn next_segment_index(&self, first: u64) -> u64 {
         if self.num_shard < 2 {
@@ -65,30 +50,23 @@ impl ShardConfig {
     }
 }
 
-/// A storage node as the indexer lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardedNode {
-    /// The node's JSON-RPC URL.
     pub url: String,
-    /// The node's shard config, as the indexer last saw it.
     pub config: ShardConfig,
-    /// The indexer's last measured round trip to the node, in milliseconds.
     pub latency: i64,
-    /// When the indexer first saw the node, as a Unix timestamp.
     pub since: i64,
 }
 
-/// The indexer's storage nodes (`indexer_getShardedNodes`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardedNodes {
-    /// Nodes the indexer's operator trusts. Uploads go only to these.
+    /// Nodes the indexer's operator trusts. Uploads go only to these
     #[serde(
         default,
         deserialize_with = "crate::encoding::null_as_empty::deserialize"
     )]
     pub trusted: Vec<ShardedNode>,
-    /// Nodes the indexer found on the network.
     #[serde(
         default,
         deserialize_with = "crate::encoding::null_as_empty::deserialize"
@@ -96,9 +74,6 @@ pub struct ShardedNodes {
     pub discovered: Vec<ShardedNode>,
 }
 
-/// Whether nodes with `configs` hold every segment at least `expected_replica` times.
-///
-/// The 0G SDK's `check_replica`. Invalid configs count for nothing.
 #[must_use]
 pub fn check_replica(configs: &[ShardConfig], expected_replica: usize) -> bool {
     let mut sorted: Vec<&ShardConfig> = configs.iter().collect();
@@ -107,11 +82,7 @@ pub fn check_replica(configs: &[ShardConfig], expected_replica: usize) -> bool {
 }
 
 /// A small set of `nodes` that holds every segment `expected_replica` times, or `None` if
-/// `nodes` cannot.
-///
-/// Nodes are tried from the fewest shards up, and one is kept only if it adds a replica of
-/// some segment that still needs one, as the 0G SDK's `select` does when not shuffling.
-/// Nodes with invalid configs are never picked.
+/// they can't. Nodes with invalid configs are never picked
 #[must_use]
 pub fn select(nodes: &[ShardedNode], expected_replica: usize) -> Option<Vec<ShardedNode>> {
     let mut sorted: Vec<&ShardedNode> = nodes.iter().collect();
@@ -119,13 +90,10 @@ pub fn select(nodes: &[ShardedNode], expected_replica: usize) -> Option<Vec<Shar
     select_in_order(&sorted, expected_replica)
 }
 
-/// [`select`] with `nodes` tried in a random order, which spreads uploads over the nodes
-/// as the SDK's `select(.., random = true)` does.
 pub(crate) fn select_shuffled(
     nodes: &[ShardedNode],
     expected_replica: usize,
 ) -> Option<Vec<ShardedNode>> {
-    // `RandomState` is seeded at random, which is all the shuffle needs.
     let state = RandomState::new();
     let mut shuffled: Vec<&ShardedNode> = nodes.iter().collect();
     shuffled.sort_by_cached_key(|n| state.hash_one(&n.url));
@@ -137,8 +105,6 @@ fn select_in_order(nodes: &[&ShardedNode], expected_replica: usize) -> Option<Ve
     Some(picked.into_iter().map(|i| nodes[i].clone()).collect())
 }
 
-/// Tries `configs` in order and returns the positions of those that complete
-/// `expected_replica` covers of the Flow, or `None` if they run out first.
 fn cover<'a>(
     configs: impl IntoIterator<Item = &'a ShardConfig>,
     expected_replica: usize,
@@ -149,7 +115,6 @@ fn cover<'a>(
     let mut root = CoverNode::new(1);
     let mut picked = Vec::new();
     for (i, config) in configs.into_iter().enumerate() {
-        // An invalid `num_shard` would never meet a level of the tree.
         if config.is_valid() && root.insert(config.num_shard, config.shard_id, expected_replica) {
             picked.push(i);
         }
@@ -160,13 +125,9 @@ fn cover<'a>(
     None
 }
 
-/// A node of the binary tree of shards: the root is the whole Flow, and the children of a
-/// node of `n` shards are its two halves at `2n` shards. `replica` is how many times every
-/// segment under the node is held.
 struct CoverNode {
     children: Option<Box<[CoverNode; 2]>>,
     num_shard: u64,
-    /// Replicas added to this whole subtree and not yet pushed to the children.
     pending: usize,
     replica: usize,
 }
@@ -181,8 +142,6 @@ impl CoverNode {
         }
     }
 
-    /// Adds a node holding shard `shard_id` of `num_shard` (relative to this subtree) if
-    /// some segment under it still needs a replica, and says whether it did.
     fn insert(&mut self, num_shard: u64, shard_id: u64, expected_replica: usize) -> bool {
         if self.replica >= expected_replica {
             return false;
@@ -200,8 +159,6 @@ impl CoverNode {
         inserted
     }
 
-    /// Makes the children if they don't exist yet, hands them the pending replicas, and
-    /// returns them.
     fn push_down(&mut self) -> &mut [CoverNode; 2] {
         let num_shard = self.num_shard << 1;
         let pending = std::mem::take(&mut self.pending);

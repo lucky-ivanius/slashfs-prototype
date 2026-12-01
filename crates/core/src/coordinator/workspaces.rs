@@ -1,22 +1,3 @@
-//! Shared Workspaces at the Coordinator (SPEC §4.2, ADR-0016).
-//!
-//! A shared Workspace is a Clerk Organization. The Client makes one in two calls:
-//! [`CoordinatorClient::create_shared_workspace`] makes the Organization and learns its ID,
-//! which the Workspace Key's seal names, and [`CoordinatorClient::set_up_shared_workspace`]
-//! keeps the Workspace Key sealed to the Admin's own public key.
-//!
-//! Members join by invitation (ADR-0022). An Admin invites an email address with
-//! [`CoordinatorClient::invite`], which answers the same whether or not an account has it.
-//! The invited account reads its [`CoordinatorClient::invitations`], each with the link
-//! Clerk's hosted pages accept it at, and declines one with
-//! [`CoordinatorClient::decline_invitation`]. Accepting is Clerk's own workflow, never a call
-//! here. Once it accepts, an Admin's app sees it among the Workspace's
-//! [`new_members`](WorkspaceRecord::new_members) and keeps the Workspace Key sealed to it
-//! with [`CoordinatorClient::seal_for_member`].
-//!
-//! Once a Member is removed, a remaining Member's app makes the Workspace Key's next
-//! generation and keeps it with [`CoordinatorClient::add_workspace_generation`] (ADR-0017).
-
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
@@ -25,34 +6,19 @@ use super::{
     WorkspaceRecord, hex_bytes,
 };
 
-/// An invitation to a shared Workspace, as the invited account sees it. Nothing else of the
-/// Workspace shows before it accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invitation {
-    /// The Workspace's ID: its Clerk Organization's.
     pub workspace_id: String,
-    /// The Workspace's name when the invitation was sent.
     pub name: String,
-    /// The Clerk user ID of the Admin who sent it, or `None` for one sent from Clerk's
-    /// dashboard.
     pub invited_by: Option<String>,
-    /// The Admin's name, or their email address when Clerk has no name for them.
     pub invited_by_name: Option<String>,
-    /// When it was sent, in milliseconds since the Unix epoch.
     pub invited_at_ms: u64,
-    /// The link Clerk's hosted pages accept it at, as in Clerk's email, if Clerk gives one.
     pub accept_url: Option<String>,
 }
 
 impl CoordinatorClient {
-    /// Makes a shared Workspace called `name`, a Clerk Organization whose first Admin is the
-    /// user, and returns its ID. It isn't listed until
-    /// [`set_up_shared_workspace`](Self::set_up_shared_workspace) keeps its key.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::WorkspacesOff`] while Clerk lets the user make none, or
-    /// another [`CoordinatorError`] if the call fails.
+    /// Makes a shared Workspace, a Clerk Organization with the user as first Admin, and returns
+    /// its ID. It isn't listed until `set_up_shared_workspace` stores its key
     pub async fn create_shared_workspace(&self, name: &str) -> Result<String, CoordinatorError> {
         let made: MadeWorkspace = self
             .call(
@@ -65,15 +31,6 @@ impl CoordinatorClient {
         Ok(made.workspace_id)
     }
 
-    /// Sets up the shared Workspace `workspace_id`, which the user is an Admin of, at the
-    /// first Drive Key Generation, with its Workspace Key sealed to the user's own public
-    /// key. The same key again changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::WorkspaceExists`] if it was set up with another key,
-    /// [`CoordinatorError::NotAdmin`] if the user isn't one of its Admins, or another
-    /// [`CoordinatorError`] if the call fails.
     pub async fn set_up_shared_workspace(
         &self,
         workspace_id: &str,
@@ -89,13 +46,8 @@ impl CoordinatorClient {
         set_up.parse()
     }
 
-    /// Invites `email` to the shared Workspace `workspace_id`, which the user is an Admin
-    /// of. The Coordinator answers the same whether or not an account has `email`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::NotAdmin`] if the user isn't one of its Admins, or another
-    /// [`CoordinatorError`] if the call fails.
+    /// Invites `email` to a shared Workspace. The Coordinator answers the same whether or not an
+    /// account has that address
     pub async fn invite(&self, workspace_id: &str, email: &str) -> Result<(), CoordinatorError> {
         let path = format!("/v1/workspaces/{workspace_id}/invitations");
         self.send(
@@ -108,12 +60,6 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// The invitations Clerk matched to the user's email addresses, to Workspaces they
-    /// aren't a Member of.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the call fails or its answer is malformed.
     pub async fn invitations(&self) -> Result<Vec<Invitation>, CoordinatorError> {
         let listed: InvitationList = self
             .call::<(), _>(Method::GET, "/v1/invitations", None, DRIVE_TIMEOUT)
@@ -137,12 +83,6 @@ impl CoordinatorClient {
             .collect())
     }
 
-    /// Declines the user's invitation to the shared Workspace `workspace_id`, which is then
-    /// forgotten. Declining one that isn't there changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CoordinatorError`] if the call fails.
     pub async fn decline_invitation(&self, workspace_id: &str) -> Result<(), CoordinatorError> {
         let path = format!("/v1/invitations/{workspace_id}");
         self.send::<()>(Method::DELETE, &path, None, DRIVE_TIMEOUT)
@@ -150,16 +90,8 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// Keeps the shared Workspace `workspace_id`'s Workspace Key sealed to `user_id`, a
-    /// Member who joined, at `generation`. If an Admin's app sealed it to them first, that
-    /// one stays.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::OldGeneration`] if the Workspace is at another
-    /// generation, [`CoordinatorError::MemberNotFound`] if Clerk doesn't count `user_id` as
-    /// a Member, [`CoordinatorError::NotAdmin`] if the user isn't one of its Admins, or
-    /// another [`CoordinatorError`] if the call fails.
+    /// Stores the Workspace Key sealed to `user_id`, a Member who joined, at `generation`. If
+    /// another Admin's app sealed it to them first, that one stays
     pub async fn seal_for_member(
         &self,
         workspace_id: &str,
@@ -177,15 +109,6 @@ impl CoordinatorClient {
         Ok(())
     }
 
-    /// Keeps the next generation of the shared Workspace `workspace_id`'s Workspace Key, if
-    /// the Workspace still needs it and is at the generation before (ADR-0017), and returns
-    /// the Workspace as the user sees it then.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoordinatorError::OldGeneration`] if another app made it first or the
-    /// Workspace needs none, [`CoordinatorError::MembersChanged`] if it isn't sealed to
-    /// exactly the Workspace's Members, or another [`CoordinatorError`] if the call fails.
     pub async fn add_workspace_generation(
         &self,
         workspace_id: &str,

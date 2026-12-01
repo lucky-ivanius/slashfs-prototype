@@ -6,7 +6,6 @@ import { call, createDrive, driveId, head } from "../test/drives.ts";
 import { FakeClerk } from "../test/clerk.ts";
 import { bearer, withClerkJwks } from "../test/sign-in.ts";
 
-// One fake for the whole file: Clerk's client keeps the first `fetch` it is given.
 const clerk = new FakeClerk();
 
 beforeEach(() => {
@@ -22,17 +21,13 @@ afterEach(() => {
 });
 
 let users = 0;
-/** A Clerk user no other test has used. */
 async function newUser(): Promise<string> {
   users += 1;
   return bearer(`user_live${users}`);
 }
 
-/** One Live Sync socket, with the messages it has received and not yet read. */
 type Socket = {
-  /** The next message, parsed, failing the test if none comes within a second. */
   next(): Promise<unknown>;
-  /** Whether a message is waiting that `next` has not returned. */
   waiting(): boolean;
   send(message: unknown): void;
   close(): void;
@@ -49,10 +44,8 @@ function liveSync(authorization: string | undefined, id: Hex, upgrade = true) {
   return exports.default.fetch(`https://coordinator.test/v1/drives/${id}/live`, { headers });
 }
 
-/** What a socket hears right after the Head, for a Drive at its first generation. */
 const FIRST_GENERATION = { type: "generation", generation: 1, needsGeneration: false };
 
-/** Opens a Live Sync socket on Drive `id`, failing the test if the Coordinator refuses. */
 async function connect(authorization: string, id: Hex): Promise<Socket> {
   const response = await liveSync(authorization, id);
   const ws = response.webSocket;
@@ -145,7 +138,6 @@ describe("GET /v1/drives/:driveId/live", () => {
     await moveHead(alice, driveId(3), { expected: null, head: head(61) });
 
     expect(await socket.next()).toEqual({ type: "head", head: head(61) });
-    // The answer comes after anything that was sent before it.
     other.send({ type: "ask" });
     expect(await other.next()).toEqual({ type: "current", head: null });
     expect(socket.waiting()).toBe(false);
