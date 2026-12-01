@@ -104,12 +104,9 @@ pub fn file_count(dir: &SourceDir) -> usize {
         .sum()
 }
 
-/// Reads every file of `source` back from `drive` at `head`
-///
-/// # Errors
-///
-/// Fails if a file can't be read back, or reads back different
-pub fn verify_round_trip(
+/// Reads every file of `source` back from `drive` at `head`, and fails if one can't be read back
+/// or reads back different
+fn verify_round_trip(
     store: &impl Storage,
     drive: &Drive,
     head: Head,

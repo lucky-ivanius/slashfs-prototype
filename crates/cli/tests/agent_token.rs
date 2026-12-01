@@ -1,0 +1,37 @@
+#![cfg(target_os = "macos")]
+
+use std::process::Command;
+
+/// A well-formed Agent token; nothing here reaches a Coordinator with it
+const TOKEN: &str = "sfagent1_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9ha190ZXN0X2NsaQ";
+
+#[test]
+fn every_command_that_needs_an_account_refuses_an_agent_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().to_str().unwrap();
+    for args in [
+        &["init"][..],
+        &["recover"],
+        &["recovery-key"],
+        &["seed", "Drive", dir],
+        &["cat", "Drive", "a.txt"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
+            .args(args)
+            .env("SLASHFS_AGENT_TOKEN", TOKEN)
+            .env("SLASHFS_CLERK_ISSUER", "https://clerk.never-used.invalid")
+            .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
+            .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run slashfs");
+
+        assert!(!output.status.success(), "{args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("needs your account"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("unset SLASHFS_AGENT_TOKEN"),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?} printed to stdout");
+    }
+}
