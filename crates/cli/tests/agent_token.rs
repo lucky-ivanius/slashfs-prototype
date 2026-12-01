@@ -10,7 +10,8 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().to_str().unwrap();
     for args in [
-        &["init"][..],
+        &["login"][..],
+        &["init"],
         &["recover"],
         &["recovery-key"],
         &["seed", "Drive", dir],
@@ -19,6 +20,8 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
         let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
             .args(args)
             .env("SLASHFS_AGENT_TOKEN", TOKEN)
+            // Without `open` on the PATH, a `login` that doesn't refuse can't open a browser
+            .env("PATH", "")
             .env("SLASHFS_CLERK_ISSUER", "https://clerk.never-used.invalid")
             .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
             .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")

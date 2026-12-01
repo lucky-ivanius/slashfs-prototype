@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use slashfs_client::Network;
-use slashfs_client::macos::LegacyKeychain;
 use slashfs_client::network::{Access, Services};
 use slashfs_client::seed::{self, SeedProgress};
 use slashfs_client::sign_in;
@@ -13,8 +12,9 @@ use crate::drives;
 use crate::signed_in;
 
 pub fn cmd_login(network: Network) -> anyhow::Result<()> {
+    let secrets = signed_in::account()?;
     let services = Services::for_network(network)?;
-    sign_in::login(&services.clerk, &LegacyKeychain, |url| {
+    sign_in::login(&services.clerk, secrets.as_ref(), |url| {
         eprintln!(
             "slashfs: opening your browser to sign in. If it does not open, visit:\n\n  {url}\n"
         );
