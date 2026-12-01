@@ -16,6 +16,10 @@ _Avoid_: Collaborator, user, guest
 One mountable namespace of folders and files, with its own Drive Key and its own history. Each Drive belongs to one Workspace, which can hold several Drives.
 _Avoid_: Volume, workspace, bucket
 
+**Slug**:
+A short lowercase handle for a Workspace, a Drive or an Agent, made from its name, by which it can be named instead of its ID. A Drive's or an Agent's Slug is unique within its Workspace, and a Workspace's among all Workspaces.
+_Avoid_: Handle, alias, short name
+
 **Master Key**:
 The user's secret from which their account's key pair comes, and that opens their personal Workspace. It never leaves the user's devices.
 _Avoid_: Account key, password
@@ -33,11 +37,11 @@ One Drive Key in the sequence a Drive goes through. A new generation starts each
 _Avoid_: Key version, epoch, rotation
 
 **Recovery Key**:
-The Master Key written out for the user to keep, shown in the app as 24 words and as a code that both stand for the same key. Together with the user's sign-in, it brings their Drives back on a Mac that doesn't have the Master Key.
+The Master Key written out for the user to keep, shown as 24 words and as a code that both stand for the same key. Together with the user's sign-in, it brings their Drives back on a device that doesn't have the Master Key.
 _Avoid_: Recovery Phrase, Recovery Kit, seed phrase, mnemonic, private key, backup code
 
 **Device ID**:
-A random ID a Mac makes for itself the first time it opens a Drive, so the Coordinator can count how many Macs an account uses without learning anything about them. The app reminds the user to copy their Recovery Key while only one Mac has opened their Drives.
+A random ID a device makes for itself the first time it opens a Drive, so the Coordinator can count how many devices an account uses without learning anything about them. The user is reminded to copy their Recovery Key while only one device has opened their Drives.
 _Avoid_: Holder ID, machine ID, device fingerprint
 
 ## Content
@@ -99,3 +103,7 @@ _Avoid_: App (an app is any program that uses a Drive), front end, daemon
 **Coordinator**:
 The slashfs service that checks a user's sign-in, keeps each Drive's Head and wrapped keys, and pays for their 0G transactions, so users never hold a wallet. It never sees Drive content or keys.
 _Avoid_: Relayer, backend, proxy, gas station
+
+**Network**:
+The 0G network a Client and its Coordinator use: testnet or mainnet. Accounts, Drives and Agents on one Network never appear on the other.
+_Avoid_: Chain, environment, Galileo
