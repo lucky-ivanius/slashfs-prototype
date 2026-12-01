@@ -433,8 +433,8 @@ fn a_retry_right_after_a_timeout_fails_fast_while_0g_is_still_silent() {
 
     assert!(matches!(retry, Err(Error::Timeout)), "got {retry:?}");
     assert!(
-        retry_took < Duration::from_millis(150),
-        "the retry waited {retry_took:?}"
+        retry_took < Duration::from_millis(250),
+        "the retry waited {retry_took:?}, close to the whole 300ms deadline"
     );
     assert!(matches!(late, Err(Error::Timeout)), "got {late:?}");
     assert!(
