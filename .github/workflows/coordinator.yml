@@ -1,0 +1,39 @@
+name: coordinator
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/coordinator.yml
+      - coordinator/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coordinator:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: coordinator
+    steps:
+      - uses: actions/checkout@v7
+      - uses: voidzero-dev/setup-vp@v1.22.0
+        with:
+          working-directory: coordinator
+          node-version-file: .node-version
+          cache: true
+      - run: vp exec wrangler types --env-interface CloudflareBindings --check
+      - run: vp check
+      - run: vp test
+      - run: vp build
+      - run: vp build
+        env:
+          CLOUDFLARE_ENV: production

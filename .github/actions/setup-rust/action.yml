@@ -1,0 +1,62 @@
+name: setup-rust
+description: >-
+  Installs stable Rust with the runner's rustup and restores the Cargo cache.
+  Only main saves the cache, so every pull request starts from main's build
+  instead of from nothing.
+
+inputs:
+  cache-key:
+    description: Names this job's cache, for example client-linux
+    required: true
+  components:
+    description: Extra rustup components, comma-separated
+    default: ""
+  targets:
+    description: Extra rustup targets, comma-separated
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        args=(--profile minimal --no-self-update)
+        if [ -n "$COMPONENTS" ]; then args+=(--component "$COMPONENTS"); fi
+        if [ -n "$TARGETS" ]; then args+=(--target "$TARGETS"); fi
+        rustup toolchain install stable "${args[@]}"
+        rustup default stable
+        rustc --version
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_TERM_COLOR=always"
+          echo "RUSTC_COMMIT=$(rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-12)"
+        } >> "$GITHUB_ENV"
+
+    # A new rustc version starts a new cache, which keeps old artifacts from piling up.
+    - name: Restore and save the Cargo cache
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ inputs.cache-key }}-${{ runner.os }}-${{ env.RUSTC_COMMIT }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ inputs.cache-key }}-${{ runner.os }}-${{ env.RUSTC_COMMIT }}-
+
+    - name: Restore the Cargo cache
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ inputs.cache-key }}-${{ runner.os }}-${{ env.RUSTC_COMMIT }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ inputs.cache-key }}-${{ runner.os }}-${{ env.RUSTC_COMMIT }}-

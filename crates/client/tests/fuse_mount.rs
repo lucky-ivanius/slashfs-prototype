@@ -84,7 +84,7 @@ impl World {
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_drive_unmounted_from_another_process_commits_first_and_reads_back_after_a_remount() {
     let (world, sandbox) = (World::new(), Sandbox::new());
     let events = Arc::default();
@@ -115,7 +115,7 @@ fn a_drive_unmounted_from_another_process_commits_first_and_reads_back_after_a_r
 }
 
 #[test]
-#[ignore = "mounts with FUSE; run by hand or in CI's rust-linux job"]
+#[ignore = "mounts with FUSE; run by hand or in CI's client-linux job"]
 fn a_drive_the_user_unmounts_with_the_system_tools_commits_what_was_saved() {
     let (world, sandbox) = (World::new(), Sandbox::new());
     let handle = world.mount(&sandbox, Arc::default());
