@@ -1,6 +1,6 @@
-# Copy to .dev.vars. Galileo-only values, local dev never talks to mainnet
+# Copy to .dev.vars. Testnet-only values, local dev never talks to mainnet
 
-# Hex private key of a Galileo-only sponsor wallet
+# Hex private key of a testnet-only sponsor wallet
 SPONSOR_PRIVATE_KEY=
 
 # Clerk Dashboard > Configure > API keys, starts with sk_test_

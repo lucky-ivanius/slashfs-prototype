@@ -25,14 +25,14 @@ uniffi::setup_scaffolding!();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Network {
-    Galileo,
+    Testnet,
     Mainnet,
 }
 
 impl From<Network> for slashfs_client::Network {
     fn from(network: Network) -> Self {
         match network {
-            Network::Galileo => Self::Galileo,
+            Network::Testnet => Self::Testnet,
             Network::Mainnet => Self::Mainnet,
         }
     }

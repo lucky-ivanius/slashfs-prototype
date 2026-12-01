@@ -10,7 +10,7 @@ describe("GET /health", () => {
     const response = await fetchWorker("/health");
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: "ok", network: "galileo" });
+    expect(await response.json()).toEqual({ status: "ok", network: "testnet" });
   });
 
   it("rejects other methods", async () => {

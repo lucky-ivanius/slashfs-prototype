@@ -26,7 +26,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
   - `project.yml` is the XcodeGen spec. Never commit `slashfs.xcodeproj`.
   - Menu wording says "uploaded" and "another Mac", never "saved", "Commit" or "Pending".
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
-- `scripts/` holds scripts you run by hand. `scripts/galileo-smoke.sh` is the Galileo smoke test, run with your own `slashfs login` session.
+- `scripts/` holds scripts you run by hand. `scripts/testnet-smoke.sh` is the testnet smoke test, run with your own `slashfs login` session.
 - `coordinator/` is the Coordinator, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `coordinator/`. The repo root has no `package.json`.
 - `spikes/` holds throwaway Phase 0 experiments, outside the Cargo workspace. Don't build on them.
 
@@ -63,9 +63,9 @@ xcodebuild -scheme slashfs -destination 'platform=macOS,arch=arm64' -derivedData
 
 - Routing uses Hono. Type the app as `new Hono<{ Bindings: CloudflareBindings }>()`.
 - `CloudflareBindings` and the Workers runtime types come from `worker-configuration.d.ts`, which `vp run cf-typegen` generates from `wrangler.jsonc`. Rerun it after every change to `wrangler.jsonc` and commit the result. Never edit the file by hand, and don't add `@cloudflare/workers-types`. CI fails when the file is stale. `vp check` skips the file on purpose.
-- Tests run inside workerd through `@cloudflare/vitest-plugin`, with the top-level (Galileo) bindings. Import test APIs from `vite-plus/test`, and reach the Worker through `exports.default.fetch` from `cloudflare:workers`.
+- Tests run inside workerd through `@cloudflare/vitest-plugin`, with the top-level (testnet) bindings. Import test APIs from `vite-plus/test`, and reach the Worker through `exports.default.fetch` from `cloudflare:workers`.
 - Don't add `vitest` as a dependency, because `vite-plus` bundles it. `pnpm-workspace.yaml` pins it through the catalog and a `vitest@*` override, so the plugin and `vp test` share one copy. After you upgrade `vite-plus`, set that pin to the version `vp toolchain vitest` reports.
-- The top-level `wrangler.jsonc` config is the dev Worker on Galileo. `env.production` is the mainnet Worker. Keep the two networks' settings apart. Deploy only through `vp run deploy:dev` or `vp run deploy:production`. The environment is fixed at build time, so a bare `wrangler deploy` ships whatever was built last.
+- The top-level `wrangler.jsonc` config is the dev Worker on testnet. `env.production` is the mainnet Worker. Keep the two networks' settings apart. Deploy only through `vp run deploy:dev` or `vp run deploy:production`. The environment is fixed at build time, so a bare `wrangler deploy` ships whatever was built last.
 - Never commit secrets. Local secrets go in `coordinator/.dev.vars`, which git ignores; see `.dev.vars.example`. Deployed secrets go through `vp exec wrangler secret put <NAME> [--env production]`.
 
 <!--VITE PLUS START-->

@@ -58,12 +58,12 @@ cargo run -p slashfs-cli -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 ```
 
-The Galileo smoke test seeds a small folder into a Drive through the dev Coordinator, reads every
+The testnet smoke test seeds a small folder into a Drive through the dev Coordinator, reads every
 file back in separate runs, then seeds it again to move the Head on. It is a script you run by
 hand, not part of CI. It uses your own `slashfs login` session, so sign in first:
 
 ```sh
-scripts/galileo-smoke.sh
+scripts/testnet-smoke.sh
 ```
 
 The real-mount tests mount a Drive held in RAM over loopback NFS, with no Coordinator. They run
@@ -84,8 +84,8 @@ cargo test -p slashfs-fuse --test real_mount -- --ignored --test-threads=1
 cargo test -p slashfs-client --test fuse_mount -- --ignored --test-threads=1
 ```
 
-Set up, seed a folder to 0G Galileo, and read it back in separate runs. The Coordinator pays for
-every Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the
+Set up, seed a folder to the 0G testnet, and read it back in separate runs. The Coordinator pays
+for every Commit, so the Mac needs no wallet, only an invited account. `slashfs login` opens the
 browser to sign in with Clerk and keeps the session in the macOS Keychain:
 
 ```sh
@@ -115,7 +115,7 @@ which is wrapped under the Master Key, and each Drive's Head lives there too, so
 just the Drive name. On another Mac, or if the Keychain item `com.slashfs.master-key` is
 deleted, run `slashfs recover` and enter the words or the code.
 
-The Galileo Coordinator and its Clerk app are built in. To use another one, override them with
+The testnet Coordinator and its Clerk app are built in. To use another one, override them with
 `SLASHFS_COORDINATOR_URL`, `SLASHFS_CLERK_ISSUER` (the Clerk Frontend API URL) and
 `SLASHFS_CLERK_CLIENT_ID`. Mainnet's are placeholders until the production Coordinator exists.
 
@@ -123,8 +123,8 @@ The Galileo Coordinator and its Clerk app are built in. To use another one, over
 
 An agent's sandbox mounts a Drive with the `slashfs` CLI for Linux. Each `v<version>` tag
 publishes static binaries for x86_64 and arm64 on GitHub Releases, built for 0G mainnet; a run
-of the `release` workflow by hand builds Galileo ones as workflow artifacts. A local build
-defaults to Galileo, and `--features mainnet` makes it default to mainnet. The CLI signs in only
+of the `release` workflow by hand builds testnet ones as workflow artifacts. A local build
+defaults to testnet, and `--features mainnet` makes it default to mainnet. The CLI signs in only
 with an Agent token, which an Admin makes in the macOS app, and has three commands:
 
 ```sh
@@ -143,14 +143,14 @@ Coordinator (from `coordinator/`):
 
 ```sh
 vp install
-vp dev                      # local Worker on Galileo settings; GET /health
+vp dev                      # local Worker on testnet settings; GET /health
 vp check && vp test
 vp run cf-typegen           # regenerate worker-configuration.d.ts after editing wrangler.jsonc
-vp run deploy:dev           # Worker slashfs-coordinator-dev, Galileo testnet
+vp run deploy:dev           # Worker slashfs-coordinator-dev, 0G testnet
 vp run deploy:production    # Worker slashfs-coordinator, 0G mainnet
 ```
 
-Galileo and mainnet settings live in separate Cloudflare environments in
+Testnet and mainnet settings live in separate Cloudflare environments in
 `coordinator/wrangler.jsonc`. The environment is fixed at build time, and a bare `wrangler deploy`
 ships whatever was built last, so always deploy through the `deploy:*` scripts. Secrets are never committed: use `coordinator/.dev.vars` locally (see
 `.dev.vars.example`) and `wrangler secret put` for deployed Workers.

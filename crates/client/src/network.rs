@@ -17,7 +17,7 @@ const PLACEHOLDER: &str = "REPLACE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Network {
-    Galileo,
+    Testnet,
     Mainnet,
 }
 
@@ -25,7 +25,7 @@ impl Network {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Galileo => "0G Galileo",
+            Self::Testnet => "0G testnet",
             Self::Mainnet => "0G mainnet",
         }
     }
@@ -42,7 +42,7 @@ impl Services {
     /// network's built-in services are still placeholders
     pub fn for_network(network: Network) -> Result<Self> {
         let (coordinator, issuer, client_id) = match network {
-            Network::Galileo => (
+            Network::Testnet => (
                 "https://slashfs-coordinator-dev.luckzivanius.workers.dev",
                 "https://ultimate-lacewing-7485.clerk.accounts.dev",
                 "uUuvXGTAvTQrknxs",
@@ -96,7 +96,7 @@ impl std::fmt::Debug for Access {
 /// Connects to 0G. With [`Access::Write`], fails unless the user is signed in to `network`
 pub fn connect(network: Network, access: Access) -> Result<ZeroGStorage> {
     let config = match network {
-        Network::Galileo => ZeroGConfig::galileo(),
+        Network::Testnet => ZeroGConfig::galileo(),
         Network::Mainnet => ZeroGConfig::mainnet(),
     };
     let coordinator = match access {

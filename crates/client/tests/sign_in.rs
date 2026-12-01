@@ -217,19 +217,19 @@ fn a_revoked_refresh_token_tells_the_user_to_log_in_again() {
 #[test]
 fn a_session_is_kept_apart_for_each_clerk_app() {
     let clerk = mockito::Server::new();
-    let galileo = app(&clerk);
+    let testnet = app(&clerk);
     let other = ClerkApp {
         client_id: "another-client".to_string(),
-        ..galileo.clone()
+        ..testnet.clone()
     };
     let secrets = MemorySecrets::default();
     let session = Session {
-        access_token: "at-galileo".into(),
+        access_token: "at-testnet".into(),
         refresh_token: None,
         expires_at: now() + 3600,
         account: None,
     };
-    secrets.sign_in(&galileo, &session);
+    secrets.sign_in(&testnet, &session);
 
     let err = sign_in::access_token(&other, &secrets).unwrap_err();
 

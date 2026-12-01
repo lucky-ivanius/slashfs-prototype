@@ -1,4 +1,4 @@
-// Top level is the Galileo dev Worker, `env.production` the mainnet one. `vars`,
+// Top level is the testnet dev Worker, `env.production` the mainnet one. `vars`,
 // `durable_objects` and `secrets` don't inherit, so each environment lists its own.
 //
 // Clerk setup, one instance per environment:
@@ -16,7 +16,7 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "ZG_NETWORK": "galileo",
+    "ZG_NETWORK": "testnet",
     "ZG_CHAIN_ID": "16602",
     "ZG_EVM_RPC": "https://evmrpc-testnet.0g.ai",
     "ZG_INDEXER_RPC": "https://indexer-storage-testnet-turbo.0g.ai",
