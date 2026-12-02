@@ -78,8 +78,15 @@ impl Mac {
         self.home.path().join("slashfs").join(name)
     }
 
+    /// The one Drive named `name` among all this account's Workspaces
     fn open(&self, name: &str) -> NamedDrive {
-        drives::open(self.directory.as_ref(), &self.keys, name).unwrap()
+        let listed = drives::list(self.directory.as_ref(), &self.keys).unwrap();
+        let mut named = listed.drives.iter().filter(|d| d.name == name);
+        let drive = named
+            .next()
+            .unwrap_or_else(|| panic!("a Drive named {name:?}"));
+        assert!(named.next().is_none(), "one Drive named {name:?}");
+        drives::open_by_id(self.directory.as_ref(), &self.keys, &drive.drive.id).unwrap()
     }
 
     fn mount(&self, storage: &Arc<FakeStorage>, name: &str) -> Mounted {

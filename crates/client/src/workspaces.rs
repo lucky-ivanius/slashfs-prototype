@@ -5,8 +5,12 @@ use slashfs_core::crypto::member::seal_workspace_key;
 
 use crate::drives::{self, DriveDirectory, FIRST_GENERATION, Listing, NameProblem, Unlocked};
 use crate::keys::MasterKeys;
+use crate::reference::{self, Candidate, Kind, ReferenceError};
 
 const MAX_NAME_CHARS: usize = 64;
+
+/// The Slug of every account's personal Workspace
+pub const PERSONAL_SLUG: &str = "personal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
@@ -14,6 +18,41 @@ pub struct Workspace {
     pub name: Option<String>,
     pub personal: bool,
     pub admin: bool,
+}
+
+impl Workspace {
+    /// [`PERSONAL_SLUG`] for the personal Workspace. A shared Workspace's comes from its name, and
+    /// is never [`PERSONAL_SLUG`]
+    #[must_use]
+    pub fn slug(&self) -> Option<String> {
+        if self.personal {
+            return Some(PERSONAL_SLUG.to_string());
+        }
+        self.name
+            .as_deref()
+            .and_then(reference::slug)
+            .filter(|slug| slug != PERSONAL_SLUG)
+    }
+}
+
+/// The Workspace `reference` names among `workspaces`, by its whole ID or its Slug
+///
+/// # Errors
+///
+/// A [`ReferenceError`] if it names none of them, or is no ID or Slug at all
+pub fn resolve<'a>(
+    workspaces: &'a [Workspace],
+    reference: &str,
+) -> Result<&'a Workspace, ReferenceError> {
+    reference::check(Kind::Workspace, reference)?;
+    let candidates: Vec<Candidate> = workspaces
+        .iter()
+        .map(|w| Candidate {
+            id: w.id.clone(),
+            slug: w.slug(),
+        })
+        .collect();
+    Ok(&workspaces[reference::resolve(Kind::Workspace, reference, &candidates)?])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,4 @@
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -8,9 +7,8 @@ use slashfs_client::agents::{AGENT_TOKEN_ENV, AgentToken};
 use slashfs_client::devices;
 use slashfs_client::drives::{CoordinatorDirectory, DriveDirectory};
 use slashfs_client::keys::MasterKeys;
-use slashfs_client::network::{Access, Services};
+use slashfs_client::network::Services;
 use slashfs_client::recovery::{self, RecoveryKey};
-use slashfs_client::seed::{self, SeedProgress};
 use slashfs_client::sign_in::{self, SignIn};
 
 use crate::drives;
@@ -121,8 +119,8 @@ pub fn whoami(network: Network) -> Result<()> {
 pub fn show_recovery_key(network: Network) -> Result<()> {
     let (directory, keys) = drives::signed_in(network)?;
     let key = recovery::recovery_key(&directory, &keys)?.context(
-        "this device has no Master Key yet; run `slashfs init` to set slashfs up, or \
-         `slashfs recovery-key restore` to enter your Recovery Key",
+        "this device has no Master Key yet; run `slashfs drives create <name>` to set \
+         slashfs up, or `slashfs recovery-key restore` to enter your Recovery Key",
     )?;
     say!(
         "slashfs: this is your Recovery Key, as 24 words and as a code. Either one, with your \
@@ -188,62 +186,4 @@ fn read_recovery_key() -> Result<String> {
         .read_to_string(&mut text)
         .context("reading the Recovery Key from stdin")?;
     Ok(text)
-}
-
-pub fn init(name: &str, network: Network) -> Result<()> {
-    drives::check_name(name)?;
-    let (directory, keys) = drives::signed_in(network)?;
-    let made = drives::init(&directory, &keys, name)?;
-    let name = &made.name;
-    say!(
-        "slashfs: made Drive {name:?} on {}. Mount it with `slashfs mount {}`.",
-        network.label(),
-        drives::shell_word(name)
-    );
-    Ok(())
-}
-
-pub fn seed(name: &str, dir: &Path, network: Network) -> Result<()> {
-    drives::check_name(name)?;
-    let source = seed::read_folder(dir, |symlink| {
-        say!("slashfs: skipping symlink {}", symlink.display());
-    })?;
-    let secrets = signed_in::account()?;
-    let (directory, keys) = slashfs_client::drives::signed_in(network, Arc::clone(&secrets))?;
-    let store = slashfs_client::network::connect(network, Access::Write(secrets))?;
-
-    seed::seed_drive(
-        &store,
-        &directory,
-        &keys,
-        name,
-        &source,
-        |progress| match progress {
-            SeedProgress::Committing { files } => {
-                say!("slashfs: committing {files} file(s) to Drive {name:?}...");
-            }
-            SeedProgress::Verifying => say!("slashfs: reading every file back to verify..."),
-        },
-    )?;
-
-    say!(
-        "slashfs: seeded and verified {} file(s) in Drive {name:?} on {}. Mount it with \
-         `slashfs mount {}`.",
-        seed::file_count(&source),
-        network.label(),
-        drives::shell_word(name)
-    );
-    Ok(())
-}
-
-pub fn cat(name: &str, workspace: Option<&str>, path: &str, network: Network) -> Result<()> {
-    let target = drives::open_signed_in(network, workspace, name)?;
-    let head = drives::seeded_head(&target)?;
-    let store = slashfs_client::network::connect(network, Access::Read)?;
-    let bytes = slashfs_core::cat(&store, &target.drive, head, path)?;
-
-    let mut out = std::io::stdout().lock();
-    out.write_all(&bytes)?;
-    out.flush()?;
-    Ok(())
 }

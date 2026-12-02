@@ -4,8 +4,6 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use slashfs_client::Network;
-use slashfs_client::agents::{self, AgentConnection};
-use slashfs_client::drives::{self, HeadDirectory, NamedDrive, check_name};
 #[cfg(target_os = "linux")]
 use slashfs_client::linux::{self as platform, FuseUnavailable};
 #[cfg(target_os = "macos")]
@@ -14,8 +12,6 @@ use slashfs_client::mount::{
     self, AlreadyMounted, Cancelled, ChangesLost, LossReason, MountControl, MountEvent,
     MountOptions, MountPhase, NotAnswering, ServerStopped, StoppedWithPending,
 };
-use slashfs_client::network::{Access, Services};
-use slashfs_client::sign_in::SignedIn;
 use slashfs_core::coordinator::DriveAccess;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -33,14 +29,15 @@ const SERVER: &str = "the NFS server";
 #[cfg(target_os = "linux")]
 const SERVER: &str = "the FUSE file system";
 
-/// Mounts the Drive and blocks until it is unmounted, then Commits whatever is still Pending
+/// Mounts the Drive `drive` names and blocks until it is unmounted, then Commits whatever is
+/// still Pending
 pub fn mount(
-    name: &str,
+    drive: &str,
     workspace: Option<&str>,
     mountpoint: Option<PathBuf>,
     network: Network,
 ) -> Result<()> {
-    check_name(name)?;
+    crate::drives::check_references(workspace, drive)?;
     let env = Arc::new(platform::mount_env()?);
     let given = mountpoint
         .map(|path| mount::prepare_mountpoint(&env.adapter, &path))
@@ -48,7 +45,8 @@ pub fn mount(
     #[cfg(target_os = "linux")]
     sandbox::check()?;
 
-    let (directory, target, access) = open_drive(network, workspace, name)?;
+    let (directory, target, access) = signed_in::open_drive(network, workspace, drive)?;
+    let name = target.name.clone();
     let mountpoint = match given {
         Some(path) => path,
         None => {
@@ -58,7 +56,7 @@ pub fn mount(
         }
     };
     if mount::is_mounted_here(&env, &target.drive.id) {
-        return Err(already_mounted(name));
+        return Err(already_mounted(&name));
     }
     let read_only = target.access == DriveAccess::ReadOnly;
     let store = slashfs_client::network::connect(network, access)?;
@@ -72,42 +70,10 @@ pub fn mount(
             network: Some(network),
             ..MountOptions::new(&mountpoint)
         },
-        report(name, network, read_only),
+        report(&name, network, read_only),
     )?;
     signals.forward_to(handle.control(), mountpoint)?;
-    handle.wait().map_err(|e| explain(name, e))
-}
-
-fn open_drive(
-    network: Network,
-    workspace: Option<&str>,
-    name: &str,
-) -> Result<(Arc<dyn HeadDirectory>, NamedDrive, Access)> {
-    let signed_in = signed_in::resolve();
-    #[cfg(target_os = "linux")]
-    let signed_in = signed_in.map_err(sandbox::no_secret_store);
-    let signed_in = signed_in?;
-    let access = signed_in.access();
-    match signed_in {
-        SignedIn::Agent(token) => {
-            let connection = AgentConnection::connect(&Services::for_network(network)?, &token)?;
-            let target = agents::open(&connection, &token, name)
-                .with_context(|| format!("signing in to {} as an Agent", network.label()))?;
-            if let Some(wanted) = workspace {
-                ensure!(
-                    target.workspace_id == wanted,
-                    "this Agent's Drive {name:?} is in Workspace {}, not {wanted}",
-                    target.workspace_id
-                );
-            }
-            Ok((Arc::new(connection), target, access))
-        }
-        SignedIn::Account(secrets) => {
-            let (directory, keys) = drives::signed_in(network, secrets)?;
-            let target = drives::open_in(&directory, &keys, workspace, name)?;
-            Ok((Arc::new(directory), target, access))
-        }
-    }
+    handle.wait().map_err(|e| explain(&name, e))
 }
 
 struct Signals {
@@ -278,7 +244,6 @@ mod sandbox {
     use anyhow::{Error, Result, anyhow};
     use slashfs_client::agents::{AGENT_TOKEN_ENV, AgentToken};
     use slashfs_client::linux::{self, FuseUnavailable, Missing};
-    use slashfs_client::sign_in::NoSecretStore;
 
     /// Checks for an Agent token, FUSE and CA certificates, without touching the network
     pub fn check() -> Result<()> {
@@ -292,14 +257,6 @@ mod sandbox {
                  package, or set SSL_CERT_FILE to a file of CA certificates"
             )
         })
-    }
-
-    /// On Linux, an account can't sign in, since there is no secret store yet
-    pub fn no_secret_store(err: Error) -> Error {
-        if err.downcast_ref::<NoSecretStore>().is_some() {
-            return no_token();
-        }
-        err
     }
 
     pub fn no_token() -> Error {

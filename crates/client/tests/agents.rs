@@ -9,6 +9,7 @@ use slashfs_client::agents::{self, AgentDirectory, AgentError, AgentToken};
 use slashfs_client::drives::{self, DriveDirectory, HeadDirectory, NamedDrive};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{self, MountEnv, MountHandle, MountOptions, MountState, Timings};
+use slashfs_client::reference::{Kind, ReferenceError};
 use slashfs_client::testing::{FakeDirectory, FakeMemoryPressure, FakeMounts, MemorySecrets};
 use slashfs_core::coordinator::{CoordinatorError, DriveAccess};
 use slashfs_core::storage::fake::FakeStorage;
@@ -153,8 +154,8 @@ fn a_token_made_by_the_admin_mounts_its_drives_and_is_refused_for_every_other_dr
     let (token, directory) = world.sandbox(&made);
 
     let reached = agents::drives(directory.as_ref(), &token).unwrap();
-    let notes = agents::open(directory.as_ref(), &token, "Notes").unwrap();
-    let secret = agents::open(directory.as_ref(), &token, "Secret").unwrap_err();
+    let notes = agents::open(directory.as_ref(), &token, None, "notes").unwrap();
+    let secret = agents::open(directory.as_ref(), &token, None, "secret").unwrap_err();
 
     assert_eq!(
         reached.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
@@ -163,10 +164,11 @@ fn a_token_made_by_the_admin_mounts_its_drives_and_is_refused_for_every_other_dr
     assert_eq!(notes.drive.id, world.notes.drive.id);
     assert_eq!(notes.access, DriveAccess::ReadWrite);
     assert_eq!(
-        agent_error(&secret),
-        Some(&AgentError::NoSuchDrive {
-            name: "Secret".into(),
-            drives: vec!["Notes".into()],
+        secret.downcast_ref::<ReferenceError>(),
+        Some(&ReferenceError::NoMatch {
+            kind: Kind::Drive,
+            reference: "secret".into(),
+            candidates: vec![world.notes.hex_id()],
         })
     );
     for refused in [
@@ -216,12 +218,12 @@ fn a_read_write_agent_and_a_person_write_the_same_drive_at_once_and_both_changes
     let agent_mount = sandbox.mount(
         &world.storage,
         Arc::clone(&directory) as _,
-        agents::open(directory.as_ref(), &token, "Notes").unwrap(),
+        agents::open(directory.as_ref(), &token, None, "notes").unwrap(),
     );
     let person_mount = mac.mount(
         &world.storage,
         Arc::clone(&world.directory) as Arc<dyn DriveDirectory> as _,
-        drives::open(world.directory.as_ref(), &world.keys, "Notes").unwrap(),
+        drives::open(world.directory.as_ref(), &world.keys, None, "notes").unwrap(),
     );
 
     sandbox
@@ -251,7 +253,7 @@ fn a_read_only_agent_gets_read_only_errors_and_its_head_moves_are_refused() {
     let world = World::new();
     let made = world.make_agent(&[(&world.notes, DriveAccess::ReadOnly)]);
     let (token, directory) = world.sandbox(&made);
-    let notes = agents::open(directory.as_ref(), &token, "Notes").unwrap();
+    let notes = agents::open(directory.as_ref(), &token, None, "notes").unwrap();
     assert_eq!(notes.access, DriveAccess::ReadOnly);
     let sandbox = Machine::new();
     let mount = sandbox.mount(&world.storage, Arc::clone(&directory) as _, notes);
@@ -308,7 +310,7 @@ fn a_read_only_agent_still_sees_what_the_admin_saves() {
     let agent_mount = sandbox.mount(
         &world.storage,
         Arc::clone(&directory) as _,
-        agents::open(directory.as_ref(), &token, "Notes").unwrap(),
+        agents::open(directory.as_ref(), &token, None, "notes").unwrap(),
     );
 
     mac.mounts

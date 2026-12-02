@@ -11,11 +11,13 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
         &["login"][..],
         &["login", "--no-browser"],
         &["logout"],
-        &["init"],
         &["recovery-key", "show"],
         &["recovery-key", "restore"],
-        &["seed", "Drive", dir],
-        &["cat", "Drive", "a.txt"],
+        &["drives", "create", "x"],
+        &["-w", "team", "drives", "create", "x"],
+        &["drives", "seed", "x", dir],
+        &["-y", "drives", "seed", "x", dir],
+        &["drives", "seed", "--dry-run", "x", dir],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
             .args(args)
@@ -26,6 +28,7 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
             .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
             .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
             .env_remove("SLASHFS_NETWORK")
+            .env_remove("SLASHFS_WORKSPACE")
             .output()
             .expect("run slashfs");
 

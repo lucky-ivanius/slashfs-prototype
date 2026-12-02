@@ -11,6 +11,7 @@ fn slashfs(args: &[&str]) -> Output {
         .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
         .env_remove("SLASHFS_AGENT_TOKEN")
         .env_remove("SLASHFS_NETWORK")
+        .env_remove("SLASHFS_WORKSPACE")
         .output()
         .expect("run slashfs")
 }
@@ -20,12 +21,12 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
-fn mount_refuses_a_drive_name_that_cannot_be_a_folder() {
+fn mount_refuses_a_reference_that_cannot_name_a_drive() {
     let output = slashfs(&["mount", "../escape"]);
 
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("can't be a Drive name"),
+        stderr(&output).contains("can't name a Drive"),
         "stderr: {}",
         stderr(&output)
     );

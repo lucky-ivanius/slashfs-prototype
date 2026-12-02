@@ -140,7 +140,7 @@ impl World {
     }
 
     fn open(&self) -> NamedDrive {
-        drives::open(self.directory.as_ref(), &self.keys, "Notes").unwrap()
+        drives::open(self.directory.as_ref(), &self.keys, None, "notes").unwrap()
     }
 
     fn members_directory(&self) -> Arc<dyn HeadDirectory> {
@@ -195,7 +195,7 @@ fn removing_an_agent_makes_a_mounted_mac_start_a_new_generation_the_agent_cant_o
     let leaving = world.make_agent();
     let staying = world.make_agent();
     let kept_by_leaving =
-        agents::open(leaving.directory.as_ref(), &leaving.token, "Notes").unwrap();
+        agents::open(leaving.directory.as_ref(), &leaving.token, None, "notes").unwrap();
     let mac = Machine::new();
     let mount = mac.mount(&world.storage, world.members_directory(), world.open());
     mac.save("Notes", "before.txt", b"before the removal");
@@ -216,7 +216,7 @@ fn removing_an_agent_makes_a_mounted_mac_start_a_new_generation_the_agent_cant_o
         world.read_with(&newest, "before.txt").unwrap(),
         b"before the removal"
     );
-    let theirs = agents::open(staying.directory.as_ref(), &staying.token, "Notes").unwrap();
+    let theirs = agents::open(staying.directory.as_ref(), &staying.token, None, "notes").unwrap();
     assert_eq!(theirs.generation, 2);
     assert_eq!(
         world.read_with(&theirs, "after.txt").unwrap(),
@@ -234,7 +234,7 @@ fn an_agents_mount_takes_the_new_generation_and_its_commits_land() {
     let agent_mount = sandbox.mount(
         &world.storage,
         Arc::clone(&staying.directory) as _,
-        agents::open(staying.directory.as_ref(), &staying.token, "Notes").unwrap(),
+        agents::open(staying.directory.as_ref(), &staying.token, None, "notes").unwrap(),
     );
     let mac = Machine::new();
     let mac_mount = mac.mount(&world.storage, world.members_directory(), world.open());
@@ -288,7 +288,7 @@ fn a_commit_made_before_the_mount_hears_of_the_new_generation_is_sealed_again_an
     let world = World::new();
     let leaving = world.make_agent();
     let kept_by_leaving =
-        agents::open(leaving.directory.as_ref(), &leaving.token, "Notes").unwrap();
+        agents::open(leaving.directory.as_ref(), &leaving.token, None, "notes").unwrap();
     let mac = Machine::new();
     let mount = mac.mount(&world.storage, world.members_directory(), world.open());
     world.directory.cut_live_sync();
