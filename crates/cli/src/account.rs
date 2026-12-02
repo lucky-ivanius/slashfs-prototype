@@ -131,7 +131,8 @@ pub fn show_recovery_key(network: Network) -> Result<()> {
     );
     print_recovery_key(&key)?;
 
-    // Piped output may never reach a person, so only a terminal can say a copy was kept
+    // Piped output may never reach a person, so only a terminal can say a copy was kept, and
+    // `-y` doesn't answer for them
     if !std::io::stdout().is_terminal() {
         return Ok(());
     }

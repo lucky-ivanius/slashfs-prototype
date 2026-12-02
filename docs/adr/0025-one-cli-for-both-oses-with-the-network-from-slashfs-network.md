@@ -15,6 +15,6 @@ The Network comes only from `SLASHFS_NETWORK`, which accepts exactly `mainnet` a
 ## Consequences
 
 - `recover`, the old flat `login` and `recovery-key`, and `--network` are gone, with no aliases, so scripts that used them must change. `init`, `seed` and `cat` stay until #111 replaces them, also with no aliases.
-- On Linux, account commands fail until the Secret Service store lands (ADR-0024), with a message that no secret store is available and a suggestion to use `SLASHFS_AGENT_TOKEN`.
+- On Linux, account commands fail until the Secret Service store lands (#115), with a message that no secret store is available and a suggestion to use `SLASHFS_AGENT_TOKEN`.
 - `unmount` and `status` act on each mount's own Network and print it, so changing `SLASHFS_NETWORK` never strands a mounted Drive.
 - CI runs `--help` for every command on both OSes, through `scripts/cli-help.sh`, so a command that can't print its help on either OS fails CI.

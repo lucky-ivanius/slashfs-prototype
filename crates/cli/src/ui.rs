@@ -24,12 +24,21 @@ macro_rules! say {
 }
 pub(crate) use say;
 
-/// Asks a yes-or-no question on stderr and reads the answer from stdin. `-y` answers yes, and
-/// anything but `y` or `yes` is no
-pub fn ask(question: &str) -> std::io::Result<bool> {
+/// Asks before an action, unless `-y` already answered yes
+#[expect(
+    dead_code,
+    reason = "`drives seed` (#111) and `members remove` (#113) confirm through it"
+)]
+pub fn confirm(question: &str) -> std::io::Result<bool> {
     if YES.load(Ordering::Relaxed) {
         return Ok(true);
     }
+    ask(question)
+}
+
+/// Asks a yes-or-no question on stderr and reads the answer from stdin, whatever `-y` says.
+/// Anything but `y` or `yes` is no
+pub fn ask(question: &str) -> std::io::Result<bool> {
     let mut err = std::io::stderr().lock();
     write!(err, "{question} [y/N] ")?;
     err.flush()?;

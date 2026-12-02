@@ -23,7 +23,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     quiet: bool,
 
-    /// Answer yes to every question
+    /// Answer yes to questions that confirm an action
     #[arg(short, long, global = true)]
     yes: bool,
 
@@ -51,7 +51,7 @@ enum Command {
     /// Mount a Drive and serve it in the foreground until it is unmounted
     ///
     /// Saves are Committed to 0G a few seconds after the last change. With
-    /// SLASHFS_AGENT_TOKEN set, it signs in as that Agent, the only sign-in on Linux
+    /// SLASHFS_AGENT_TOKEN set, it signs in as that Agent
     Mount {
         /// The Drive's name
         drive: String,
