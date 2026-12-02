@@ -15,6 +15,7 @@ pub mod mount;
 pub mod network;
 pub mod records;
 pub mod recovery;
+pub mod reference;
 pub mod secrets;
 pub mod seed;
 pub mod sign_in;

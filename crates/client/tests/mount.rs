@@ -249,7 +249,7 @@ fn a_new_accounts_first_drive_reads_its_files_back_after_a_remount() {
     handle.control().unmount(false).unwrap();
     handle.wait().unwrap();
 
-    let reopened = drives::open(world.directory.as_ref(), &world.keys, "Drive").unwrap();
+    let reopened = drives::open(world.directory.as_ref(), &world.keys, None, "drive").unwrap();
     let (handle, _) = world.mount_drive(&mac, reopened, mac.options());
     serving(&handle);
 
@@ -287,7 +287,7 @@ fn two_macs_write_different_files_to_one_drive_at_once_and_a_third_sees_both() {
     unmount(a);
     unmount(b);
 
-    let reopened = drives::open(world.directory.as_ref(), &world.keys, "Drive").unwrap();
+    let reopened = drives::open(world.directory.as_ref(), &world.keys, None, "drive").unwrap();
     let (c, _) = world.mount_drive(&third, reopened, third.options());
     serving(&c);
     assert_eq!(

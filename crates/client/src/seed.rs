@@ -5,8 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use slashfs_core::{Drive, Head, SourceDir, SourceEntry, Storage};
 
-use crate::drives::{self, DriveDirectory, DriveHeads};
-use crate::keys::MasterKeys;
+use crate::drives::{DriveHeads, HeadDirectory, NamedDrive};
 
 /// How far [`seed_drive`] has got, in the order it gets there
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,23 +16,20 @@ pub enum SeedProgress {
     Verifying,
 }
 
-/// Commits `source` as the whole content of the Drive named `name`, checks that every file
-/// reads back byte-identical, then moves the Head. A writer who Committed meanwhile is merged
-/// with path by path. Returns the new Head
+/// Commits `source` as the whole content of `target`, checks that every file reads back
+/// byte-identical, then moves the Head. A writer who Committed meanwhile is merged with path by
+/// path. Returns the new Head
 ///
 /// # Errors
 ///
-/// Fails if the Drive does not open, a Commit fails, a file does not round-trip, or the Head
-/// can't be moved
+/// Fails if a Commit fails, a file does not round-trip, or the Head can't be moved
 pub fn seed_drive<S: Storage>(
     store: &S,
-    directory: &dyn DriveDirectory,
-    keys: &MasterKeys,
-    name: &str,
+    directory: &dyn HeadDirectory,
+    target: &NamedDrive,
     source: &SourceDir,
     mut progress: impl FnMut(SeedProgress),
 ) -> Result<Head> {
-    let target = drives::open(directory, keys, name)?;
     let start = target.head;
     progress(SeedProgress::Committing {
         files: file_count(source),
@@ -50,7 +46,21 @@ pub fn seed_drive<S: Storage>(
         start,
         head,
     )
-    .with_context(|| format!("moving the Head of Drive {name:?}"))
+    .with_context(|| format!("moving the Head of Drive {}", target.hex_id()))
+}
+
+/// Every file `dir` holds, in all its folders, as its slash-separated path and its size in
+/// bytes, sorted by path. It is what [`seed_drive`] would Commit
+#[must_use]
+pub fn files(dir: &SourceDir) -> Vec<(String, u64)> {
+    let mut paths = Vec::new();
+    collect_files(dir, String::new(), &mut paths);
+    let mut files: Vec<(String, u64)> = paths
+        .into_iter()
+        .map(|(path, bytes)| (path, bytes.len() as u64))
+        .collect();
+    files.sort();
+    files
 }
 
 /// Reads the folder at `path` into RAM for seeding. Symlinks are skipped, each passed to

@@ -17,9 +17,10 @@ use crate::generations::{self, KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::{Network, Services};
 use crate::recovery::RecoveryKey;
+use crate::reference::{self, Candidate, Kind, ReferenceError};
 use crate::secrets::SecretStore;
 use crate::sign_in;
-use crate::workspaces::{self, Workspace, WorkspaceError};
+use crate::workspaces::{self, PERSONAL_SLUG, Workspace, WorkspaceError};
 
 pub const DEFAULT_DRIVE_NAME: &str = "Drive";
 
@@ -435,17 +436,6 @@ pub fn signed_in(
     Ok((directory, MasterKeys::for_app(&services.clerk, secrets)))
 }
 
-fn shell_word(word: &str) -> String {
-    let plain = word
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    if plain {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NamedDrive {
     pub name: String,
@@ -458,25 +448,37 @@ pub struct NamedDrive {
     pub account_id: String,
 }
 
+impl NamedDrive {
+    /// The Drive ID in hex, as Drives are named and shown
+    #[must_use]
+    pub fn hex_id(&self) -> String {
+        crate::hex(&self.drive.id)
+    }
+
+    /// The Slug made from the Drive's name, if it has one
+    #[must_use]
+    pub fn slug(&self) -> Option<String> {
+        reference::slug(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DriveError {
     #[error("{name:?} can't be a Drive name: {problem}")]
     InvalidName { name: String, problem: NameProblem },
-    #[error("you already have a Drive named {0:?}")]
+    /// Only for a name with no Slug. A name with one is refused by its Slug
+    #[error("this Workspace already has a Drive named {0:?}")]
     NameTaken(String),
     #[error(
-        "{name:?} is a Drive in several of your Workspaces ({}); name one with `--workspace`",
-        workspaces.join(", ")
+        "this Workspace already has a Drive with the Slug {slug:?}, {drive_id}; choose a name \
+         that makes another Slug"
     )]
-    NameInSeveralWorkspaces {
-        name: String,
-        workspaces: Vec<String>,
-    },
+    SlugTaken { slug: String, drive_id: String },
     #[error("{why}; run `slashfs recovery-key restore` and enter your Recovery Key")]
     NeedsRecoveryKey { why: String },
     #[error(
-        "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
-         to set slashfs up"
+        "your account has no Drives yet, so there is nothing to recover; run \
+         `slashfs drives create <name>` to set slashfs up"
     )]
     NothingToRecover,
     #[error("this Recovery Key does not open your Drives; check that it is yours and try again")]
@@ -656,10 +658,6 @@ impl Unlocked {
         }
     }
 
-    fn names(&self) -> Vec<String> {
-        self.drives.iter().map(|d| d.name.clone()).collect()
-    }
-
     pub(crate) fn workspaces(&self) -> Vec<Workspace> {
         self.personal
             .iter()
@@ -668,18 +666,37 @@ impl Unlocked {
             .collect()
     }
 
-    fn label(&self, workspace_id: &str) -> String {
-        self.workspace(workspace_id)
-            .and_then(|w| w.name.clone())
-            .unwrap_or_else(|| workspace_id.to_string())
-    }
-
     pub(crate) fn workspace(&self, workspace_id: &str) -> Option<&OpenWorkspace> {
         self.personal
             .iter()
             .chain(&self.shared)
             .find(|w| w.id == workspace_id)
     }
+
+    /// The ID of the Workspace `workspace` names, or of the personal Workspace without it
+    fn scope(&self, workspace: Option<&str>) -> Result<String, ReferenceError> {
+        match workspace {
+            None => Ok(self.user_id.clone()),
+            Some(reference) => Ok(workspaces::resolve(&self.workspaces(), reference)?
+                .id
+                .clone()),
+        }
+    }
+}
+
+/// What a Drive reference may name among `drives`: each by its ID, and those `slug_in` says by
+/// their Slug too
+pub(crate) fn candidates(
+    drives: &[NamedDrive],
+    slug_in: impl Fn(&NamedDrive) -> bool,
+) -> Vec<Candidate> {
+    drives
+        .iter()
+        .map(|d| Candidate {
+            id: d.hex_id(),
+            slug: if slug_in(d) { d.slug() } else { None },
+        })
+        .collect()
 }
 
 fn run_recover(why: &str) -> anyhow::Error {
@@ -698,7 +715,7 @@ fn set_up_account(
     if let Err(e) = directory.set_account_key(&public_key) {
         if let Some(CoordinatorError::AccountKeyExists(_)) = e.downcast_ref() {
             return Err(run_recover(
-                "your account was set up on another Mac, with another Master Key",
+                "your account was set up on another device, with another Master Key",
             ));
         }
         return Err(e.context("setting up your account"));
@@ -734,7 +751,7 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
         }
         None => {
             return Err(run_recover(
-                "your account is already set up, and this Mac has no Master Key to open it",
+                "your account is already set up, and this device has no Master Key to open it",
             ));
         }
     };
@@ -745,7 +762,7 @@ pub fn init(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Re
         Some(ref workspace) => workspace,
         None if set_up => {
             return Err(run_recover(
-                "the Master Key on this Mac does not open your account's Drives",
+                "the Master Key on this device does not open your account's Drives",
             ));
         }
         None => {
@@ -778,14 +795,56 @@ pub fn create(
     make_drive(directory, &unlocked, workspace, name)
 }
 
+/// Makes a Drive in the Workspace `workspace` names by its ID or Slug, or in the personal
+/// Workspace without it. In the personal Workspace, it sets slashfs up the first time, as
+/// [`init`] does
+///
+/// # Errors
+///
+/// Fails if the name is not a Drive name, its Slug or name is taken in that Workspace, or
+/// `workspace` names none of the account's Workspaces
+pub fn create_in(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    workspace: Option<&str>,
+    name: &str,
+) -> Result<NamedDrive> {
+    check_name(name)?;
+    let reference = match workspace {
+        None | Some(PERSONAL_SLUG) => return init(directory, keys, name),
+        Some(reference) => reference,
+    };
+    reference::check(Kind::Workspace, reference)?;
+    let unlocked = unlock(directory, keys)?;
+    let id = unlocked.scope(Some(reference))?;
+    if id == unlocked.user_id {
+        return init(directory, keys, name);
+    }
+    let workspace = unlocked
+        .workspace(&id)
+        .ok_or(WorkspaceError::NoSuchWorkspace)?;
+    make_drive(directory, &unlocked, workspace, name)
+}
+
 fn make_drive(
     directory: &dyn DriveDirectory,
     unlocked: &Unlocked,
     workspace: &OpenWorkspace,
     name: &str,
 ) -> Result<NamedDrive> {
-    if unlocked.drives.iter().any(|d| d.name == name) {
-        return Err(DriveError::NameTaken(name.to_string()).into());
+    let slug = reference::slug(name);
+    let taken = unlocked.drives.iter().find(|d| {
+        d.workspace_id == workspace.id && (d.name == name || (slug.is_some() && d.slug() == slug))
+    });
+    if let Some(taken) = taken {
+        return Err(match slug {
+            Some(slug) => DriveError::SlugTaken {
+                slug,
+                drive_id: taken.hex_id(),
+            },
+            None => DriveError::NameTaken(name.to_string()),
+        }
+        .into());
     }
     let drive = Drive::generate();
     let wrapped = workspace.key().wrap_drive_key(
@@ -814,7 +873,7 @@ fn make_drive(
     })
 }
 
-/// Puts the Master Key that `recovery_key` spells on this Mac. Nothing is saved unless it opens
+/// Puts the Master Key that `recovery_key` spells on this device. Nothing is saved unless it opens
 /// the account's personal Workspace
 pub fn recover(
     directory: &dyn DriveDirectory,
@@ -837,89 +896,75 @@ pub fn recover(
     Ok(DriveList::new(unlocked, can_create_workspaces, joining))
 }
 
-pub fn open(directory: &dyn DriveDirectory, keys: &MasterKeys, name: &str) -> Result<NamedDrive> {
-    open_in(directory, keys, None, name)
-}
-
-/// Like [`open`], within `workspace` if given. Without it, a name in the personal Workspace wins,
-/// and a name only in several shared Workspaces is refused
-pub fn open_in(
+/// Opens the Drive `drive` names: its ID, a unique prefix of its ID, or its Slug. A Slug is
+/// looked up in the Workspace `workspace` names by its ID or Slug, or in the personal Workspace
+/// without it. An ID or a prefix is looked up in every Workspace
+///
+/// # Errors
+///
+/// A [`ReferenceError`] if `drive` or `workspace` names nothing, or more than one thing. When
+/// nothing matches and some Drives don't open with this device's Master Key, it says to enter
+/// the Recovery Key
+pub fn open(
     directory: &dyn DriveDirectory,
     keys: &MasterKeys,
     workspace: Option<&str>,
-    name: &str,
+    drive: &str,
 ) -> Result<NamedDrive> {
+    reference::check(Kind::Drive, drive)?;
     let mut unlocked = unlock(directory, keys)?;
-    let within = match workspace {
-        None => None,
-        Some(wanted) => {
-            let ids: Vec<String> = unlocked
-                .workspaces()
-                .into_iter()
-                .filter(|w| w.id == wanted || (!w.personal && w.name.as_deref() == Some(wanted)))
-                .map(|w| w.id)
-                .collect();
-            if ids.is_empty() {
-                return Err(WorkspaceError::NoSuchWorkspace.into());
-            }
-            Some(ids)
+    let scope = unlocked.scope(workspace)?;
+    let candidates = candidates(&unlocked.drives, |d| d.workspace_id == scope);
+    match reference::resolve(Kind::Drive, drive, &candidates) {
+        Ok(i) => Ok(unlocked.drives.swap_remove(i)),
+        Err(e @ ReferenceError::NoMatch { .. }) if unlocked.unopened > 0 => {
+            let why = format!(
+                "{} of your Drives don't open with the Master Key on this device",
+                unlocked.unopened
+            );
+            Err(anyhow::Error::from(e).context(DriveError::NeedsRecoveryKey { why }))
         }
-    };
-    let found: Vec<usize> = unlocked
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The Drives of one Workspace
+#[derive(Debug, Clone)]
+pub struct WorkspaceDrives {
+    pub workspace: Workspace,
+    pub drives: Vec<NamedDrive>,
+}
+
+/// The Drives of the Workspace `workspace` names by its ID or Slug, or of the personal
+/// Workspace without it, each with its ID, Slug and name
+///
+/// # Errors
+///
+/// Fails if this device has no Master Key that opens the Workspace, or `workspace` names none
+/// of the account's Workspaces
+pub fn list_in(
+    directory: &dyn DriveDirectory,
+    keys: &MasterKeys,
+    workspace: Option<&str>,
+) -> Result<WorkspaceDrives> {
+    let unlocked = unlock(directory, keys)?;
+    let scope = unlocked.scope(workspace)?;
+    let summary = unlocked
+        .workspace(&scope)
+        .map(OpenWorkspace::summary)
+        .ok_or_else(|| {
+            run_recover("the Master Key on this device does not open your personal Workspace")
+        })?;
+    let mut drives: Vec<NamedDrive> = unlocked
         .drives
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| {
-            d.name == name
-                && within
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&d.workspace_id))
-        })
-        .map(|(i, _)| i)
+        .into_iter()
+        .filter(|d| d.workspace_id == scope)
         .collect();
-    let personal = found
-        .iter()
-        .copied()
-        .find(|&i| unlocked.drives[i].workspace_id == unlocked.user_id);
-    match (personal, found.as_slice()) {
-        (Some(i), _) | (None, &[i]) => return Ok(unlocked.drives.swap_remove(i)),
-        (None, []) => {}
-        (None, several) => {
-            let mut workspaces: Vec<String> = several
-                .iter()
-                .map(|&i| unlocked.label(&unlocked.drives[i].workspace_id))
-                .collect();
-            workspaces.sort();
-            workspaces.dedup();
-            return Err(DriveError::NameInSeveralWorkspaces {
-                name: name.to_string(),
-                workspaces,
-            }
-            .into());
-        }
-    }
-    if let Some(wanted) = workspace {
-        bail!("you have no Drive named {name:?} in {wanted}");
-    }
-    if unlocked.unopened > 0 {
-        return Err(run_recover(&format!(
-            "no Drive named {name:?} opens with the Master Key on this Mac, and {} of your \
-             Drives were made with another one",
-            unlocked.unopened
-        )));
-    }
-    if unlocked.drives.is_empty() {
-        bail!(
-            "you have no Drives yet; make this one with `slashfs init {}`",
-            shell_word(name)
-        );
-    }
-    let mut names: Vec<String> = unlocked.names().iter().map(|n| format!("{n:?}")).collect();
-    names.sort();
-    bail!(
-        "you have no Drive named {name:?}; your Drives are {}",
-        names.join(", ")
-    )
+    drives.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(WorkspaceDrives {
+        workspace: summary,
+        drives,
+    })
 }
 
 pub fn open_by_id(
@@ -931,7 +976,7 @@ pub fn open_by_id(
     match unlocked.drives.iter().position(|d| d.drive.id == *drive_id) {
         Some(i) => Ok(unlocked.drives.swap_remove(i)),
         None if unlocked.unopened > 0 => Err(run_recover(
-            "this Drive does not open with the Master Key on this Mac",
+            "this Drive does not open with the Master Key on this device",
         )),
         None => bail!("this Drive is not one of your Drives on this network"),
     }
@@ -960,7 +1005,7 @@ impl DriveList {
     }
 }
 
-/// Every Drive this Mac's Master Key opens, with the invitations waiting. No Master Key and
+/// Every Drive this device's Master Key opens, with the invitations waiting. No Master Key and
 /// unreadable invitations are not errors. As an Admin, it seals Workspace Keys to new Members
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
     let mut list = list_for_account(directory, keys)?.1;
@@ -1009,10 +1054,13 @@ pub(crate) fn unlock(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Resul
     let listing = directory.list()?;
     let Some(master) = keys.load(&listing.user_id)? else {
         if listing.personal().is_none() {
-            bail!("slashfs is not set up yet; run `slashfs init` to make your first Drive");
+            bail!(
+                "slashfs is not set up yet; run `slashfs drives create <name>` to make your first \
+                 Drive"
+            );
         }
         return Err(run_recover(
-            "this Mac has no Master Key to open your Drives",
+            "this device has no Master Key to open your Drives",
         ));
     };
     Ok(Unlocked::new(&master, listing))

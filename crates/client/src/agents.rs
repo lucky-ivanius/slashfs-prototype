@@ -15,6 +15,7 @@ use crate::drives::{self, DriveDirectory, HeadDirectory, LiveConnection, NamePro
 use crate::generations::{KeyOpener, SealedKeys};
 use crate::keys::MasterKeys;
 use crate::network::Services;
+use crate::reference::{self, Kind};
 use crate::workspaces::WorkspaceError;
 
 pub const AGENT_TOKEN_ENV: &str = "SLASHFS_AGENT_TOKEN";
@@ -106,19 +107,8 @@ pub enum AgentError {
     TokenRefused,
     #[error("the Agent token does not open the key of one of its Drives")]
     KeyDoesNotOpen,
-    #[error("this Agent has no Drive named {name:?}; its Drives are {}", quoted(.drives))]
-    NoSuchDrive { name: String, drives: Vec<String> },
-}
-
-fn quoted(names: &[String]) -> String {
-    if names.is_empty() {
-        return "none".to_string();
-    }
-    names
-        .iter()
-        .map(|n| format!("{n:?}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    #[error("this Agent's Drives are in Workspace {actual}, not {wanted}")]
+    OtherWorkspace { wanted: String, actual: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,20 +386,34 @@ pub fn drives(directory: &dyn AgentDirectory, token: &AgentToken) -> Result<Vec<
         .collect()
 }
 
-pub fn open(directory: &dyn AgentDirectory, token: &AgentToken, name: &str) -> Result<NamedDrive> {
+/// Opens the Agent's Drive `drive` names: its ID, a unique prefix of its ID, or its Slug. An
+/// Agent's Drives are all in one Workspace, so `workspace`, if given, must be that Workspace's
+/// ID; an Agent can't look Workspace Slugs up
+///
+/// # Errors
+///
+/// A [`ReferenceError`] if `drive` names none of the Agent's Drives, or more than one, and
+/// [`AgentError::OtherWorkspace`] if its Drives are in another Workspace than `workspace`
+pub fn open(
+    directory: &dyn AgentDirectory,
+    token: &AgentToken,
+    workspace: Option<&str>,
+    drive: &str,
+) -> Result<NamedDrive> {
+    reference::check(Kind::Drive, drive)?;
     let mut all = drives(directory, token)?;
-    match all.iter().position(|d| d.name == name) {
-        Some(i) => Ok(all.swap_remove(i)),
-        None => {
-            let mut names: Vec<String> = all.into_iter().map(|d| d.name).collect();
-            names.sort();
-            Err(AgentError::NoSuchDrive {
-                name: name.to_string(),
-                drives: names,
-            }
-            .into())
+    if let (Some(wanted), Some(first)) = (workspace, all.first())
+        && !all.iter().any(|d| d.workspace_id == wanted)
+    {
+        return Err(AgentError::OtherWorkspace {
+            wanted: wanted.to_string(),
+            actual: first.workspace_id.clone(),
         }
+        .into());
     }
+    let candidates = drives::candidates(&all, |_| true);
+    let i = reference::resolve(Kind::Drive, drive, &candidates)?;
+    Ok(all.swap_remove(i))
 }
 
 fn refused(error: anyhow::Error) -> anyhow::Error {

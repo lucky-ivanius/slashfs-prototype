@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use slashfs_client::mount::DriveStatus;
+use slashfs_client::mount::{DriveStatus, LastCommit};
 
 pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> String {
     let read_only = if status.read_only { " (read-only)" } else { "" };
@@ -10,6 +10,12 @@ pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> Str
         status.drive,
         mountpoint.display()
     );
+    if let Some(id) = status.hex_id() {
+        out.push_str(&format!("  ID:          {id}\n"));
+    }
+    if let Some(slug) = status.slug() {
+        out.push_str(&format!("  Slug:        {slug}\n"));
+    }
     if let Some(network) = status.network {
         out.push_str(&format!("  Network:     {}\n", network.label()));
     }
@@ -26,22 +32,25 @@ pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> Str
     out.push_str(&format!("  Pending:     {pending}{running}\n"));
     let last = match &status.last_commit {
         None => "none since this mount started".to_string(),
-        Some(c) => {
-            let ago = now.duration_since(c.at).unwrap_or_default();
-            let packs = if c.packs == 1 { "Pack" } else { "Packs" };
-            format!(
-                "{} ago, {} {packs}, {}",
-                human_duration(ago),
-                c.packs,
-                human_bytes(c.pack_bytes)
-            )
-        }
+        Some(c) => last_commit(c, now),
     };
     out.push_str(&format!("  Last Commit: {last}\n"));
     if let Some(error) = &status.last_error {
         out.push_str(&format!("  Last try failed, trying again: {error}\n"));
     }
     out
+}
+
+/// When the Commit was, how many Packs it uploaded and how big they were
+pub fn last_commit(commit: &LastCommit, now: SystemTime) -> String {
+    let ago = now.duration_since(commit.at).unwrap_or_default();
+    let packs = if commit.packs == 1 { "Pack" } else { "Packs" };
+    format!(
+        "{} ago, {} {packs}, {}",
+        human_duration(ago),
+        commit.packs,
+        human_bytes(commit.pack_bytes)
+    )
 }
 
 pub fn human_bytes(n: u64) -> String {
@@ -76,13 +85,14 @@ pub fn human_duration(d: Duration) -> String {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use slashfs_client::mount::{LastCommit, MountState};
+    use slashfs_client::mount::MountState;
 
     use super::*;
 
     fn status() -> DriveStatus {
         DriveStatus {
-            drive: "Drive".to_string(),
+            drive: "My Docs".to_string(),
+            drive_id: Some([0xab; 32]),
             network: Some(slashfs_client::Network::Testnet),
             state: MountState::Mounted,
             read_only: false,
@@ -104,14 +114,19 @@ mod tests {
     fn status_shows_pending_bytes_and_when_the_last_commit_happened() {
         let now = UNIX_EPOCH + Duration::from_secs(1_004);
 
-        let shown = describe(&status(), Path::new("/Users/me/slashfs/Drive"), now);
+        let shown = describe(&status(), Path::new("/Users/me/slashfs/d"), now);
 
         assert_eq!(
             shown,
-            "Drive \"Drive\" at /Users/me/slashfs/Drive\n  \
-             Network:     0G testnet\n  \
-             Pending:     1.5 MiB (a Commit is running)\n  \
-             Last Commit: 4 s ago, 1 Pack, 256.0 KiB\n"
+            format!(
+                "Drive \"My Docs\" at /Users/me/slashfs/d\n  \
+                 ID:          {}\n  \
+                 Slug:        my-docs\n  \
+                 Network:     0G testnet\n  \
+                 Pending:     1.5 MiB (a Commit is running)\n  \
+                 Last Commit: 4 s ago, 1 Pack, 256.0 KiB\n",
+                "ab".repeat(32)
+            )
         );
     }
 
@@ -135,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn status_leaves_out_an_id_the_mount_did_not_report_and_a_slug_the_name_has_none_of() {
+        let mut s = status();
+        s.drive = "日本語".to_string();
+        s.drive_id = None;
+
+        let shown = describe(&s, Path::new("/m"), SystemTime::now());
+
+        assert!(
+            shown.starts_with("Drive \"日本語\" at /m\n  Network:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("ID:"), "{shown}");
+        assert!(!shown.contains("Slug:"), "{shown}");
+    }
+
+    #[test]
     fn status_says_when_an_agents_drive_is_read_only() {
         let mut s = status();
         s.read_only = true;
@@ -142,7 +173,7 @@ mod tests {
         let shown = describe(&s, Path::new("/m"), SystemTime::now());
 
         assert!(
-            shown.starts_with("Drive \"Drive\" at /m (read-only)\n"),
+            shown.starts_with("Drive \"My Docs\" at /m (read-only)\n"),
             "{shown}"
         );
     }

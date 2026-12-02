@@ -14,7 +14,11 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
+    /// The Drive's name
     pub drive: String,
+    /// Mounts started before slashfs reported it have none
+    #[serde(default)]
+    pub drive_id: Option<[u8; 32]>,
     /// The Network the mount Commits to. Mounts started before slashfs reported it have none
     #[serde(default)]
     pub network: Option<crate::Network>,
@@ -37,6 +41,18 @@ impl DriveStatus {
     #[must_use]
     pub fn busy(&self) -> bool {
         self.pending || self.committing
+    }
+
+    /// The Drive ID in hex, if the mount reported it
+    #[must_use]
+    pub fn hex_id(&self) -> Option<String> {
+        self.drive_id.as_ref().map(|id| crate::hex(id))
+    }
+
+    /// The Slug made from the Drive's name, if it has one
+    #[must_use]
+    pub fn slug(&self) -> Option<String> {
+        crate::reference::slug(&self.drive)
     }
 }
 

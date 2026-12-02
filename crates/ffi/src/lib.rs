@@ -155,13 +155,10 @@ impl From<anyhow::Error> for ClientError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(drive) = error.downcast_ref::<DriveError>() {
             return match drive {
-                DriveError::NameInSeveralWorkspaces { .. } => Self::Failed {
-                    detail: format!("{error:#}"),
-                },
                 DriveError::InvalidName { problem, .. } => Self::DriveNameInvalid {
                     problem: (*problem).into(),
                 },
-                DriveError::NameTaken(_) => Self::DriveNameTaken,
+                DriveError::NameTaken(_) | DriveError::SlugTaken { .. } => Self::DriveNameTaken,
                 DriveError::NeedsRecoveryKey { .. } => Self::NeedsRecoveryKey,
                 DriveError::NothingToRecover => Self::NothingToRecover,
                 DriveError::WrongRecoveryKey => Self::WrongRecoveryKey,

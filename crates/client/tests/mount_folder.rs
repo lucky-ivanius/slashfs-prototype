@@ -50,7 +50,7 @@ fn an_agents_drive_mounts_under_its_agent_id() {
     .unwrap();
     let sandbox = admin.as_agent(made.token.api_key());
 
-    let opened = agents::open(&sandbox, &made.token, "Notes").unwrap();
+    let opened = agents::open(&sandbox, &made.token, None, "notes").unwrap();
 
     assert_eq!(
         drive_folder(&opened).unwrap(),

@@ -221,6 +221,7 @@ struct Control {
 
 struct Shared {
     drive: String,
+    drive_id: [u8; 32],
     network: Option<Network>,
     read_only: bool,
     unmount: Unmounter,
@@ -253,6 +254,7 @@ impl Shared {
         };
         DriveStatus {
             drive: self.drive.clone(),
+            drive_id: Some(self.drive_id),
             network: self.network,
             state,
             read_only: self.read_only,
@@ -375,6 +377,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
     };
     let shared = Arc::new(Shared {
         drive: drive.name.clone(),
+        drive_id: drive.drive.id,
         network: options.network,
         read_only: drive.access == DriveAccess::ReadOnly,
         unmount: Box::new(unmount),
@@ -779,6 +782,29 @@ pub fn find_mounted<A: MountAdapter>(
 
 pub fn query<A>(env: &MountEnv<A>, drive: &MountedDrive) -> Result<Option<DriveStatus>> {
     status::query(&status::socket_path(&env.status_dir, &drive.tag))
+}
+
+/// Where `drive_id` is mounted on this device, with the mount's status, if it is
+///
+/// # Errors
+///
+/// Fails if the mount table can't be read
+pub fn mounted_here<A: MountAdapter>(
+    env: &MountEnv<A>,
+    drive_id: &[u8; 32],
+) -> Result<Option<(MountedDrive, DriveStatus)>> {
+    let tag = drive_tag(drive_id);
+    for mounted in mounted_drives(env)? {
+        if mounted.tag != tag {
+            continue;
+        }
+        if let Ok(Some(status)) = query(env, &mounted)
+            && status.drive_id.is_none_or(|id| id == *drive_id)
+        {
+            return Ok(Some((mounted, status)));
+        }
+    }
+    Ok(None)
 }
 
 #[must_use]

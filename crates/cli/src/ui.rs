@@ -25,10 +25,6 @@ macro_rules! say {
 pub(crate) use say;
 
 /// Asks before an action, unless `-y` already answered yes
-#[expect(
-    dead_code,
-    reason = "`drives seed` (#111) and `members remove` (#113) confirm through it"
-)]
 pub fn confirm(question: &str) -> std::io::Result<bool> {
     if YES.load(Ordering::Relaxed) {
         return Ok(true);

@@ -6,6 +6,7 @@ use slashfs_client::drives::{
 };
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::recovery::{self, RecoveryKey, RecoveryKeyError};
+use slashfs_client::reference::{Kind, ReferenceError};
 use slashfs_client::testing::{FakeDirectory, MemorySecrets, TEST_USER};
 use slashfs_core::Head;
 use slashfs_core::coordinator::DriveRecord;
@@ -33,6 +34,11 @@ fn head(tx_seq: u64) -> Head {
             length: 120,
         },
     }
+}
+
+/// Lowercase hex, written out here rather than with the client's own helper
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn message(result: Result<impl std::fmt::Debug>) -> String {
@@ -170,7 +176,7 @@ fn a_second_account_on_the_same_mac_gets_its_own_master_key() {
             .is_err()
     );
     assert_eq!(
-        open(&alice, &keys, "Drive").unwrap().drive.id,
+        open(&alice, &keys, None, "drive").unwrap().drive.id,
         alice.drives()[0].drive_id
     );
 }
@@ -213,14 +219,14 @@ fn the_coordinator_gets_the_keys_and_the_drive_name_only_wrapped() {
 }
 
 #[test]
-fn init_refuses_a_name_the_user_already_has() {
+fn init_refuses_a_name_whose_slug_the_workspace_already_has_and_says_so() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
     init(&directory, &keys, "Drive").unwrap();
 
-    let err = message(init(&directory, &keys, "Drive"));
+    let err = message(init(&directory, &keys, "drive"));
 
     assert!(
-        err.contains("already have a Drive named \"Drive\""),
+        err.contains("already has a Drive with the Slug \"drive\""),
         "{err}"
     );
     assert_eq!(directory.drives().len(), 1);
@@ -283,13 +289,13 @@ fn if_making_the_first_drive_fails_the_retry_keeps_the_same_master_key() {
 }
 
 #[test]
-fn open_finds_a_drive_by_name_with_its_key_and_head() {
+fn open_finds_a_drive_by_its_slug_with_its_key_and_head() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
     init(&directory, &keys, "Drive").unwrap();
     let photos = init(&directory, &keys, "Photos").unwrap();
     directory.move_behind_the_clients_back(&photos.drive.id, head(42));
 
-    let opened = open(&directory, &keys, "Photos").unwrap();
+    let opened = open(&directory, &keys, None, "photos").unwrap();
 
     assert_eq!(opened.drive.id, photos.drive.id);
     assert_eq!(
@@ -368,22 +374,34 @@ fn list_on_an_account_with_no_drives_is_empty() {
 }
 
 #[test]
-fn opening_a_name_the_user_does_not_have_lists_the_names_they_do() {
+fn opening_a_slug_the_user_does_not_have_names_the_ids_of_their_drives() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
-    init(&directory, &keys, "Drive").unwrap();
-    init(&directory, &keys, "Photos").unwrap();
+    let drive = init(&directory, &keys, "Drive").unwrap();
+    let photos = init(&directory, &keys, "Photos").unwrap();
 
-    let err = message(open(&directory, &keys, "Music"));
+    let err = open(&directory, &keys, None, "music").unwrap_err();
 
-    assert!(err.contains("no Drive named \"Music\""), "{err}");
-    assert!(err.contains("\"Drive\", \"Photos\""), "{err}");
+    let Some(ReferenceError::NoMatch {
+        kind: Kind::Drive,
+        reference,
+        candidates,
+    }) = err.downcast_ref::<ReferenceError>()
+    else {
+        panic!("{err:#}");
+    };
+    assert_eq!(reference, "music");
+    let mut candidates = candidates.clone();
+    candidates.sort();
+    let mut ids = vec![hex(&drive.drive.id), hex(&photos.drive.id)];
+    ids.sort();
+    assert_eq!(candidates, ids);
 }
 
 #[test]
-fn opening_a_drive_before_any_init_says_to_run_init() {
-    let err = message(open(&FakeDirectory::default(), &new_mac(), "Drive"));
+fn opening_a_drive_before_any_drive_is_made_says_how_to_make_one() {
+    let err = message(open(&FakeDirectory::default(), &new_mac(), None, "drive"));
 
-    assert!(err.contains("slashfs init"), "{err}");
+    assert!(err.contains("slashfs drives create"), "{err}");
 }
 
 #[test]
@@ -394,14 +412,14 @@ fn after_the_stored_master_key_is_lost_the_recovery_key_words_give_access_again(
     let words = recovery_key_of(&keys).words().join(" ");
     directory.move_behind_the_clients_back(&made.drive.id, head(7));
     secrets.clear();
-    let err = message(open(&directory, &keys, "Drive"));
-    assert!(err.contains("slashfs recover"), "{err}");
+    let err = message(open(&directory, &keys, None, "drive"));
+    assert!(err.contains("slashfs recovery-key restore"), "{err}");
 
     let recovered = recover(&directory, &keys, &words).unwrap();
 
     let names: Vec<_> = recovered.drives.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, vec!["Drive"]);
-    let opened = open(&directory, &keys, "Drive").unwrap();
+    let opened = open(&directory, &keys, None, "drive").unwrap();
     assert_eq!(
         opened.drive.keys.newest().to_bytes(),
         made.drive.keys.newest().to_bytes()
@@ -494,12 +512,12 @@ fn a_mistyped_recovery_key_is_refused_before_asking_the_coordinator() {
 }
 
 #[test]
-fn recovering_an_account_with_no_drives_says_to_run_init() {
+fn recovering_an_account_with_no_drives_says_how_to_make_one() {
     let words = RecoveryKey::of(&MasterKey::generate()).words().join(" ");
 
     let err = message(recover(&FakeDirectory::default(), &new_mac(), &words));
 
-    assert!(err.contains("slashfs init"), "{err}");
+    assert!(err.contains("slashfs drives create"), "{err}");
 }
 
 fn drive_error(result: Result<impl std::fmt::Debug>) -> DriveError {
@@ -573,16 +591,20 @@ fn making_a_drive_on_a_mac_that_needs_the_recovery_key_is_its_own_error() {
 }
 
 #[test]
-fn a_taken_name_is_its_own_error() {
+fn a_name_whose_slug_is_taken_is_refused_with_the_drive_that_has_it() {
     let (directory, keys) = (FakeDirectory::default(), new_mac());
-    init(&directory, &keys, "Drive").unwrap();
+    let made = init(&directory, &keys, "Drive").unwrap();
 
     let error = drive_error(init(&directory, &keys, "Drive"));
 
-    assert!(
-        matches!(error, DriveError::NameTaken(ref name) if name == "Drive"),
-        "{error:?}"
+    assert_eq!(
+        error,
+        DriveError::SlugTaken {
+            slug: "drive".into(),
+            drive_id: hex(&made.drive.id),
+        }
     );
+    assert_eq!(directory.drives().len(), 1);
 }
 
 #[test]

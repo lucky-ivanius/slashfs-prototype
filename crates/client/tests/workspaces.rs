@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slashfs_client::agents::{self, AgentError};
-use slashfs_client::drives::{self, DriveDirectory, DriveError, HeadDirectory, NamedDrive};
+use slashfs_client::drives::{self, DriveDirectory, HeadDirectory, NamedDrive};
 use slashfs_client::keys::MasterKeys;
 use slashfs_client::mount::{self, MountEnv, MountHandle, MountOptions, MountState, Timings};
+use slashfs_client::reference::{Kind, ReferenceError};
 use slashfs_client::testing::{FakeDirectory, FakeMemoryPressure, FakeMounts, MemorySecrets};
 use slashfs_client::workspaces::{self, Invitation, Workspace, WorkspaceError};
 use slashfs_core::CommitConfig;
@@ -69,8 +70,15 @@ impl Mac {
         self.home.path().join("slashfs").join(name)
     }
 
+    /// The one Drive named `name` among all this account's Workspaces
     fn open(&self, name: &str) -> NamedDrive {
-        drives::open(self.directory.as_ref(), &self.keys, name).unwrap()
+        let listed = drives::list(self.directory.as_ref(), &self.keys).unwrap();
+        let mut named = listed.drives.iter().filter(|d| d.name == name);
+        let drive = named
+            .next()
+            .unwrap_or_else(|| panic!("a Drive named {name:?}"));
+        assert!(named.next().is_none(), "one Drive named {name:?}");
+        drives::open_by_id(self.directory.as_ref(), &self.keys, &drive.drive.id).unwrap()
     }
 
     fn mount(&self, storage: &Arc<FakeStorage>, name: &str) -> MountHandle {
@@ -282,7 +290,12 @@ fn an_account_that_isnt_a_member_gets_the_workspaces_drives_refused() {
     let plans = team.alice.open("Plans");
 
     let bobs = drives::list(team.bob.directory.as_ref(), &team.bob.keys).unwrap();
-    let opened = drives::open(team.bob.directory.as_ref(), &team.bob.keys, "Plans");
+    let opened = drives::open(
+        team.bob.directory.as_ref(),
+        &team.bob.keys,
+        None,
+        &plans.hex_id(),
+    );
     let made = drives::create(
         team.bob.directory.as_ref(),
         &team.bob.keys,
@@ -516,22 +529,18 @@ fn a_member_added_in_clerks_dashboard_waits_for_the_key_until_an_admins_app_list
 }
 
 #[test]
-fn a_drive_name_another_of_the_accounts_drives_has_is_taken_in_every_workspace() {
+fn a_drive_name_the_personal_workspace_has_is_free_in_a_shared_workspace() {
     let team = Team::new();
     team.add_bob();
+    let bob = &team.bob;
 
-    let made = drives::create(
-        team.bob.directory.as_ref(),
-        &team.bob.keys,
-        &team.acme.id,
-        "Bob's",
-    )
-    .unwrap_err();
+    let made = drives::create(bob.directory.as_ref(), &bob.keys, &team.acme.id, "Bob's").unwrap();
 
-    assert_eq!(
-        made.downcast_ref::<DriveError>(),
-        Some(&DriveError::NameTaken("Bob's".into()))
-    );
+    assert_eq!(made.workspace_id, team.acme.id);
+    let personal = drives::open(bob.directory.as_ref(), &bob.keys, None, "bob-s").unwrap();
+    let shared = drives::open(bob.directory.as_ref(), &bob.keys, Some("acme"), "bob-s").unwrap();
+    assert_eq!(personal.workspace_id, "user_bob");
+    assert_eq!(shared.drive.id, made.drive.id);
 }
 
 fn bob_with_two_docs() -> (Team, NamedDrive) {
@@ -549,36 +558,38 @@ fn bob_with_two_docs() -> (Team, NamedDrive) {
 }
 
 #[test]
-fn a_name_two_of_the_accounts_drives_have_opens_the_personal_drive() {
+fn a_slug_two_of_the_accounts_drives_have_opens_the_personal_drive_without_a_workspace() {
     let (team, acmes) = bob_with_two_docs();
 
-    let opened = drives::open(team.bob.directory.as_ref(), &team.bob.keys, "Docs").unwrap();
+    let opened = drives::open(team.bob.directory.as_ref(), &team.bob.keys, None, "docs").unwrap();
 
     assert_eq!(opened.workspace_id, "user_bob");
     assert_ne!(opened.drive.id, acmes.drive.id);
 }
 
 #[test]
-fn naming_the_workspace_by_its_name_or_id_opens_its_drive_of_that_name() {
+fn naming_the_workspace_by_its_slug_or_id_opens_its_drive_with_that_slug() {
     let (team, acmes) = bob_with_two_docs();
     let bob = &team.bob;
 
-    for workspace in ["Acme", team.acme.id.as_str()] {
+    for workspace in ["acme", team.acme.id.as_str()] {
         let opened =
-            drives::open_in(bob.directory.as_ref(), &bob.keys, Some(workspace), "Docs").unwrap();
+            drives::open(bob.directory.as_ref(), &bob.keys, Some(workspace), "docs").unwrap();
         assert_eq!(opened.drive.id, acmes.drive.id, "{workspace}");
     }
-    let personal =
-        drives::open_in(bob.directory.as_ref(), &bob.keys, Some("user_bob"), "Docs").unwrap();
-    assert_eq!(personal.workspace_id, "user_bob");
+    for workspace in ["personal", "user_bob"] {
+        let personal =
+            drives::open(bob.directory.as_ref(), &bob.keys, Some(workspace), "docs").unwrap();
+        assert_eq!(personal.workspace_id, "user_bob", "{workspace}");
+    }
 }
 
 #[test]
-fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_workspace() {
+fn a_slug_only_shared_workspaces_have_opens_only_with_the_workspace_named() {
     let team = Team::new();
     let lab = workspaces::create(team.alice.directory.as_ref(), &team.alice.keys, "Lab").unwrap();
     let alice = &team.alice;
-    drives::create(alice.directory.as_ref(), &alice.keys, &lab.id, "Data").unwrap();
+    let labs = drives::create(alice.directory.as_ref(), &alice.keys, &lab.id, "Data").unwrap();
     let carol = Mac::set_up(
         alice
             .directory
@@ -588,37 +599,39 @@ fn a_name_two_shared_workspaces_have_and_the_personal_one_hasnt_asks_for_the_wor
     alice.invite(&team.acme.id, "carol@example.com").unwrap();
     carol.directory.accept_in_clerk(&team.acme.id).unwrap();
     alice.workspaces();
-    drives::create(carol.directory.as_ref(), &carol.keys, &team.acme.id, "Data").unwrap();
+    let acmes =
+        drives::create(carol.directory.as_ref(), &carol.keys, &team.acme.id, "Data").unwrap();
 
-    let err = drives::open(alice.directory.as_ref(), &alice.keys, "Data").unwrap_err();
-    let in_lab =
-        drives::open_in(alice.directory.as_ref(), &alice.keys, Some("Lab"), "Data").unwrap();
+    let err = drives::open(alice.directory.as_ref(), &alice.keys, None, "data").unwrap_err();
+    let in_lab = drives::open(alice.directory.as_ref(), &alice.keys, Some("lab"), "data").unwrap();
+    let in_acme =
+        drives::open(alice.directory.as_ref(), &alice.keys, Some("acme"), "data").unwrap();
 
-    assert_eq!(
-        err.downcast_ref::<DriveError>(),
-        Some(&DriveError::NameInSeveralWorkspaces {
-            name: "Data".into(),
-            workspaces: vec!["Acme".into(), "Lab".into()],
-        })
+    assert!(
+        matches!(
+            err.downcast_ref::<ReferenceError>(),
+            Some(ReferenceError::NoMatch { kind: Kind::Drive, reference, .. }) if reference == "data"
+        ),
+        "{err:#}"
     );
-    assert_eq!(in_lab.workspace_id, lab.id);
+    assert_eq!(in_lab.drive.id, labs.drive.id);
+    assert_eq!(in_acme.drive.id, acmes.drive.id);
 }
 
 #[test]
-fn naming_a_workspace_this_mac_doesnt_open_or_without_that_drive_opens_nothing() {
+fn naming_a_workspace_the_account_isnt_in_or_without_that_drive_opens_nothing() {
     let (team, _) = bob_with_two_docs();
     let bob = &team.bob;
 
-    let unknown = drives::open_in(bob.directory.as_ref(), &bob.keys, Some("Nope"), "Docs");
-    let missing = drives::open_in(bob.directory.as_ref(), &bob.keys, Some("Acme"), "Bob's");
+    let unknown = drives::open(bob.directory.as_ref(), &bob.keys, Some("nope"), "docs");
+    let missing = drives::open(bob.directory.as_ref(), &bob.keys, Some("acme"), "bob-s");
 
-    assert_eq!(
-        workspace_error(&unknown.unwrap_err()),
-        Some(&WorkspaceError::NoSuchWorkspace)
-    );
-    let missing = format!("{:#}", missing.unwrap_err());
-    assert!(
-        missing.contains("no Drive named \"Bob's\" in Acme"),
-        "{missing}"
-    );
+    assert!(matches!(
+        unknown.unwrap_err().downcast_ref::<ReferenceError>(),
+        Some(ReferenceError::NoMatch { kind: Kind::Workspace, reference, .. }) if reference == "nope"
+    ),);
+    assert!(matches!(
+        missing.unwrap_err().downcast_ref::<ReferenceError>(),
+        Some(ReferenceError::NoMatch { kind: Kind::Drive, reference, .. }) if reference == "bob-s"
+    ),);
 }
