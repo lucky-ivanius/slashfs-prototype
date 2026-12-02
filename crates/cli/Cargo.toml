@@ -1,6 +1,6 @@
 [package]
 name = "slashfs-cli"
-description = "The slashfs command-line client: published for Agents on Linux, internal on macOS."
+description = "The slashfs command-line client, one command tree on macOS and Linux."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,13 +15,12 @@ mainnet = []
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 anyhow = "1"
 slashfs-core.workspace = true
 slashfs-client.workspace = true
 tokio = { version = "1", features = ["rt", "macros", "signal"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
 rpassword = "7"
 
 [dev-dependencies]

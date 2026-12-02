@@ -155,6 +155,18 @@ impl SignIn {
         &self.url
     }
 
+    /// Where the browser returns to when the sign-in finishes, on this machine's loopback
+    #[must_use]
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// The loopback port of [`redirect_uri`](Self::redirect_uri), to forward over SSH
+    #[must_use]
+    pub fn redirect_port(&self) -> u16 {
+        self.listener.local_addr().map_or(0, |addr| addr.port())
+    }
+
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;

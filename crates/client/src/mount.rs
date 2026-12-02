@@ -20,6 +20,7 @@ pub use status::{DriveStatus, LastCommit, MountState};
 
 use crate::drives::{DriveHeads, HeadDirectory, NamedDrive};
 use crate::memory::{self, MemoryPressureSignal};
+use crate::network::Network;
 use crate::records::{self, RecordStore};
 
 const UNANSWERED_LIMIT: u32 = 30;
@@ -77,6 +78,8 @@ impl Default for Timings {
 #[derive(Clone)]
 pub struct MountOptions {
     pub mountpoint: PathBuf,
+    /// Reported in the mount's [`DriveStatus`], so `status` and `unmount` show it
+    pub network: Option<Network>,
     pub clear_dead_mount: bool,
     pub records: Option<Arc<dyn RecordStore>>,
 }
@@ -86,6 +89,7 @@ impl MountOptions {
     pub fn new(mountpoint: impl Into<PathBuf>) -> Self {
         Self {
             mountpoint: mountpoint.into(),
+            network: None,
             clear_dead_mount: false,
             records: None,
         }
@@ -96,6 +100,7 @@ impl std::fmt::Debug for MountOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MountOptions")
             .field("mountpoint", &self.mountpoint)
+            .field("network", &self.network)
             .field("clear_dead_mount", &self.clear_dead_mount)
             .field("records", &self.records.is_some())
             .finish_non_exhaustive()
@@ -216,6 +221,7 @@ struct Control {
 
 struct Shared {
     drive: String,
+    network: Option<Network>,
     read_only: bool,
     unmount: Unmounter,
     control: Mutex<Control>,
@@ -247,6 +253,7 @@ impl Shared {
         };
         DriveStatus {
             drive: self.drive.clone(),
+            network: self.network,
             state,
             read_only: self.read_only,
             removed: control.removed,
@@ -368,6 +375,7 @@ pub fn start<A: MountAdapter, S: Storage + Send + Sync + 'static>(
     };
     let shared = Arc::new(Shared {
         drive: drive.name.clone(),
+        network: options.network,
         read_only: drive.access == DriveAccess::ReadOnly,
         unmount: Box::new(unmount),
         control: Mutex::new(Control {

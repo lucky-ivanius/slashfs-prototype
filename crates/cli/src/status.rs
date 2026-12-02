@@ -10,6 +10,9 @@ pub fn describe(status: &DriveStatus, mountpoint: &Path, now: SystemTime) -> Str
         status.drive,
         mountpoint.display()
     );
+    if let Some(network) = status.network {
+        out.push_str(&format!("  Network:     {}\n", network.label()));
+    }
     let pending = match (status.pending, status.pending_bytes) {
         (false, _) => "nothing".to_string(),
         (true, 0) => "no file content, only names or sizes".to_string(),
@@ -80,6 +83,7 @@ mod tests {
     fn status() -> DriveStatus {
         DriveStatus {
             drive: "Drive".to_string(),
+            network: Some(slashfs_client::Network::Testnet),
             state: MountState::Mounted,
             read_only: false,
             removed: false,
@@ -105,6 +109,7 @@ mod tests {
         assert_eq!(
             shown,
             "Drive \"Drive\" at /Users/me/slashfs/Drive\n  \
+             Network:     0G testnet\n  \
              Pending:     1.5 MiB (a Commit is running)\n  \
              Last Commit: 4 s ago, 1 Pack, 256.0 KiB\n"
         );

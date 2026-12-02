@@ -15,6 +15,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
     pub drive: String,
+    /// The Network the mount Commits to. Mounts started before slashfs reported it have none
+    #[serde(default)]
+    pub network: Option<crate::Network>,
     pub state: MountState,
     #[serde(default)]
     pub read_only: bool,

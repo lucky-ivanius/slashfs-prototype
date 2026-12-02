@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")]
-
 use std::process::Command;
 
 /// A well-formed Agent token; nothing here reaches a Coordinator with it
@@ -11,9 +9,11 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
     let dir = dir.path().to_str().unwrap();
     for args in [
         &["login"][..],
+        &["login", "--no-browser"],
+        &["logout"],
         &["init"],
-        &["recover"],
-        &["recovery-key"],
+        &["recovery-key", "show"],
+        &["recovery-key", "restore"],
         &["seed", "Drive", dir],
         &["cat", "Drive", "a.txt"],
     ] {
@@ -25,6 +25,7 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
             .env("SLASHFS_CLERK_ISSUER", "https://clerk.never-used.invalid")
             .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
             .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
+            .env_remove("SLASHFS_NETWORK")
             .output()
             .expect("run slashfs");
 
@@ -37,4 +38,20 @@ fn every_command_that_needs_an_account_refuses_an_agent_token() {
         );
         assert!(output.stdout.is_empty(), "{args:?} printed to stdout");
     }
+}
+
+#[test]
+fn whoami_with_an_agent_token_says_it_is_an_agent() {
+    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
+        .arg("whoami")
+        .env("SLASHFS_AGENT_TOKEN", TOKEN)
+        .env("SLASHFS_NETWORK", "testnet")
+        .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run slashfs");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("Agent"), "{stdout}");
+    assert!(stdout.contains("Network:    0G testnet"), "{stdout}");
 }

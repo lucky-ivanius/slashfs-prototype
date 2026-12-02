@@ -26,7 +26,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
   - `project.yml` is the XcodeGen spec. Never commit `slashfs.xcodeproj`.
   - Menu wording says "uploaded" and "another Mac", never "saved", "Commit" or "Pending".
 - `tools/` holds standalone helpers outside the Cargo workspace. `tools/zg-golden` runs the pinned 0G SDK to write `slashfs-zg`'s golden-vector fixtures; see its README.
-- `scripts/` holds scripts you run by hand. `scripts/testnet-smoke.sh` is the testnet smoke test, run with your own `slashfs login` session.
+- `scripts/` holds scripts you run by hand. `scripts/testnet-smoke.sh` is the testnet smoke test, run with your own `slashfs login` session. `scripts/cli-help.sh <path/to/slashfs>` runs `--help` for every command, as CI does on both OSes.
 - `coordinator/` is the Coordinator, a Cloudflare Worker. It is the only Vite+ project. Run every `vp` command from `coordinator/`. The repo root has no `package.json`.
 - `spikes/` holds throwaway Phase 0 experiments, outside the Cargo workspace. Don't build on them.
 

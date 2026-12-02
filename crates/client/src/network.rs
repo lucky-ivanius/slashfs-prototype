@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use slashfs_core::coordinator::CoordinatorClient;
 use slashfs_core::storage::zero_g::{ZeroGConfig, ZeroGStorage};
@@ -15,19 +16,54 @@ pub const CLERK_CLIENT_ID_ENV: &str = "SLASHFS_CLERK_CLIENT_ID";
 
 const PLACEHOLDER: &str = "REPLACE";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     Testnet,
     Mainnet,
 }
 
 impl Network {
+    pub const ALL: [Self; 2] = [Self::Mainnet, Self::Testnet];
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Testnet => "0G testnet",
             Self::Mainnet => "0G mainnet",
         }
+    }
+
+    /// The name a user types for it, such as `testnet`
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Mainnet => "mainnet",
+        }
+    }
+}
+
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A Network name other than `mainnet` or `testnet`
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a Network; use `mainnet` or `testnet`")]
+pub struct UnknownNetwork(pub String);
+
+impl std::str::FromStr for Network {
+    type Err = UnknownNetwork;
+
+    /// Exactly `mainnet` or `testnet`, so a typo never picks the other Network
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|n| n.as_str() == name)
+            .ok_or_else(|| UnknownNetwork(name.to_string()))
     }
 }
 
