@@ -71,8 +71,9 @@ pub enum ReferenceError {
         /// The IDs of everything it could have named
         candidates: Vec<String>,
     },
+    /// Several IDs start with it, or several candidates have it as their Slug
     #[error(
-        "{reference:?} is the start of {} {kind} IDs: {}; type more of the ID",
+        "{reference:?} names {} {kind}s: {}; name one by more of its ID",
         .ids.len(),
         .ids.join(", ")
     )]
@@ -130,7 +131,7 @@ pub fn check(kind: Kind, reference: &str) -> Result<(), ReferenceError> {
 /// it is, or, for Drives and Agents, the only one whose ID starts with it, given at least
 /// [`MIN_PREFIX_CHARS`] characters. A whole ID always names its own, even if it is another's
 /// Slug too. A reference that is a Slug and the start of another ID is refused, so no Slug can
-/// pass for an ID
+/// pass for an ID, and so is a Slug several candidates have, as Drives made before Slugs may
 ///
 /// # Errors
 ///
@@ -145,9 +146,23 @@ pub fn resolve(
     if let Some(named) = candidates.iter().position(whole) {
         return Ok(named);
     }
-    let by_slug = candidates
+    let by_slugs: Vec<usize> = candidates
         .iter()
-        .position(|c| c.slug.as_deref() == Some(reference));
+        .enumerate()
+        .filter(|(_, c)| c.slug.as_deref() == Some(reference))
+        .map(|(i, _)| i)
+        .collect();
+    let by_slug = match by_slugs.as_slice() {
+        [] => None,
+        &[one] => Some(one),
+        several => {
+            return Err(ReferenceError::SeveralMatches {
+                kind,
+                reference: reference.to_string(),
+                ids: several.iter().map(|&i| candidates[i].id.clone()).collect(),
+            });
+        }
+    };
     let by_id: Vec<usize> = candidates
         .iter()
         .enumerate()
@@ -327,6 +342,29 @@ mod tests {
                 slug_id: C.into(),
                 prefix_ids: vec![B.into()],
             }
+        );
+    }
+
+    #[test]
+    fn a_slug_several_candidates_share_is_refused_with_all_of_them() {
+        let twins = [
+            Candidate {
+                id: A.into(),
+                slug: Some("photos".into()),
+            },
+            Candidate {
+                id: C.into(),
+                slug: Some("photos".into()),
+            },
+        ];
+
+        assert_eq!(
+            resolve(Kind::Drive, "photos", &twins),
+            Err(ReferenceError::SeveralMatches {
+                kind: Kind::Drive,
+                reference: "photos".into(),
+                ids: vec![A.into(), C.into()],
+            })
         );
     }
 

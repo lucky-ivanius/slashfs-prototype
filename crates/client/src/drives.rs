@@ -873,7 +873,7 @@ fn make_drive(
     })
 }
 
-/// Puts the Master Key that `recovery_key` spells on this Mac. Nothing is saved unless it opens
+/// Puts the Master Key that `recovery_key` spells on this device. Nothing is saved unless it opens
 /// the account's personal Workspace
 pub fn recover(
     directory: &dyn DriveDirectory,
@@ -1005,7 +1005,7 @@ impl DriveList {
     }
 }
 
-/// Every Drive this Mac's Master Key opens, with the invitations waiting. No Master Key and
+/// Every Drive this device's Master Key opens, with the invitations waiting. No Master Key and
 /// unreadable invitations are not errors. As an Admin, it seals Workspace Keys to new Members
 pub fn list(directory: &dyn DriveDirectory, keys: &MasterKeys) -> Result<DriveList> {
     let mut list = list_for_account(directory, keys)?.1;
