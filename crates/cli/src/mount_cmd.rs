@@ -21,6 +21,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::signed_in;
 use crate::status::{self, human_bytes};
+use crate::ui::say;
 
 #[cfg(target_os = "macos")]
 const HERE: &str = "this Mac";
@@ -67,8 +68,11 @@ pub fn mount(
         Arc::new(store),
         directory,
         target,
-        MountOptions::new(&mountpoint),
-        report(name, read_only),
+        MountOptions {
+            network: Some(network),
+            ..MountOptions::new(&mountpoint)
+        },
+        report(name, network, read_only),
     )?;
     signals.forward_to(handle.control(), mountpoint)?;
     handle.wait().map_err(|e| explain(name, e))
@@ -173,26 +177,32 @@ fn on_signal(control: &MountControl, mountpoint: &Path, ctrl_c: bool) {
     }
 }
 
-fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 'static {
+fn report(
+    name: &str,
+    network: Network,
+    read_only: bool,
+) -> impl Fn(MountEvent) + Send + Sync + 'static {
     let name = name.to_string();
+    let network = network.label();
     move |event| match event {
-        MountEvent::DeadMountCleared { mountpoint } => eprintln!(
+        MountEvent::DeadMountCleared { mountpoint } => say!(
             "slashfs: Drive {name:?} was still mounted at {} from a server that stopped; \
              unmounted it first.",
             mountpoint.display()
         ),
-        MountEvent::Mounted { mountpoint } if read_only => eprintln!(
-            "slashfs: mounted Drive {name:?} at {}, read-only: this Agent may only read it. \
-             Unmount with `slashfs unmount` or Ctrl-C.",
+        MountEvent::Mounted { mountpoint } if read_only => say!(
+            "slashfs: mounted Drive {name:?} from {network} at {}, read-only: this Agent may \
+             only read it. Unmount with `slashfs unmount` or Ctrl-C.",
             mountpoint.display()
         ),
-        MountEvent::Mounted { mountpoint } => eprintln!(
-            "slashfs: mounted Drive {name:?} at {}. Saved files are Committed to 0G a few \
-             seconds after the last change. Unmount with `slashfs unmount` or Ctrl-C.",
+        MountEvent::Mounted { mountpoint } => say!(
+            "slashfs: mounted Drive {name:?} from {network} at {}. Saved files are Committed \
+             to 0G a few seconds after the last change. Unmount with `slashfs unmount` or \
+             Ctrl-C.",
             mountpoint.display()
         ),
         MountEvent::Unmounted { mountpoint } => {
-            eprintln!(
+            say!(
                 "slashfs: Drive {name:?} unmounted from {}",
                 mountpoint.display()
             );
@@ -204,13 +214,13 @@ fn report(name: &str, read_only: bool) -> impl Fn(MountEvent) + Send + Sync + 's
             let why = last_error
                 .map(|e| format!(" The last try failed ({e}); trying again."))
                 .unwrap_or_default();
-            eprintln!(
+            say!(
                 "slashfs: Committing {} still Pending before quitting. Press Ctrl-C to quit \
                  without it.{why}",
                 human_bytes(pending_bytes)
             );
         }
-        MountEvent::AllCommitted => eprintln!("slashfs: everything saved is Committed."),
+        MountEvent::AllCommitted => say!("slashfs: everything saved is Committed."),
         MountEvent::Removed { mountpoint } => eprintln!(
             "slashfs: you were removed from the Workspace of Drive {name:?}, so it was \
              unmounted from {} and its keys forgotten. Changes not yet Committed are lost.",
@@ -345,11 +355,16 @@ pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
         }
     };
     for target in targets {
+        let network = mount::query(&env, &target)
+            .ok()
+            .flatten()
+            .and_then(|status| status.network);
         mount::unmount(&env, &target, force, |status| {
-            eprintln!(
-                "slashfs: waiting for {} still Pending on Drive {:?} to be Committed...",
+            say!(
+                "slashfs: waiting for {} still Pending on Drive {:?} to be Committed to {}...",
                 human_bytes(status.pending_bytes),
-                status.drive
+                status.drive,
+                status.network.map_or("0G", Network::label),
             );
         })
         .map_err(|e| {
@@ -365,7 +380,14 @@ pub fn unmount(mountpoint: Option<PathBuf>, force: bool) -> Result<()> {
             }
             e
         })?;
-        eprintln!("slashfs: unmounted {}", target.mountpoint.display());
+        match network {
+            Some(network) => say!(
+                "slashfs: unmounted {} ({})",
+                target.mountpoint.display(),
+                network.label()
+            ),
+            None => say!("slashfs: unmounted {}", target.mountpoint.display()),
+        }
     }
     Ok(())
 }

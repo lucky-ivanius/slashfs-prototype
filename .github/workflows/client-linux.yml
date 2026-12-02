@@ -58,3 +58,6 @@ jobs:
           cargo test -p slashfs-client --test fuse_mount --locked -- --ignored --test-threads=1
       - if: env.CHECK == 'true'
         run: cargo run --locked -p slashfs-cli -- --version
+      - name: Every command's --help
+        if: env.CHECK == 'true'
+        run: cargo build --locked -p slashfs-cli && scripts/cli-help.sh target/debug/slashfs

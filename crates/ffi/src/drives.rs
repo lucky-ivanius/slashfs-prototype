@@ -312,6 +312,7 @@ impl DriveState {
 
     fn options(&self, drive: &NamedDrive) -> anyhow::Result<MountOptions> {
         Ok(MountOptions {
+            network: Some(self.network),
             clear_dead_mount: true,
             records: Some(Arc::clone(&self.records)),
             ..MountOptions::new(mount::default_mountpoint(drive)?)

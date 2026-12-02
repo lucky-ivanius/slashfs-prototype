@@ -54,6 +54,9 @@ jobs:
         run: cargo test --workspace --locked --no-run
       - if: env.CHECK == 'true'
         run: cargo run --locked -p slashfs-cli -- --version
+      - name: Every command's --help
+        if: env.CHECK == 'true'
+        run: cargo build --locked -p slashfs-cli && scripts/cli-help.sh target/debug/slashfs
 
       - name: Build the app's Rust library
         run: apps/macos/scripts/build-rust.sh

@@ -11,6 +11,8 @@ fn not_signed_in(args: &[&str]) -> Output {
         )
         .env("SLASHFS_CLERK_CLIENT_ID", "slashfs-cli-test")
         .env("SLASHFS_COORDINATOR_URL", "http://127.0.0.1:9")
+        .env_remove("SLASHFS_AGENT_TOKEN")
+        .env_remove("SLASHFS_NETWORK")
         .output()
         .expect("run slashfs")
 }
@@ -26,7 +28,9 @@ fn every_command_that_needs_the_coordinator_says_to_log_in_first() {
     for args in [
         &["init"][..],
         &["init", "Photos"],
-        &["recover"],
+        &["whoami"],
+        &["recovery-key", "show"],
+        &["recovery-key", "restore"],
         &["seed", "Drive", dir],
         &["cat", "Drive", "a.txt"],
     ] {
@@ -69,19 +73,4 @@ fn seed_on_a_missing_directory_fails_cleanly() {
         stderr.contains("/no/such/directory/here"),
         "stderr: {stderr}"
     );
-}
-
-#[test]
-fn signing_in_to_a_network_that_is_not_set_up_names_the_overrides() {
-    let output = Command::new(env!("CARGO_BIN_EXE_slashfs"))
-        .args(["login", "--network", "mainnet"])
-        .env_remove("SLASHFS_CLERK_ISSUER")
-        .env_remove("SLASHFS_CLERK_CLIENT_ID")
-        .env_remove("SLASHFS_COORDINATOR_URL")
-        .output()
-        .expect("run slashfs login");
-
-    assert!(!output.status.success());
-    let stderr = stderr(&output);
-    assert!(stderr.contains("SLASHFS_CLERK_ISSUER"), "stderr: {stderr}");
 }

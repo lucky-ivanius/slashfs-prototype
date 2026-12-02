@@ -1,23 +1,32 @@
-#[cfg(target_os = "macos")]
+mod account;
 mod drives;
-#[cfg(target_os = "macos")]
-mod mac;
 mod mount_cmd;
-mod network_arg;
+mod network;
 mod signed_in;
 mod status;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-
-use network_arg::NetworkArg;
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 
 /// slashfs: a zero-disk virtual drive backed by 0G Storage
+///
+/// The Network comes from SLASHFS_NETWORK, `mainnet` or `testnet`. Unset, it is the build's
+/// default. With SLASHFS_AGENT_TOKEN set, commands sign in as that Agent
 #[derive(Parser)]
-#[command(name = "slashfs", version)]
+#[command(name = "slashfs", version, propagate_version = true)]
 struct Cli {
+    /// Print errors only
+    #[arg(short, long, global = true)]
+    quiet: bool,
+
+    /// Answer yes to questions that confirm an action
+    #[arg(short, long, global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -26,84 +35,23 @@ struct Cli {
 enum Command {
     /// Sign in with your invited account, so the Coordinator pays for your Commits
     ///
-    /// Opens the sign-in page in your browser. The session is kept in the macOS Keychain
-    #[cfg(target_os = "macos")]
+    /// Opens the sign-in page in your browser. The session is kept in this OS's secret store
     Login {
-        /// The network to sign in for. Each 0G network has its own Coordinator
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
-    },
-
-    /// Set slashfs up on this Mac, and make a Drive
-    ///
-    /// The first run creates your Master Key and keeps it in the macOS Keychain
-    #[cfg(target_os = "macos")]
-    Init {
-        /// The new Drive's name. It is only ever stored encrypted
-        #[arg(default_value = drives::DEFAULT_DRIVE_NAME)]
-        name: String,
-
-        /// The network to make the Drive on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
-    },
-
-    /// Put your Master Key on this Mac from your Recovery Key
-    ///
-    /// Enter the 24 words or the code. They are read without echo, or from stdin
-    #[cfg(target_os = "macos")]
-    Recover {
-        /// The network your Drives are on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
-    },
-
-    /// Show your Recovery Key, as 24 words and as a code
-    ///
-    /// With your sign-in, it opens your Drives on any Mac. Keep a copy somewhere safe
-    #[cfg(target_os = "macos")]
-    RecoveryKey {
-        /// The network your Drives are on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
-    },
-
-    /// Commit a local folder as the whole content of a Drive, and verify the round-trip
-    #[cfg(target_os = "macos")]
-    Seed {
-        /// The Drive's name
-        drive: String,
-
-        /// The folder to seed. It is only read, never written
-        dir: PathBuf,
-
-        /// The network the Drive is on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
-    },
-
-    /// Read a file back from a Drive and write it to stdout
-    #[cfg(target_os = "macos")]
-    Cat {
-        /// The Drive's name
-        drive: String,
-
-        /// Slash-separated path of the file within the Drive
-        path: String,
-
-        /// The Workspace's ID or shared name. Without it, your personal Workspace wins a tie
+        /// Print the sign-in URL instead of opening the browser, such as over SSH
         #[arg(long)]
-        workspace: Option<String>,
-
-        /// The network the Drive is on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
+        no_browser: bool,
     },
+
+    /// Forget your sign-in on this device
+    Logout,
+
+    /// Show who is signed in, on which Network, and whether this device has your Master Key
+    Whoami,
 
     /// Mount a Drive and serve it in the foreground until it is unmounted
     ///
     /// Saves are Committed to 0G a few seconds after the last change. With
-    /// SLASHFS_AGENT_TOKEN set, it signs in as that Agent, the only sign-in on Linux
+    /// SLASHFS_AGENT_TOKEN set, it signs in as that Agent
     Mount {
         /// The Drive's name
         drive: String,
@@ -115,10 +63,6 @@ enum Command {
         /// The Workspace's ID or shared name. Without it, your personal Workspace wins a tie
         #[arg(long)]
         workspace: Option<String>,
-
-        /// The network the Drive is on
-        #[arg(long, value_enum, default_value_t = NetworkArg::DEFAULT)]
-        network: NetworkArg,
     },
 
     /// Unmount a Drive, or every mounted Drive, after everything saved is Committed
@@ -131,49 +75,135 @@ enum Command {
         force: bool,
     },
 
-    /// Show each mounted Drive's Pending bytes and its last Commit
+    /// Show each mounted Drive's Network, Pending bytes and last Commit
     Status,
+
+    /// Show or restore your Recovery Key
+    #[command(subcommand)]
+    RecoveryKey(RecoveryKeyCommand),
+
+    /// Set slashfs up on this device, and make a Drive
+    ///
+    /// The first run creates your Master Key and keeps it in this OS's secret store
+    Init {
+        /// The new Drive's name. It is only ever stored encrypted
+        #[arg(default_value = drives::DEFAULT_DRIVE_NAME)]
+        name: String,
+    },
+
+    /// Commit a local folder as the whole content of a Drive, and verify the round-trip
+    Seed {
+        /// The Drive's name
+        drive: String,
+
+        /// The folder to seed. It is only read, never written
+        dir: PathBuf,
+    },
+
+    /// Read a file back from a Drive and write it to stdout
+    Cat {
+        /// The Drive's name
+        drive: String,
+
+        /// Slash-separated path of the file within the Drive
+        path: String,
+
+        /// The Workspace's ID or shared name. Without it, your personal Workspace wins a tie
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+
+    /// Print a shell completion script
+    Completions {
+        /// The shell to complete for
+        shell: CompletionShell,
+    },
+
+    /// Print slashfs's version
+    Version,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl From<CompletionShell> for Shell {
+    fn from(shell: CompletionShell) -> Self {
+        match shell {
+            CompletionShell::Bash => Self::Bash,
+            CompletionShell::Zsh => Self::Zsh,
+            CompletionShell::Fish => Self::Fish,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RecoveryKeyCommand {
+    /// Print your Recovery Key, as 24 words and as a code
+    ///
+    /// With your sign-in, it opens your Drives on any device. Keep a copy somewhere safe
+    Show,
+
+    /// Put your Master Key on this device from your Recovery Key
+    ///
+    /// Enter the 24 words or the code. They are read without echo, or from stdin
+    Restore,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        None => ExitCode::SUCCESS,
-        #[cfg(target_os = "macos")]
-        Some(Command::Login { network }) => run(|| mac::cmd_login(network.into())),
-        #[cfg(target_os = "macos")]
-        Some(Command::Init { name, network }) => run(|| mac::cmd_init(&name, network.into())),
-        #[cfg(target_os = "macos")]
-        Some(Command::Recover { network }) => run(|| mac::cmd_recover(network.into())),
-        #[cfg(target_os = "macos")]
-        Some(Command::RecoveryKey { network }) => run(|| mac::cmd_recovery_key(network.into())),
-        #[cfg(target_os = "macos")]
-        Some(Command::Seed {
-            drive,
-            dir,
-            network,
-        }) => run(|| mac::cmd_seed(&drive, &dir, network.into())),
-        #[cfg(target_os = "macos")]
-        Some(Command::Cat {
-            drive,
-            path,
-            workspace,
-            network,
-        }) => run(|| mac::cmd_cat(&drive, workspace.as_deref(), &path, network.into())),
-        Some(Command::Mount {
+    ui::set_flags(cli.quiet, cli.yes);
+    let Some(command) = cli.command else {
+        // A bare `slashfs` shows what it can do
+        let _ = Cli::command().print_help();
+        return ExitCode::SUCCESS;
+    };
+    run(|| match command {
+        Command::Login { no_browser } => account::login(network::from_env()?, no_browser),
+        Command::Logout => account::logout(network::from_env()?),
+        Command::Whoami => account::whoami(network::from_env()?),
+        Command::Mount {
             drive,
             mountpoint,
             workspace,
-            network,
-        }) => run(|| {
+        } => {
+            let network = network::from_env()?;
             init_logging();
-            mount_cmd::mount(&drive, workspace.as_deref(), mountpoint, network.into())
-        }),
-        Some(Command::Unmount { mountpoint, force }) => {
-            run(|| mount_cmd::unmount(mountpoint, force))
+            mount_cmd::mount(&drive, workspace.as_deref(), mountpoint, network)
         }
-        Some(Command::Status) => run(mount_cmd::status),
-    }
+        Command::Unmount { mountpoint, force } => mount_cmd::unmount(mountpoint, force),
+        Command::Status => mount_cmd::status(),
+        Command::RecoveryKey(RecoveryKeyCommand::Show) => {
+            account::show_recovery_key(network::from_env()?)
+        }
+        Command::RecoveryKey(RecoveryKeyCommand::Restore) => {
+            account::restore_recovery_key(network::from_env()?)
+        }
+        Command::Init { name } => account::init(&name, network::from_env()?),
+        Command::Seed { drive, dir } => account::seed(&drive, &dir, network::from_env()?),
+        Command::Cat {
+            drive,
+            path,
+            workspace,
+        } => account::cat(&drive, workspace.as_deref(), &path, network::from_env()?),
+        Command::Completions { shell } => {
+            let shell = Shell::from(shell);
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "slashfs",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
+        Command::Version => {
+            println!("slashfs {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+    })
 }
 
 fn init_logging() {

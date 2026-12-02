@@ -472,7 +472,7 @@ pub enum DriveError {
         name: String,
         workspaces: Vec<String>,
     },
-    #[error("{why}; run `slashfs recover` and enter your Recovery Key")]
+    #[error("{why}; run `slashfs recovery-key restore` and enter your Recovery Key")]
     NeedsRecoveryKey { why: String },
     #[error(
         "your account has no Drives yet, so there is nothing to recover; run `slashfs init` \
